@@ -142,6 +142,9 @@ struct State {
     failing_puts: HashMap<String, usize>,
     /// account → how many of its next group log commits fail with a 503.
     failing_commits: HashMap<String, usize>,
+    /// Accounts whose device deletes the server refuses, listing the device
+    /// on.
+    refusing_deletes: BTreeSet<String>,
     /// (account, device label) → the key package (base64) a claim of that
     /// account hands out under that label, as a hostile server would.
     relabels: HashMap<(String, String), String>,
@@ -685,6 +688,16 @@ impl E2eeBackend {
             .insert(account.to_string(), n);
     }
 
+    /// The server refuses to delete `account`'s devices (a 503) and goes on
+    /// listing them, as a hostile or broken server would.
+    pub fn refuse_device_deletes(&self, account: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .refusing_deletes
+            .insert(account.to_string());
+    }
+
     /// The next `n` commits `account` posts to a group log fail with a 503,
     /// as if the backend stopped answering.
     pub fn fail_commits(&self, account: &str, n: usize) {
@@ -789,6 +802,9 @@ fn put_device(s: &mut State, me: &str, r: &Recorded) -> Reply {
 }
 
 fn delete_device(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    if s.refusing_deletes.contains(me) {
+        return Reply::problem(503, "the backend is not answering");
+    }
     let id = segment(r, 4);
     match s.devices.get_mut(me).and_then(|d| d.remove(&id)) {
         Some(_) => Reply::empty(),

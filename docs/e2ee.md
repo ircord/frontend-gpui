@@ -268,9 +268,9 @@ the devices this one certified with a code in the last day, and drops the
 devices the person signed out here and those the directory no longer shows:
 the directory only ever shrinks the list, so a server that shows a
 signed-out device again does not get it signed back in. It signs nothing
-when the server's list is refused (withheld, older, another account's, or a
-list that does not verify) and when a list named this device and the newest
-does not (it was signed out). A device that was added starts from the list
+while the core refuses the server's list, for any of its reasons
+(`ListRefused`), and when a list named this device and the newest does not
+(it was signed out). A device that was added starts from the list
 its approver handed over, or the one the account record carries: the
 anchor. Without one it takes only a list that names it. The engine
 (`engine::passkey::publish_device_list`) uploads what the core signs and,
@@ -290,9 +290,14 @@ device its own certificate names. Every call that adds devices takes such
 answers: starting a direct chat (`start_dm`, on this server or over IRC),
 creating a group, adding people and letting devices in (`add_devices`). A
 person none of whose devices the core lets in is not added, and the person
-is told why (`engine::not_admitted`): their list could not be checked,
-their server did not answer, they started fresh, or they have no device
-set up.
+is told why, from the core's reasons (`engine::not_admitted`, which lists
+the codes). None of an account's devices is added while none of them ever
+published a list: the key directory alone is never enough, and the error
+says their app may need an update. When some of the people added to a group
+go in and the core leaves another out, those added are in (and no longer
+pending invitees), the error names the one left out, and invitees without
+keys are still recorded. Removing someone from a group drops them from its
+pending invitees, so no later pass adds them back.
 
 On every sync the engine asks the core, for this account and each account
 it shares a conversation with, what each conversation lacks or has too many
@@ -312,13 +317,14 @@ never did. Removing one of this account's devices in Settings signs it out
 in the core (`sign_out`), deletes it on the server, publishes the next list
 and takes it out of each conversation the same way.
 
-When the core refuses an account's list for a reason a server controls
-(withheld after this device checked one, older, another account's, one that
-does not verify, or for a new device one that does not name it), that
-account's new devices are on hold: each conversation with the account says
-so, with the reason (`State::held_back_in`), until a list checks again. A
-server that does not answer is asked again on the next pass and shows
-nothing.
+When the core refuses an account's list for a reason a server controls,
+that account's new devices are on hold: each conversation with the account
+says so, with the core's reason in words (`ListHold`, shown through
+`State::held_back_in`), until a list checks again. A server that does not
+answer is asked again on the next pass and shows nothing, and an identity
+that changed has its own banner. An account that never published a list
+shows no note in a chat: without a list nothing says which of its devices
+the chat lacks.
 
 ### Devices this one did not add
 

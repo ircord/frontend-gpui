@@ -122,6 +122,8 @@ pub fn error_text(error: &str) -> String {
         "peer-no-answer" => t!("encryption-blocked-no-answer", name = account),
         "needs-update" => t!("encryption-group-needs-update", name = account),
         "list-refused" => t!("encryption-error-list-refused", name = account),
+        "list-missing" => t!("encryption-error-list-missing", name = account),
+        "keys-refused" => t!("encryption-error-keys-refused", name = account),
         "started-fresh" => t!("encryption-group-error-started-fresh", name = account),
         "group-needs-people" => t!("encryption-group-needs-people").into(),
         "group-nobody-ready" => t!("encryption-group-nobody-ready").into(),

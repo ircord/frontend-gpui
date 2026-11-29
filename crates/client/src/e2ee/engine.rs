@@ -259,25 +259,40 @@ pub(super) fn own_answer(directory: &c::E2EEOwnDirectory) -> AccountAnswer {
 }
 
 /// Why nothing of `admission`'s account could be added, as the error texts
-/// name it: `list-refused` when its device list did not check (the person
-/// is told their new devices are on hold), `peer-no-answer` when their
-/// server did not answer, `started-fresh` for another identity key,
-/// `needs-update` for devices too old for groups, and `peer-not-set-up`
-/// when no device of theirs has a key package.
+/// name it:
+///
+/// - `list-refused`: the core refused their device list (the person is told
+///   their new devices are on hold);
+/// - `list-missing`: no device of theirs ever published one, as far as this
+///   device can tell (their app may predate it);
+/// - `peer-no-answer`: their server did not answer;
+/// - `started-fresh`: another identity key than the one pinned;
+/// - `needs-update`: devices too old for groups;
+/// - `keys-refused`: the list checked, but key packages offered for them are
+///   another account's, of a device not on it, malformed or doubled;
+/// - `peer-not-set-up`: no device on their list has a key package.
 pub(super) fn not_admitted(admission: &Admission) -> &'static str {
+    let held = |why: HeldWhy| admission.held.iter().any(|h| h.why == why);
     match admission.list {
         ListState::Refused(ListRefused::Unanswered) => "peer-no-answer",
         ListState::Refused(ListRefused::IdentityChanged) => "started-fresh",
-        ListState::Refused(_) | ListState::NeverPublished => "list-refused",
+        ListState::Refused(_) => "list-refused",
+        ListState::NeverPublished => "list-missing",
         ListState::Checked { .. } => {
-            if admission
-                .held
-                .iter()
-                .any(|h| h.why == HeldWhy::IdentityChanged)
-            {
+            if held(HeldWhy::IdentityChanged) {
                 "started-fresh"
-            } else if admission.held.iter().any(|h| h.why == HeldWhy::NeedsUpdate) {
+            } else if held(HeldWhy::NeedsUpdate) {
                 "needs-update"
+            } else if [
+                HeldWhy::OtherAccount,
+                HeldWhy::NotListed,
+                HeldWhy::Invalid,
+                HeldWhy::Duplicate,
+            ]
+            .into_iter()
+            .any(held)
+            {
+                "keys-refused"
             } else {
                 "peer-not-set-up"
             }
@@ -2732,6 +2747,7 @@ impl Engine {
         self.spawn(move |engine| async move {
             let mut inner = engine.shared.inner.lock().await;
             let inner = &mut *inner;
+            Self::forget_approval(inner, &id);
             if let Ok(device_id) = super::core::DeviceId::from_hex(&id)
                 && let Some(device) = inner.device.as_mut()
                 && let Err(e) = device.sign_out(device_id)

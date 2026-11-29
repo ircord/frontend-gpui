@@ -42,6 +42,25 @@ pub(super) struct Chat {
 }
 
 /// What this device keeps about its groups between syncs.
+/// What adding people to a group did, once its commit went in.
+#[derive(Default)]
+struct AddedPeople {
+    /// The accounts added.
+    added: Vec<String>,
+    /// The first person the core left out, as an error text.
+    left_out: Option<String>,
+}
+
+impl AddedPeople {
+    /// As a result for the person who asked: the error of someone left out.
+    fn result(self) -> Result<()> {
+        match self.left_out {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Chats {
     /// The backend's chats, by group ID bytes.
@@ -776,7 +795,9 @@ impl Engine {
             Box::pin(async move {
                 let g = engine.group_in(inner, &conversation)?;
                 let (accounts, mut pending) = engine.split_by_keys(people).await?;
-                engine.add_now(inner, &g, accounts).await?;
+                // Those without keys are invited whatever happens to the
+                // others: someone the core left out does not drop them.
+                let added = engine.add_now(inner, &g, accounts).await;
                 let name = inner.chats.list[&g.0].name.clone();
                 let known = inner.chats.pending.get(&name).cloned().unwrap_or_default();
                 pending.retain(|i| !known.iter().any(|p| p.account == i.account));
@@ -785,7 +806,7 @@ impl Engine {
                     inner.chats.pending.entry(name).or_default().extend(pending);
                     engine.save_pending(inner);
                 }
-                Ok(())
+                added?.result()
             })
         });
     }
@@ -1026,6 +1047,8 @@ impl Engine {
             .collect();
         let mut changed = false;
         for (g, name, conversation) in groups {
+            // Someone already in the group is not waiting any more.
+            changed |= self.prune_pending(inner, &g, &name);
             let invitees = inner.chats.pending.get(&name).cloned().unwrap_or_default();
             let mut ready = Vec::new();
             for invitee in &invitees {
@@ -1038,16 +1061,18 @@ impl Engine {
             if ready.is_empty() {
                 continue;
             }
-            match self.add_now(inner, &g, ready.clone()).await {
-                Ok(()) => {
-                    if let Some(list) = inner.chats.pending.get_mut(&name) {
-                        list.retain(|i| !ready.contains(&i.account));
-                    }
-                    changed = true;
+            // Whoever went in is no longer pending, even when the core left
+            // someone else out.
+            match self.add_now(inner, &g, ready).await {
+                Ok(done) => {
+                    changed |= self.prune_pending(inner, &g, &name);
                     if let Some(conversation) = &conversation {
-                        for account in &ready {
+                        for account in &done.added {
                             self.send(conversation, &(self.shared.texts.joined)(account), None);
                         }
+                    }
+                    if let Some(e) = done.left_out {
+                        log::info!("e2ee: adding pending invitees: {e}");
                     }
                 }
                 Err(e) => log::info!("e2ee: adding pending invitees: {e}"),
@@ -1099,6 +1124,25 @@ impl Engine {
         group_err(e)
     }
 
+    /// Drop from the group's pending invitees those who are members now.
+    /// Returns whether any was dropped.
+    fn prune_pending(&self, inner: &mut Inner, g: &GroupIdBytes, name: &str) -> bool {
+        let members: BTreeSet<String> = inner
+            .device
+            .as_ref()
+            .and_then(|d| d.members(g).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.account)
+            .collect();
+        let Some(list) = inner.chats.pending.get_mut(name) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|i| !members.contains(&i.account));
+        list.len() != before
+    }
+
     /// Add people to the group whose channel is `conversation`.
     pub fn add_people(&self, conversation: &str, accounts: Vec<String>) {
         let conversation = conversation.to_string();
@@ -1106,17 +1150,20 @@ impl Engine {
         self.group_action(&key, move |engine, inner| {
             Box::pin(async move {
                 let g = engine.group_in(inner, &conversation)?;
-                engine.add_now(inner, &g, accounts).await
+                engine.add_now(inner, &g, accounts).await?.result()
             })
         });
     }
 
+    /// Add `accounts` to the group. An error means nothing was sent; once
+    /// the commit went in, [`AddedPeople`] says who is in now and who the
+    /// core left out.
     async fn add_now(
         &self,
         inner: &mut Inner,
         g: &GroupIdBytes,
         accounts: Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<AddedPeople> {
         let mut people: Vec<String> = accounts
             .iter()
             .map(|a| a.trim().to_string())
@@ -1134,7 +1181,7 @@ impl Engine {
             .collect();
         people.retain(|a| !present.contains(a));
         if people.is_empty() {
-            return Ok(());
+            return Ok(AddedPeople::default());
         }
         self.settle(inner, g).await?;
         let answers = self.answers_for(&people).await?;
@@ -1150,16 +1197,16 @@ impl Engine {
         let left_out = super::first_refused(&added.admissions, &inner.account);
         people.retain(|p| added.added.iter().any(|d| d.account == *p));
         let body = c::E2EEChatCommitInputBody {
-            added: Some(people),
+            added: Some(people.clone()),
             ..Default::default()
         };
         if !self.send_commit(inner, g, added.commit, body).await? {
             return Err("group-raced".into());
         }
-        match left_out {
-            Some((why, account)) => Err(format!("{why}:{account}")),
-            None => Ok(()),
-        }
+        Ok(AddedPeople {
+            added: people,
+            left_out: left_out.map(|(why, account)| format!("{why}:{account}")),
+        })
     }
 
     /// Remove a person from the group whose channel is `conversation`.
@@ -1187,11 +1234,21 @@ impl Engine {
             removed: Some(accounts.to_vec()),
             ..Default::default()
         };
-        if self.send_commit(inner, g, commit, body).await? {
-            Ok(())
-        } else {
-            Err("group-raced".into())
+        if !self.send_commit(inner, g, commit, body).await? {
+            return Err("group-raced".into());
         }
+        // Someone removed is not waiting to be added any more: a pending
+        // entry must never bring them back.
+        if let Some(name) = inner.chats.list.get(&g.0).map(|c| c.name.clone())
+            && let Some(list) = inner.chats.pending.get_mut(&name)
+        {
+            let before = list.len();
+            list.retain(|i| !accounts.contains(&i.account));
+            if list.len() != before {
+                self.save_pending(inner);
+            }
+        }
+        Ok(())
     }
 
     /// Make a member an admin, or an ordinary member again. The creator's.

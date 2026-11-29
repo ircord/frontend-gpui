@@ -1076,6 +1076,108 @@ fn someone_without_keys_is_told_kept_pending_and_added_once_set_up() {
     assert!(backend.plaintext().is_empty(), "{:?}", backend.plaintext());
 }
 
+/// Two pending invitees set up at once, and the core lets only one of them
+/// in (the other's device list cannot be checked): the one added is pending
+/// no more and gets the joined line, and once an admin removes her, no
+/// later pass adds her back.
+#[test]
+fn an_invitee_added_beside_one_left_out_is_pending_no_more() {
+    let rt = runtime().unwrap();
+    let backend = E2eeBackend::new();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let alice = person(
+        &rt,
+        &backend,
+        "alice",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        dirs[0].path(),
+        &VaultKey::random(),
+    );
+    let bob = person(
+        &rt,
+        &backend,
+        "bob",
+        "dm-alice",
+        "m-alice",
+        "alice",
+        dirs[1].path(),
+        &VaultKey::random(),
+    );
+    ready(&alice);
+    ready(&bob);
+    let invitee = |a: &str| Invitee {
+        account: a.into(),
+        nick: a.into(),
+    };
+    alice.engine.create_group_inviting(
+        "Weekend plans",
+        vec![invitee("bob"), invitee("carol"), invitee("eve")],
+    );
+    let a = group_conversation(&alice);
+    wait_until(&alice.client, WAIT, "carol and eve pending", |w| {
+        w.e2ee.groups[&a].pending == ["carol", "eve"]
+    });
+
+    // Both set up; the server leaves Eve's device list out.
+    backend.withhold_list("eve", true);
+    let carol = person(
+        &rt,
+        &backend,
+        "carol",
+        "dm-x",
+        "m-x",
+        "x",
+        dirs[2].path(),
+        &VaultKey::random(),
+    );
+    let eve = person(
+        &rt,
+        &backend,
+        "eve",
+        "dm-y",
+        "m-y",
+        "y",
+        dirs[3].path(),
+        &VaultKey::random(),
+    );
+    ready(&carol);
+    ready(&eve);
+    wait_until(&carol.client, WAIT, "carol's device list", |_| {
+        backend.device_list("carol").is_some()
+    });
+    alice.engine.check_pending(&a);
+    wait_until(&alice.client, WAIT, "carol added, eve still pending", |w| {
+        let g = &w.e2ee.groups[&a];
+        g.pending == ["eve"] && g.members.iter().any(|m| m.account == "carol")
+    });
+    wait_until(&alice.client, WAIT, "the joined line", |w| {
+        has_text(w, &a, "carol joined")
+    });
+
+    alice.engine.remove_person(&a, "carol");
+    wait_until(&alice.client, WAIT, "carol removed", |w| {
+        !w.e2ee.groups[&a]
+            .members
+            .iter()
+            .any(|m| m.account == "carol")
+    });
+    for _ in 0..3 {
+        alice.engine.check_pending(&a);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let w = alice.client.read();
+    let g = &w.e2ee.groups[&a];
+    assert!(
+        !g.members.iter().any(|m| m.account == "carol"),
+        "carol was added back"
+    );
+    assert_eq!(g.pending, ["eve"]);
+    drop(w);
+    let _ = (&bob, &eve);
+}
+
 /// The creator can stop waiting for someone; a group nobody chosen can
 /// join yet does not start, and tells nobody.
 #[test]
@@ -1498,10 +1600,12 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
     assert!(!laptop.client.read().e2ee.device.ready());
 
     // The backend stops answering right after the passkey gave the laptop
-    // its key, first for the publish, then for the record: the laptop
-    // finishes on later syncs, and still learns the chat from the record.
+    // its key: two reads of the record fail, then the publish. The laptop
+    // finishes on later syncs and still learns the chat from the record. A
+    // laptop that took a failed read for "no record" would publish on the
+    // second try and never learn it.
     backend.fail_device_puts("alice", 1);
-    backend.fail_record_reads("alice", 1);
+    backend.fail_record_reads("alice", 2);
     laptop.engine.add_with_handoff(hand_off(credential, &prf));
     wait_until(&laptop.client, WAIT, "the failure", |w| {
         matches!(w.e2ee.unlocking, Unlocking::Failed(UnlockFailure::Other(_)))
@@ -1791,6 +1895,8 @@ struct SignedOut {
     phone_id: String,
     tablet_id: String,
     group: String,
+    /// The last list of Alice's that named the tablet, as the server kept it.
+    with_tablet: Vec<u8>,
 }
 
 fn names(list: &[u8]) -> Vec<String> {
@@ -1800,6 +1906,12 @@ fn names(list: &[u8]) -> Vec<String> {
 }
 
 fn signed_out_tablet(bob_waits: bool) -> SignedOut {
+    signed_out(bob_waits, false)
+}
+
+/// As [`signed_out_tablet`]; with `deletes_refused`, the server refuses to
+/// delete the tablet and goes on listing it.
+fn signed_out(bob_waits: bool, deletes_refused: bool) -> SignedOut {
     let rt = runtime().unwrap();
     let backend = E2eeBackend::new();
     let dirs: Vec<tempfile::TempDir> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -1852,18 +1964,35 @@ fn signed_out_tablet(bob_waits: bool) -> SignedOut {
         .map(|d| d.0)
         .find(|d| *d != phone_id)
         .unwrap();
+    let mut with_tablet = Vec::new();
     for _ in 0..200 {
         phone.engine.poke();
         bob.engine.poke();
         std::thread::sleep(Duration::from_millis(25));
-        if backend
-            .device_list("alice")
-            .is_some_and(|(l, _)| names(&crate::api::e2ee::bytes(&l).unwrap()).contains(&tablet_id))
-        {
-            break;
+        if let Some((l, _)) = backend.device_list("alice") {
+            let l = crate::api::e2ee::bytes(&l).unwrap();
+            if names(&l).contains(&tablet_id) {
+                with_tablet = l;
+                break;
+            }
         }
     }
-    backend.stash_device("alice", &tablet_id);
+    assert!(!with_tablet.is_empty(), "a list named the tablet");
+    // The phone lets the tablet into the chat.
+    for _ in 0..200 {
+        if backend.commits(&group) >= 1 {
+            break;
+        }
+        phone.engine.poke();
+        bob.engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(backend.commits(&group), 1, "the tablet was let in");
+    if deletes_refused {
+        backend.refuse_device_deletes("alice");
+    } else {
+        backend.stash_device("alice", &tablet_id);
+    }
     drop(tablet);
     phone.engine.remove_device(&tablet_id);
     for _ in 0..200 {
@@ -1874,7 +2003,10 @@ fn signed_out_tablet(bob_waits: bool) -> SignedOut {
             .device_list("alice")
             .map(|(l, _)| names(&crate::api::e2ee::bytes(&l).unwrap()))
             .unwrap_or_default();
-        if !named.contains(&tablet_id) && backend.devices("alice").len() == 1 {
+        if !named.contains(&tablet_id)
+            && (deletes_refused || backend.devices("alice").len() == 1)
+            && backend.commits(&group) >= 2
+        {
             break;
         }
     }
@@ -1887,6 +2019,7 @@ fn signed_out_tablet(bob_waits: bool) -> SignedOut {
         phone_id,
         tablet_id,
         group,
+        with_tablet,
     }
 }
 
@@ -1936,7 +2069,132 @@ fn a_device_list_of_another_account_vouches_for_nothing() {
             w.e2ee.held_back.get("alice") == Some(&ListHold::OtherAccount)
         });
     }
+    // The phone approved the tablet, but removed it since: shown again, it
+    // is a device the phone did not add.
+    wait_until(&t.phone.client, WAIT, "a notice for the tablet", |w| {
+        w.e2ee.notices.iter().any(|n| n.device == t.tablet_id)
+    });
     let _ = &t.rt;
+}
+
+/// Alice removes her tablet in Settings, and the server refuses to delete
+/// it and goes on listing it: her phone signed it out in its core, so no
+/// list it signs names the tablet, and the tablet leaves the chat.
+#[test]
+fn a_device_removed_here_stays_out_while_the_server_lists_it() {
+    let t = signed_out(false, true);
+    assert!(
+        t.backend
+            .devices("alice")
+            .iter()
+            .any(|d| d.0 == t.tablet_id),
+        "the server still lists the tablet"
+    );
+    let named = t
+        .backend
+        .device_list("alice")
+        .map(|(l, _)| names(&crate::api::e2ee::bytes(&l).unwrap()))
+        .unwrap_or_default();
+    assert!(named.contains(&t.phone_id), "{named:?}");
+    assert!(!named.contains(&t.tablet_id), "the list names the tablet");
+    let puts = t.backend.list_puts("alice").len();
+    assert!(
+        !t.tablet_signed_in(puts, &[]),
+        "a later list names the tablet"
+    );
+    let by = t.backend.commits_by(&t.group);
+    assert_eq!(by, ["alice", "alice"], "the phone took the tablet out");
+}
+
+/// The server shows a laptop just approved with a code an older list of
+/// Alice's, from before her tablet was signed out: the laptop starts from
+/// the list its approver handed over, so it refuses the older one as older
+/// and signs nothing naming the tablet.
+#[test]
+fn a_device_approved_with_a_code_refuses_a_list_older_than_its_approvers() {
+    let t = signed_out_tablet(true);
+    t.backend.restore_device("alice", &t.tablet_id);
+    t.backend.overlay_list("alice", &t.with_tablet);
+    let puts = t.backend.list_puts("alice").len();
+    let server = CannedServer::start(&t.rt);
+    t.backend.serve_device(&server, "alice");
+    let snapshot = e2ee_snapshot("alice", "dm-bob", "m-bob", "bob");
+    let dir = tempfile::tempdir().unwrap();
+    let laptop = device(
+        &t.rt,
+        server,
+        &snapshot,
+        dir.path(),
+        &VaultKey::random(),
+        "dm-bob",
+    );
+    approve(&t.phone, &laptop);
+    wait_until(&laptop.client, WAIT, "the older list refused", |w| {
+        w.e2ee.held_back.get("alice") == Some(&ListHold::Older)
+    });
+    assert!(
+        !t.tablet_signed_in(puts, &[&laptop]),
+        "a device list naming the signed-out tablet was published"
+    );
+}
+
+/// Someone starts a group with two people, one of whose device list the
+/// server leaves out at first contact: the group does not start, and the
+/// error names that person.
+#[test]
+fn a_group_with_someone_left_out_does_not_start() {
+    let rt = runtime().unwrap();
+    let backend = E2eeBackend::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    backend.withhold_list("dave", true);
+    let bob = person(
+        &rt,
+        &backend,
+        "bob",
+        "dm-alice",
+        "m-alice",
+        "alice",
+        dirs[0].path(),
+        &VaultKey::random(),
+    );
+    let alice = person(
+        &rt,
+        &backend,
+        "alice",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        dirs[1].path(),
+        &VaultKey::random(),
+    );
+    let dave = person(
+        &rt,
+        &backend,
+        "dave",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        dirs[2].path(),
+        &VaultKey::random(),
+    );
+    ready(&bob);
+    ready(&alice);
+    ready(&dave);
+    wait_until(&alice.client, WAIT, "alice's device list", |_| {
+        backend.device_list("alice").is_some()
+    });
+    bob.engine
+        .create_group("Mixed", vec!["alice".into(), "dave".into()]);
+    wait_until(&bob.client, WAIT, "the error", |w| {
+        w.e2ee.group_errors.contains_key("new")
+    });
+    let w = bob.client.read();
+    assert_eq!(
+        w.e2ee.group_errors.get("new").map(String::as_str),
+        Some("list-missing:dave")
+    );
+    assert!(w.e2ee.groups.is_empty(), "the group started without dave");
+    assert!(backend.groups().is_empty(), "nothing reached the server");
 }
 
 /// A server withholds Alice's device list and lists her signed-out tablet

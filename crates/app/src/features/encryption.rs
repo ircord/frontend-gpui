@@ -1045,6 +1045,8 @@ pub fn error_text(error: &str, name: &str) -> String {
         "not-in-group" => t!("encryption-group-not-in").into(),
         "waiting-let-in" => t!("encryption-error-waiting-let-in", name = name),
         "list-refused" => t!("encryption-error-list-refused", name = name),
+        "list-missing" => t!("encryption-error-list-missing", name = name),
+        "keys-refused" => t!("encryption-error-keys-refused", name = name),
         other => t!("encryption-error", error = other),
     }
 }
@@ -1752,6 +1754,10 @@ mod tests {
     fn errors_have_words() {
         assert!(error_text("peer-not-set-up", "Bob").contains("Bob"));
         assert!(error_text("list-refused", "Bob").contains("Bob"));
+        assert!(error_text("list-missing", "Bob").contains("Bob"));
+        assert!(error_text("keys-refused", "Bob").contains("Bob"));
+        assert!(super::groups::error_text("list-missing:bob").contains("bob"));
+        assert!(super::groups::error_text("keys-refused:bob").contains("bob"));
         assert!(super::groups::error_text("list-refused:bob").contains("bob"));
         assert!(super::groups::error_text("started-fresh:bob").contains("bob"));
         assert!(!error_text("something odd", "Bob").is_empty());

@@ -82,7 +82,10 @@ impl Engine {
     /// Have each pass of letting devices in come after every wait the core
     /// keeps (a minute before another account's member adds a device, ten
     /// before it removes one), and try a failed add again at once, so a test
-    /// need not wait. This engine only.
+    /// need not wait. This engine only. The clock moves for every call to
+    /// the core, so it also ages what the core times by it: after 144
+    /// passes, a device this engine certified drops out of the lists it
+    /// signs (a day, `CERTIFIED_KEEP_MS`).
     #[cfg(any(test, feature = "test-support"))]
     pub fn hurry_let_in(&self) {
         self.shared.hurry.store(true, Ordering::Relaxed);
@@ -885,6 +888,13 @@ impl Engine {
                     .unwrap_or_else(now_ms),
             })
             .collect();
+        // An approval is remembered until the directory shows the device,
+        // for a day at most.
+        let now = now_ms();
+        let approvals = notes.approved.len();
+        notes
+            .approved
+            .retain(|(d, at)| !ids.contains(d) && now - at < rules::APPROVED_KEEP);
         // The devices there now, and those this device approved that have
         // not published themselves yet; a device signed out is forgotten.
         let mut now_known: BTreeSet<String> = ids.into_iter().collect();
@@ -894,7 +904,8 @@ impl Engine {
                 .filter(|k| notes.approved.iter().any(|(d, _)| d == *k))
                 .cloned(),
         );
-        let unchanged = known.iter().cloned().collect::<BTreeSet<_>>() == now_known;
+        let unchanged = known.iter().cloned().collect::<BTreeSet<_>>() == now_known
+            && notes.approved.len() == approvals;
         if fresh.is_empty() && unchanged {
             self.show_notices(inner, &notes.notices);
             return;
@@ -1341,6 +1352,17 @@ impl Engine {
                 && !known.iter().any(|k| k == device)
             {
                 known.push(device.to_string());
+            }
+        });
+    }
+
+    /// A device the person removed is no longer one this device approved:
+    /// shown again by a server, it raises a notice.
+    pub(super) fn forget_approval(inner: &Inner, device: &str) {
+        Self::with_notes(inner, |n| {
+            n.approved.retain(|(d, _)| d != device);
+            if let Some(known) = n.known.as_mut() {
+                known.retain(|k| k != device);
             }
         });
     }
