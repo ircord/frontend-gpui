@@ -1093,6 +1093,182 @@ fn hand_off(credential: &[u8], prf: &[u8; 32]) -> ircord_client::e2ee::core::Pas
     key.open(&sealed).unwrap()
 }
 
+/// The browser coming back to the app's loopback port.
+fn come_back(port: u16, target: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+/// The page the app opened in the browser, once it opened one at `path`
+/// other than `before`.
+fn opened_page(cx: &mut TestAppContext, path: &str, before: Option<&url::Url>) -> url::Url {
+    let mut opened = None;
+    for _ in 0..400 {
+        cx.run_until_parked();
+        opened = cx
+            .opened_url()
+            .filter(|u| u.contains(path) && before.is_none_or(|b| b.as_str() != u));
+        if opened.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    url::Url::parse(&opened.expect("the page opened")).unwrap()
+}
+
+fn turning_on(f: &Fixture, cx: &mut TestAppContext) -> ircord_client::store::e2ee::TurningOn {
+    app(f, cx, |w| w.e2ee.turning_on.clone())
+}
+
+/// This app is the account's only encrypted device: it lets a passkey add
+/// devices itself. The switch asks first with the web client's trade-off,
+/// opens the server's page with a hand-off (never its secret), and seals the
+/// wrap with what the page returns; Cancel stops waiting; the switch turns
+/// it off again.
+#[gpui_kit::test]
+fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
+    use ircord_client::store::e2ee::TurningOn;
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    wait(cx, "the passkeys read", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.device == DeviceState::Ready { approver: true }
+                && w.e2ee.account_passkeys.is_some()
+                && w.e2ee.passkey_rp.is_some()
+        })
+    });
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
+    draw(&f, cx);
+    // No passkey yet: where to add one.
+    assert!(present(&f, cx, "encryption-passkey-none"));
+    assert!(!present(&f, cx, "encryption-passkey-browser"));
+    // One added in the browser shows while Settings is open.
+    backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
+    for _ in 0..200 {
+        draw(&f, cx);
+        if present(&f, cx, "encryption-passkey-pk1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(label(&f, cx, "encryption-passkey-pk1"), "“YubiKey”");
+    assert!(present(&f, cx, "encryption-passkey-switch-pk1"));
+    assert!(present(&f, cx, "encryption-passkey-browser"));
+    assert!(!present(&f, cx, "encryption-passkey-none"));
+    audit(&f, cx, "settings with a passkey that is off");
+
+    // The first try: the person cancels while the browser is open.
+    click(&f, cx, "encryption-passkey-switch-pk1");
+    click(&f, cx, "ok");
+    let first = opened_page(cx, "/desktop/unlock?", None);
+    let page = first.clone();
+    let query: std::collections::HashMap<_, _> = page.query_pairs().into_owned().collect();
+    assert_eq!(query["passkey"], "pk1");
+    assert!(query.contains_key("handoff") && query.contains_key("unlock"));
+    assert!(!query.contains_key("secret"));
+    let port: u16 = query["port"].parse().unwrap();
+    draw(&f, cx);
+    assert_eq!(
+        label(&f, cx, "encryption-passkey-turn-on-outcome"),
+        "Waiting for the passkey in your browser…"
+    );
+    audit(
+        &f,
+        cx,
+        "settings waiting for the browser to turn a passkey on",
+    );
+    click(&f, cx, "encryption-passkey-turn-on-cancel");
+    assert_eq!(turning_on(&f, cx), TurningOn::Idle);
+    let mut listening = true;
+    for _ in 0..100 {
+        listening = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        if !listening {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!listening, "the app still listens for the browser");
+
+    // Again, and the page comes back with the passkey's output and the
+    // secret the server gave it for an assertion of that passkey. While the
+    // wrap is stored it is too late to cancel.
+    backend.slow_wrap_puts("me", Duration::from_millis(1500));
+    click(&f, cx, "encryption-passkey-switch-pk1");
+    click(&f, cx, "ok");
+    let page = opened_page(cx, "/desktop/unlock?", Some(&first));
+    let (port, target) = backend
+        .turn_on_answer("me", page.as_str(), &[6u8; 32])
+        .expect("the hand-off the app made");
+    let answer = std::thread::spawn(move || come_back(port, &target))
+        .join()
+        .unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    wait(cx, "the wrap being stored", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| matches!(c.read().e2ee.turning_on, TurningOn::Storing { .. }))
+    });
+    draw(&f, cx);
+    assert_eq!(
+        label(&f, cx, "encryption-passkey-turn-on-outcome"),
+        "Turning on “YubiKey”…"
+    );
+    assert!(!present(&f, cx, "encryption-passkey-turn-on-cancel"));
+    assert!(!present(&f, cx, "encryption-passkey-turn-on-ok"));
+    wait(cx, "the passkey turned on", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.turning_on
+                == TurningOn::Done {
+                    passkey: "pk1".into(),
+                }
+                && w.e2ee.passkeys.as_ref().is_some_and(|p| p.len() == 1)
+        })
+    });
+    assert!(backend.wrap("me", "pk1").is_some());
+    draw(&f, cx);
+    assert_eq!(
+        label(&f, cx, "encryption-passkey-turn-on-outcome"),
+        "“YubiKey” can now add devices to your encrypted chats."
+    );
+    assert_eq!(
+        label(&f, cx, "encryption-passkey-pk1"),
+        "“YubiKey” can add devices"
+    );
+    audit(&f, cx, "settings after turning a passkey on");
+    click(&f, cx, "encryption-passkey-turn-on-ok");
+    assert_eq!(turning_on(&f, cx), TurningOn::Idle);
+
+    // The switch turns it off again, after asking.
+    click(&f, cx, "encryption-passkey-switch-pk1");
+    click(&f, cx, "ok");
+    wait(cx, "the passkey turned off", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            c.read()
+                .e2ee
+                .passkeys
+                .as_ref()
+                .is_some_and(|p| p.is_empty())
+        })
+    });
+    assert!(backend.wrap("me", "pk1").is_none());
+}
+
 fn this_device(f: &Fixture, cx: &mut TestAppContext) -> DeviceState {
     cx.update(|cx| {
         f.session
@@ -1233,13 +1409,13 @@ fn a_new_device_uses_a_passkey_and_notices_a_device_added_later(cx: &mut TestApp
         label(&f, cx, "encryption-passkey-note")
             .starts_with("This device was added. Your encrypted chats will open here"),
     );
-    // The passkeys that can add devices, and where to turn one on.
+    // The account's passkeys, each with its switch.
     assert!(present(&f, cx, "encryption-passkey-pk1"));
     assert_eq!(
         label(&f, cx, "encryption-passkey-pk1"),
         "“YubiKey” can add devices"
     );
-    assert!(present(&f, cx, "encryption-passkey-where"));
+    assert!(present(&f, cx, "encryption-passkey-switch-pk1"));
     let own = app(&f, cx, |w| {
         w.e2ee.devices.iter().find(|d| d.this).unwrap().id.clone()
     });

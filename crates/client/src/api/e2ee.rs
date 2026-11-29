@@ -226,6 +226,42 @@ impl Api {
             .await
     }
 
+    /// Store a wrap of your identity key for one of your passkeys, made
+    /// under identity `generation`: the passkey can then add devices. The
+    /// server does not read it, so check the wraps list afterwards.
+    pub async fn e2ee_put_passkey_wrap(
+        &self,
+        passkey: &str,
+        generation: i64,
+        wrap: &[u8],
+    ) -> Result<(), ApiError> {
+        let body = c::E2EEPasskeyWrapInputBody {
+            generation,
+            wrap: encode(wrap),
+        };
+        self.call_empty(
+            Method::PUT,
+            &format!("/api/v1/e2ee/passkey-wraps/{}", segment(passkey)),
+            &body,
+        )
+        .await
+    }
+
+    /// Start a single-use hand-off for turning `passkey` on from this app
+    /// (the core's `docs/wire.md` 12.5.1): its ID goes to the browser page,
+    /// its secret and credential ID stay here. 404: not your passkey, or
+    /// passkeys are turned off; 409: too many hand-offs waiting.
+    pub async fn e2ee_passkey_handoff(
+        &self,
+        passkey: &str,
+    ) -> Result<c::E2EEPasskeyHandoff, ApiError> {
+        let body = c::E2EEPasskeyHandoffInputBody {
+            passkey_id: passkey.to_string(),
+        };
+        self.call(Method::POST, "/api/v1/e2ee/passkey-handoffs", &body)
+            .await
+    }
+
     /// Stop a passkey adding devices. Devices it added keep their keys.
     pub async fn e2ee_delete_passkey_wrap(&self, passkey: &str) -> Result<(), ApiError> {
         self.delete(&format!("/api/v1/e2ee/passkey-wraps/{}", segment(passkey)))

@@ -132,6 +132,8 @@ struct State {
     /// Accounts whose directory answers only after this long, as when
     /// their IRCord server is asked over IRC.
     slow: HashMap<String, std::time::Duration>,
+    /// Accounts whose passkey wrap uploads answer only after this long.
+    slow_wraps: HashMap<String, std::time::Duration>,
     /// account → its passkeys: (ID, name, credential ID in base64).
     passkeys: HashMap<String, Vec<(String, String, String)>>,
     /// (account, passkey ID) → (generation, wrap in base64).
@@ -158,6 +160,13 @@ struct State {
     puts: Vec<(String, String)>,
     /// account → how many of its next record reads fail with a 503.
     failing_reads: HashMap<String, usize>,
+    /// Passkey hand-off ID → (account, passkey ID, secret, the credential
+    /// ID it named in base64), until taken.
+    handoffs: HashMap<String, (String, String, Vec<u8>, String)>,
+    /// account → the credential ID (base64) the next hand-off names, and its
+    /// page prompts for, in place of its passkey's, as a hostile server
+    /// might.
+    handoff_credentials: HashMap<String, String>,
 }
 
 /// See the module docs.
@@ -238,6 +247,15 @@ impl E2eeBackend {
             .lock()
             .unwrap()
             .slow
+            .insert(account.to_string(), delay);
+    }
+
+    /// From now on storing a passkey wrap of `account` takes `delay`.
+    pub fn slow_wrap_puts(&self, account: &str, delay: std::time::Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .slow_wraps
             .insert(account.to_string(), delay);
     }
 
@@ -471,7 +489,19 @@ impl E2eeBackend {
         route("PUT", "/api/v1/e2ee/device-list", put_device_list);
         route("GET", "/api/v1/e2ee/passkey-wraps", list_wraps);
         route("GET", "/api/v1/e2ee/passkey-wraps/*", get_wrap);
+        {
+            let state = self.state.clone();
+            let me = me.clone();
+            server.route_fn("PUT", "/api/v1/e2ee/passkey-wraps/*", move |r| {
+                let delay = state.lock().unwrap().slow_wraps.get(&me).copied();
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                }
+                store_wrap(&mut state.lock().unwrap(), &me, r)
+            });
+        }
         route("DELETE", "/api/v1/e2ee/passkey-wraps/*", delete_wrap);
+        route("POST", "/api/v1/e2ee/passkey-handoffs", create_handoff);
         route("GET", "/api/v1/e2ee/record", get_record);
         route("PUT", "/api/v1/e2ee/record", put_record);
         route("GET", "/api/v1/auth/passkeys", list_passkeys);
@@ -566,6 +596,62 @@ impl E2eeBackend {
                 base64::engine::general_purpose::STANDARD.encode(wrap),
             ),
         );
+    }
+
+    /// The wrap stored for one of `account`'s passkeys, decoded.
+    pub fn wrap(&self, account: &str, passkey: &str) -> Option<Vec<u8>> {
+        use base64::Engine as _;
+        let s = self.state.lock().unwrap();
+        let (_, wrap) = s.wraps.get(&(account.to_string(), passkey.to_string()))?;
+        base64::engine::general_purpose::STANDARD.decode(wrap).ok()
+    }
+
+    /// Have the next hand-off `account` creates name `credential` as its
+    /// passkey's credential ID, and its page answer with it.
+    pub fn misname_handoff(&self, account: &str, credential: &[u8]) {
+        use base64::Engine as _;
+        self.state.lock().unwrap().handoff_credentials.insert(
+            account.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(credential),
+        );
+    }
+
+    /// Play the browser page that turns a passkey on for an app
+    /// (`/desktop/unlock` with `handoff` and `passkey`): signed in to
+    /// `account`, take the hand-off's secret as the backend releases it for
+    /// an assertion of the hand-off's passkey (once), seal `prf` with it and
+    /// the passkey's credential ID to the app's key in `page`, and return the
+    /// app's loopback port and the callback target to visit. `None` when the
+    /// hand-off is unknown, taken, or another account's.
+    pub fn turn_on_answer(
+        &self,
+        account: &str,
+        page: &str,
+        prf: &[u8; 32],
+    ) -> Option<(u16, String)> {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        let url = url::Url::parse(page).ok()?;
+        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        let port: u16 = query.get("port")?.parse().ok()?;
+        let key: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(query.get("unlock")?)
+            .ok()?
+            .try_into()
+            .ok()?;
+        let mut s = self.state.lock().unwrap();
+        let id = query.get("handoff")?;
+        if s.handoffs.get(id).is_none_or(|(a, _, _, _)| a != account) {
+            return None;
+        }
+        let (_, _, secret, credential) = s.handoffs.remove(id)?;
+        let credential = STANDARD.decode(credential).ok()?;
+        let sealed =
+            crate::e2ee::core::seal_handoff_with_secret(&key, &credential, prf, &secret).ok()?;
+        Some((
+            port,
+            format!("/callback?unlock={}", URL_SAFE_NO_PAD.encode(sealed)),
+        ))
     }
 
     /// Remove every passkey of `account`, and so every wrap, as the
@@ -1292,6 +1378,58 @@ fn get_wrap(s: &mut State, me: &str, r: &Recorded) -> Reply {
             "wrap": wrap, "createdAt": "2026-11-29T10:00:00Z"})),
         None => not_found(),
     }
+}
+
+fn store_wrap(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let id = segment(r, 4);
+    let body = r.json();
+    let generation = body["generation"].as_i64().unwrap_or(0);
+    let Some(wrap) = body["wrap"].as_str().map(str::to_string) else {
+        return Reply::problem(422, "a wrap is needed");
+    };
+    if !s
+        .passkeys
+        .get(me)
+        .is_some_and(|p| p.iter().any(|(p, _, _)| *p == id))
+    {
+        return not_found();
+    }
+    if s.identities.get(me).map(|(_, g)| *g) != Some(generation) {
+        return Reply::problem(409, "made under another identity");
+    }
+    s.wraps.insert((me.to_string(), id), (generation, wrap));
+    Reply::empty()
+}
+
+fn create_handoff(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    use base64::Engine as _;
+    let passkey = r.json()["passkeyId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let Some(credential) = s
+        .passkeys
+        .get(me)
+        .and_then(|p| p.iter().find(|(p, _, _)| *p == passkey))
+        .map(|(_, _, c)| c.clone())
+    else {
+        return not_found();
+    };
+    let credential = s.handoff_credentials.remove(me).unwrap_or(credential);
+    let id = crate::e2ee::b64url(&rand::random::<[u8; 16]>());
+    let secret = rand::random::<[u8; 32]>().to_vec();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&secret);
+    s.handoffs.insert(
+        id.clone(),
+        (me.to_string(), passkey.clone(), secret, credential.clone()),
+    );
+    // The backend gives this one in base64url, as `allowCredentials` does.
+    let credential_id = base64::engine::general_purpose::STANDARD
+        .decode(&credential)
+        .map(|c| crate::e2ee::b64url(&c))
+        .unwrap_or_default();
+    ok(json!({"id": id, "passkeyId": passkey, "secret": encoded,
+        "credentialId": credential_id, "expiresAt": "2026-11-29T10:05:00Z"}))
 }
 
 fn delete_wrap(s: &mut State, me: &str, r: &Recorded) -> Reply {

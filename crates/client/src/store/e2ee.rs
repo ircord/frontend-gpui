@@ -86,6 +86,51 @@ pub struct WrappedPasskey {
     pub name: String,
 }
 
+/// One of the account's passkeys, whether or not it can add devices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountPasskey {
+    /// The backend's ID for the passkey.
+    pub id: String,
+    pub name: String,
+}
+
+/// Turning a passkey on from this device, so it can add devices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum TurningOn {
+    #[default]
+    Idle,
+    /// The browser page is open for this passkey.
+    Busy { passkey: String },
+    /// The browser came back: the wrap is being sealed and stored. Too late
+    /// to cancel.
+    Storing { passkey: String },
+    /// It can add devices now.
+    Done { passkey: String },
+    Failed {
+        passkey: String,
+        failure: TurnOnFailure,
+    },
+}
+
+/// Why a passkey could not be turned on here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnOnFailure {
+    /// This device does not hold the account's current identity key.
+    NeedsKey,
+    /// The server has no hand-off for that passkey: it was removed, or the
+    /// server cannot turn passkeys on from an app.
+    Gone,
+    /// The browser's answer did not carry this hand-off's secret for that
+    /// passkey: not from the page this app opened.
+    NotFromPage,
+    /// The server names another passkey for the wrap: it was removed again.
+    WhichPasskey,
+    /// The wrap was stored, but the server could not be asked whether it
+    /// is that passkey's.
+    CheckFailed,
+    Other(String),
+}
+
 /// Adding this device to the encrypted chats with a passkey.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Unlocking {
@@ -360,6 +405,11 @@ pub struct State {
     pub passkeys: Option<Vec<WrappedPasskey>>,
     /// The relying-party ID those passkeys belong to.
     pub passkey_rp: Option<String>,
+    /// All the account's passkeys, read on a device that holds the identity
+    /// key (it can turn them on).
+    pub account_passkeys: Option<Vec<AccountPasskey>>,
+    /// Turning one of them on from this device.
+    pub turning_on: TurningOn,
     /// Adding this device with a passkey.
     pub unlocking: Unlocking,
     /// This device was just added with a passkey: Settings says what happens

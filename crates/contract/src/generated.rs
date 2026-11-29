@@ -2145,7 +2145,7 @@ pub struct E2EEIdentityInputBody {
     /// The identity public key.
     #[serde(rename = "identityKey")]
     pub identity_key: String,
-    /// Start fresh: replace a different existing identity key. This removes every device, key package, waiting Welcome, approval message, device list, passkey wrap and the account record of the old identity.
+    /// Start fresh: replace a different existing identity key. This removes every device, key package, waiting Welcome, approval message, device list, passkey wrap, passkey hand-off and the account record of the old identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset: Option<bool>,
 }
@@ -2169,6 +2169,39 @@ pub struct E2EEOwnDirectory {
     /// Absent until the account's first device publishes an identity key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<E2EEIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EEPasskeyHandoff {
+    /// The passkey's WebAuthn credential ID, base64url without padding, as allowCredentials lists it. Open the sealed result with it.
+    #[serde(rename = "credentialId")]
+    pub credential_id: String,
+    /// After this the page can no longer take the secret.
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    /// Give this to the browser page; it is not secret.
+    pub id: String,
+    /// The passkey the hand-off is for.
+    #[serde(rename = "passkeyId")]
+    pub passkey_id: String,
+    /// 32 random bytes. Keep them in the app: the page takes them from the server with an assertion of the passkey and seals them into its result, which shows the app that page made it.
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EEPasskeyHandoffInputBody {
+    /// The passkey to turn on, as the passkey list gives it. Only an assertion of this passkey releases the secret.
+    #[serde(rename = "passkeyId")]
+    pub passkey_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EEPasskeyHandoffSecret {
+    /// The 32 bytes the app received when it created the hand-off.
+    pub secret: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

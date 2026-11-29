@@ -1728,6 +1728,365 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
     assert!(phone.client.read().e2ee.passkeys_vanished);
 }
 
+/// The browser coming back to the app's loopback port.
+fn visit(rt: &Runtime, port: u16, target: &str) -> u16 {
+    rt.block_on(async {
+        reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}{target}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+}
+
+/// A turn-on page's answer sealed by someone who only read the page
+/// address: `secret` is theirs, or `None` for a hand-off without one.
+fn forged_answer(page: &str, credential: &[u8], secret: Option<&[u8]>) -> (u16, String) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let url = url::Url::parse(page).unwrap();
+    let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let key: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(&query["unlock"])
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sealed = match secret {
+        Some(secret) => super::core::seal_handoff_with_secret(&key, credential, &[5; 32], secret),
+        None => super::core::seal_handoff(&key, credential, &[5; 32]),
+    }
+    .unwrap();
+    (
+        query["port"].parse().unwrap(),
+        format!("/callback?unlock={}", URL_SAFE_NO_PAD.encode(sealed)),
+    )
+}
+
+#[test]
+fn a_passkey_turned_on_here_adds_a_device_while_no_other_device_runs() {
+    use crate::browser_sign_in::{BrowserSignInError, BrowserTurnOn, ReturnPage};
+    use crate::store::e2ee::{AccountPasskey, TurnOnFailure, TurningOn, WrappedPasskey};
+    let rt = runtime().unwrap();
+    let backend = E2eeBackend::new();
+    let (da, db, da2) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let phone = person(
+        &rt,
+        &backend,
+        "alice",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        da.path(),
+        &VaultKey::random(),
+    );
+    let bob = person(
+        &rt,
+        &backend,
+        "bob",
+        "dm-alice",
+        "m-alice",
+        "alice",
+        db.path(),
+        &VaultKey::random(),
+    );
+    ready(&phone);
+    ready(&bob);
+    bob.engine.hurry_let_in();
+    phone.engine.start_chat("dm-bob");
+    wait_until(&bob.client, WAIT, "bob's side on", |w| {
+        w.e2ee.is_on("dm-alice")
+    });
+
+    // Alice's only encrypted device is this app, and she has two passkeys,
+    // neither of which can add devices yet.
+    let (credential, prf) = (b"yubikey-credential".as_slice(), [42u8; 32]);
+    backend.add_passkey("alice", "pk1", "YubiKey", credential);
+    backend.add_passkey("alice", "pk2", "Phone", b"phone-credential");
+    for _ in 0..200 {
+        if phone
+            .client
+            .read()
+            .e2ee
+            .account_passkeys
+            .as_ref()
+            .is_some_and(|p| p.len() == 2)
+        {
+            break;
+        }
+        // As Settings asks while it shows them.
+        phone.engine.want_passkeys();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    {
+        let w = phone.client.read();
+        assert_eq!(
+            w.e2ee.account_passkeys,
+            Some(vec![
+                AccountPasskey {
+                    id: "pk1".into(),
+                    name: "YubiKey".into()
+                },
+                AccountPasskey {
+                    id: "pk2".into(),
+                    name: "Phone".into()
+                },
+            ])
+        );
+        assert_eq!(w.e2ee.passkeys, Some(Vec::new()));
+    }
+    let done = ReturnPage {
+        title: "Return to IRCord".into(),
+        body: "You can close this tab.".into(),
+    };
+    let api = phone.client.api().clone();
+
+    // Someone who read the page address seals an answer of their own: one
+    // without the hand-off's secret, or with another secret, does not open,
+    // so nothing can be sealed under it.
+    for secret in [None, Some([3u8; 32].as_slice())] {
+        let turn_on = rt.block_on(BrowserTurnOn::start(&api, "pk1")).unwrap();
+        let (port, target) = forged_answer(turn_on.page(), credential, secret);
+        let waiting = {
+            let done = done.clone();
+            rt.spawn(async move { turn_on.finish(&done).await })
+        };
+        assert_eq!(visit(&rt, port, &target), 200);
+        let result = rt.block_on(waiting).unwrap();
+        assert!(
+            matches!(result, Err(BrowserSignInError::Unlock(_))),
+            "{result:?}"
+        );
+    }
+
+    // A server that names another credential for the passkey (and has its
+    // page answer with it): the wrap opens nothing that passkey's prompt
+    // gives, so the wraps list shows the mismatch and the wrap goes again.
+    backend.misname_handoff("alice", b"not-the-yubikey");
+    let turn_on = rt.block_on(BrowserTurnOn::start(&api, "pk1")).unwrap();
+    let (port, target) = backend
+        .turn_on_answer("alice", turn_on.page(), &prf)
+        .unwrap();
+    let waiting = {
+        let done = done.clone();
+        rt.spawn(async move { turn_on.finish(&done).await })
+    };
+    assert_eq!(visit(&rt, port, &target), 200);
+    phone
+        .engine
+        .turn_on_passkey(rt.block_on(waiting).unwrap().unwrap());
+    wait_until(&phone.client, WAIT, "the misnamed passkey refused", |w| {
+        w.e2ee.turning_on
+            == TurningOn::Failed {
+                passkey: "pk1".into(),
+                failure: TurnOnFailure::WhichPasskey,
+            }
+    });
+    assert!(
+        backend.wrap("alice", "pk1").is_none(),
+        "the wrap went again"
+    );
+
+    // The page this app opened: the server gave it the secret for an
+    // assertion of that passkey. The address carries the hand-off, never
+    // the secret.
+    let turn_on = rt.block_on(BrowserTurnOn::start(&api, "pk1")).unwrap();
+    let page = url::Url::parse(turn_on.page()).unwrap();
+    assert_eq!(page.path(), crate::browser_sign_in::UNLOCK_PAGE);
+    let query: std::collections::HashMap<_, _> = page.query_pairs().into_owned().collect();
+    assert_eq!(query["passkey"], "pk1");
+    assert_eq!(query["handoff"].len(), 22);
+    assert!(!query.contains_key("secret"));
+    let (port, target) = backend
+        .turn_on_answer("alice", turn_on.page(), &prf)
+        .unwrap();
+    // Another account's browser cannot take this hand-off's secret.
+    assert!(
+        backend
+            .turn_on_answer("mallory", turn_on.page(), &prf)
+            .is_none()
+    );
+    let waiting = {
+        let done = done.clone();
+        rt.spawn(async move { turn_on.finish(&done).await })
+    };
+    assert_eq!(visit(&rt, port, &target), 200);
+    let result = rt.block_on(waiting).unwrap().unwrap();
+    assert_eq!(result.passkey, "pk1");
+    phone.engine.turn_on_passkey(result);
+    wait_until(&phone.client, WAIT, "the passkey turned on", |w| {
+        w.e2ee.turning_on
+            == TurningOn::Done {
+                passkey: "pk1".into(),
+            }
+            && w.e2ee.passkeys
+                == Some(vec![WrappedPasskey {
+                    id: "pk1".into(),
+                    name: "YubiKey".into(),
+                }])
+    });
+    assert!(backend.wrap("alice", "pk1").is_some());
+    assert!(
+        backend.record_counter("alice").is_some(),
+        "the phone wrote the account record"
+    );
+    phone.engine.dismiss_turn_on();
+    wait_until(&phone.client, WAIT, "the note read", |w| {
+        w.e2ee.turning_on == TurningOn::Idle
+    });
+    drop(phone);
+
+    // A new device, with nobody of Alice's there to approve it, joins with
+    // that passkey alone and learns the chat from the record.
+    let server = CannedServer::start(&rt);
+    backend.serve_device(&server, "alice");
+    let snapshot = e2ee_snapshot("alice", "dm-bob", "m-bob", "bob");
+    let laptop = device(
+        &rt,
+        server,
+        &snapshot,
+        da2.path(),
+        &VaultKey::random(),
+        "dm-bob",
+    );
+    wait_until(&laptop.client, WAIT, "the laptop to wait", |w| {
+        matches!(&w.e2ee.device, DeviceState::Waiting { .. })
+            && w.e2ee.passkeys.as_ref().is_some_and(|p| p.len() == 1)
+    });
+    assert_eq!(
+        laptop.client.read().e2ee.account_passkeys,
+        None,
+        "a device without the identity key turns none on"
+    );
+    // Nor can it seal a wrap with a hand-off it is given.
+    let key = super::core::HandoffKey::generate().unwrap();
+    let sealed =
+        super::core::seal_handoff_with_secret(&key.public_key(), credential, &prf, &[8; 32])
+            .unwrap();
+    laptop
+        .engine
+        .turn_on_passkey(crate::browser_sign_in::TurnOnResult {
+            passkey: "pk2".into(),
+            unlock: key.open_with_secret(&sealed, &[8; 32], credential).unwrap(),
+        });
+    wait_until(&laptop.client, WAIT, "the refusal", |w| {
+        w.e2ee.turning_on
+            == TurningOn::Failed {
+                passkey: "pk2".into(),
+                failure: TurnOnFailure::NeedsKey,
+            }
+    });
+    assert!(backend.wrap("alice", "pk2").is_none());
+    laptop.engine.add_with_handoff(hand_off(credential, &prf));
+    wait_until(&laptop.client, WAIT, "the laptop added", |w| {
+        w.e2ee.device == DeviceState::Ready { approver: true } && w.e2ee.added_with_passkey
+    });
+    assert!(
+        laptop.client.read().e2ee.is_on("dm-bob"),
+        "the record carried the conversation"
+    );
+    for _ in 0..400 {
+        bob.engine.poke();
+        laptop.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        if !laptop.client.read().e2ee.let_in.contains_key("dm-bob") {
+            break;
+        }
+    }
+    assert!(
+        !laptop.client.read().e2ee.let_in.contains_key("dm-bob"),
+        "bob let the laptop in"
+    );
+    assert!(backend.plaintext().is_empty(), "{:?}", backend.plaintext());
+}
+
+/// What a turn-on page returned, opened with its secret: the hand-off
+/// itself is the browser test's business.
+fn turn_on_result(
+    passkey: &str,
+    credential: &[u8],
+    prf: &[u8; 32],
+) -> crate::browser_sign_in::TurnOnResult {
+    let key = super::core::HandoffKey::generate().unwrap();
+    let secret = [8u8; 32];
+    let sealed =
+        super::core::seal_handoff_with_secret(&key.public_key(), credential, prf, &secret).unwrap();
+    crate::browser_sign_in::TurnOnResult {
+        passkey: passkey.into(),
+        unlock: key.open_with_secret(&sealed, &secret, credential).unwrap(),
+    }
+}
+
+/// The record cannot be written right after a passkey is turned on (the
+/// server does not answer a read): it is written on a later sync, so a
+/// device that joins with the passkey still learns the chats.
+#[test]
+fn a_record_that_fails_right_after_turning_a_passkey_on_is_written_later() {
+    use crate::store::e2ee::TurningOn;
+    let rt = runtime().unwrap();
+    let backend = E2eeBackend::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = person(
+        &rt,
+        &backend,
+        "alice",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        da.path(),
+        &VaultKey::random(),
+    );
+    let bob = person(
+        &rt,
+        &backend,
+        "bob",
+        "dm-alice",
+        "m-alice",
+        "alice",
+        db.path(),
+        &VaultKey::random(),
+    );
+    ready(&phone);
+    ready(&bob);
+    phone.engine.start_chat("dm-bob");
+    wait_until(&bob.client, WAIT, "bob's side on", |w| {
+        w.e2ee.is_on("dm-alice")
+    });
+    let credential = b"yubikey-credential".as_slice();
+    backend.add_passkey("alice", "pk1", "YubiKey", credential);
+    backend.fail_record_reads("alice", 1);
+    phone
+        .engine
+        .turn_on_passkey(turn_on_result("pk1", credential, &[42; 32]));
+    wait_until(&phone.client, WAIT, "the passkey turned on", |w| {
+        w.e2ee.turning_on
+            == TurningOn::Done {
+                passkey: "pk1".into(),
+            }
+    });
+    assert!(backend.wrap("alice", "pk1").is_some());
+    assert!(
+        backend.record_counter("alice").is_none(),
+        "the first write failed"
+    );
+    for _ in 0..200 {
+        if backend.record_counter("alice").is_some() {
+            break;
+        }
+        phone.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        backend.record_counter("alice").is_some(),
+        "the record is written on a later sync"
+    );
+}
+
 /// A hostile server labels a signed-out device's key package, and then
 /// another account's, as the key package of a device the account's list
 /// names (`docs/wire.md` 7.4.5): neither the account's own device nor the

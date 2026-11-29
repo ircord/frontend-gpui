@@ -9,8 +9,10 @@
 //! A desktop app reaches a passkey only through a page in the system
 //! browser, which seals the passkey's secret to a one-time key of this app
 //! ([`crate::browser_sign_in`]); the core opens it and keeps the secret
-//! inside. This app never seals a wrap: a passkey is turned on where the
-//! browser prompts for it directly, in the web client.
+//! inside. Such a result only opens a wrap the server stores, except one
+//! that carries the hand-off secret this app got from its server for
+//! turning that passkey on (`docs/wire.md` 12.5.1): only that one seals a
+//! wrap ([`Engine::turn_on_passkey`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
@@ -28,8 +30,12 @@ use super::super::vault::{Conversation, DeviceNotice, Notes, Record};
 use super::{Engine, Inner, Result, api_err, key32, server_name};
 use crate::api::ApiError;
 use crate::api::e2ee::{bytes, encode};
+use crate::browser_sign_in::TurnOnResult;
 use crate::store::Changes;
-use crate::store::e2ee::{self as view, UnlockFailure, Unlocking, WrappedPasskey};
+use crate::store::e2ee::{
+    self as view, AccountPasskey, TurnOnFailure, TurningOn, UnlockFailure, Unlocking,
+    WrappedPasskey,
+};
 
 /// What the engine keeps in memory for this.
 #[derive(Default)]
@@ -48,7 +54,13 @@ pub(super) struct Passkeys {
     pub fresh: BTreeSet<String>,
     /// When the passkeys that can add devices were last read.
     pub wraps_read: Option<Instant>,
+    /// When all the account's passkeys were last read.
+    pub all_read: Option<Instant>,
 }
+
+/// How often a device holding the identity key reads all the account's
+/// passkeys while Settings does not ask for them.
+const ALL_PASSKEYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -169,6 +181,34 @@ impl Engine {
             }
         };
         let mut vanished = false;
+        // A device holding the identity key can turn any of the account's
+        // passkeys on, so it reads them all: when Settings shows them, when
+        // the passkeys that can add devices changed, and now and then.
+        let holds = inner.device.as_ref().is_some_and(|d| d.holds_identity());
+        let ids = |l: &c::E2EEWrappedPasskeys| -> Vec<String> {
+            l.passkeys.iter().map(|p| p.passkey_id.clone()).collect()
+        };
+        let changed = inner.passkeys.wraps.as_ref().map(ids) != Some(ids(&list));
+        let since = inner.passkeys.all_read.map(|at| at.elapsed());
+        // Settings asks on every frame it draws: once in a few seconds is
+        // enough.
+        let wanted = self.shared.passkeys_wanted.swap(false, Ordering::SeqCst)
+            && since.is_none_or(|s| s >= std::time::Duration::from_secs(2));
+        let due = since.is_none_or(|s| s >= ALL_PASSKEYS_EVERY);
+        let all = if holds && (wanted || changed || due) {
+            inner.passkeys.all_read = Some(Instant::now());
+            match self.api().passkeys().await {
+                Ok(p) => Some(p.passkeys),
+                Err(e) => {
+                    log::debug!("e2ee: list passkeys: {e}");
+                    // Tried again on the next sync.
+                    inner.passkeys.all_read = None;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if inner.device.is_some() {
             let had = Self::notes(inner).had_wraps;
             let has = !list.passkeys.is_empty();
@@ -183,13 +223,24 @@ impl Engine {
             // The operator's password reset removes every passkey, and so
             // every wrap: said once, when no passkey is left at all.
             if had && !has {
-                vanished = self
-                    .api()
-                    .passkeys()
-                    .await
-                    .is_ok_and(|p| p.passkeys.is_empty());
+                vanished = match &all {
+                    Some(all) => all.is_empty(),
+                    None => self
+                        .api()
+                        .passkeys()
+                        .await
+                        .is_ok_and(|p| p.passkeys.is_empty()),
+                };
             }
         }
+        let all: Option<Vec<AccountPasskey>> = all.map(|all| {
+            all.into_iter()
+                .map(|p| AccountPasskey {
+                    id: p.id,
+                    name: p.name,
+                })
+                .collect()
+        });
         let shown: Vec<WrappedPasskey> = list
             .passkeys
             .iter()
@@ -201,11 +252,23 @@ impl Engine {
         inner.passkeys.wraps = Some(list.clone());
         let rp = list.rp_id.clone();
         self.change(|w| {
-            if w.e2ee.passkeys.as_ref() == Some(&shown) && w.e2ee.passkey_rp == rp && !vanished {
+            // What could not be read stays as it was; a device without the
+            // identity key shows none.
+            let all = match all {
+                Some(all) => Some(all),
+                None if holds => w.e2ee.account_passkeys.clone(),
+                None => None,
+            };
+            if w.e2ee.passkeys.as_ref() == Some(&shown)
+                && w.e2ee.passkey_rp == rp
+                && w.e2ee.account_passkeys == all
+                && !vanished
+            {
                 return Changes::default();
             }
             w.e2ee.passkeys = Some(shown);
             w.e2ee.passkey_rp = rp;
+            w.e2ee.account_passkeys = all;
             w.e2ee.passkeys_vanished |= vanished;
             Changes::topic(view::TOPIC)
         });
@@ -231,6 +294,142 @@ impl Engine {
                 Err(e) => engine.error("", Some(api_err(e))),
             }
             engine.refresh_wraps(&mut inner).await;
+        });
+    }
+
+    // ---- Turning a passkey on from this device ----
+
+    /// Settings is showing the account's passkeys: read them again on the
+    /// next sync, which this asks for.
+    pub fn want_passkeys(&self) {
+        self.shared.passkeys_wanted.store(true, Ordering::SeqCst);
+        self.poke();
+    }
+
+    /// The browser page for turning `passkey` on is open.
+    pub fn turn_on_started(&self, passkey: &str) {
+        let passkey = passkey.to_string();
+        self.change(|w| {
+            w.e2ee.turning_on = TurningOn::Busy { passkey };
+            Changes::topic(view::TOPIC)
+        });
+    }
+
+    /// Turning `passkey` on ended before a wrap could be sealed: show why,
+    /// or nothing when the person cancelled.
+    pub fn turn_on_failed(&self, passkey: &str, failure: Option<TurnOnFailure>) {
+        let passkey = passkey.to_string();
+        self.change(|w| {
+            w.e2ee.turning_on = match failure {
+                Some(failure) => TurningOn::Failed { passkey, failure },
+                None => TurningOn::Idle,
+            };
+            Changes::topic(view::TOPIC)
+        });
+    }
+
+    /// Let a passkey add devices, with what the browser page returned for
+    /// it (`docs/wire.md` 12.5.1): seal the identity key under the passkey's
+    /// output, store it for that passkey, check that the server names that
+    /// passkey's credential for it (removing the wrap again when it does
+    /// not, as the web client does), then write the account record.
+    pub fn turn_on_passkey(&self, result: TurnOnResult) {
+        let passkey = result.passkey.clone();
+        {
+            let passkey = passkey.clone();
+            self.change(|w| {
+                w.e2ee.turning_on = TurningOn::Storing { passkey };
+                Changes::topic(view::TOPIC)
+            });
+        }
+        self.spawn(move |engine| async move {
+            let mut inner = engine.shared.inner.lock().await;
+            let outcome = engine.turn_on_now(&mut inner, &result).await;
+            drop(result);
+            if let Err(f) = &outcome {
+                log::info!("e2ee: a passkey was not turned on: {f:?}");
+            }
+            engine.change(|w| {
+                w.e2ee.turning_on = match outcome {
+                    Ok(()) => TurningOn::Done { passkey },
+                    Err(failure) => TurningOn::Failed { passkey, failure },
+                };
+                Changes::topic(view::TOPIC)
+            });
+        });
+    }
+
+    async fn turn_on_now(
+        &self,
+        inner: &mut Inner,
+        result: &TurnOnResult,
+    ) -> Result<(), TurnOnFailure> {
+        let other = |e: String| TurnOnFailure::Other(e);
+        let Some((device, key)) = inner
+            .device
+            .as_ref()
+            .filter(|d| d.holds_identity())
+            .and_then(|d| Some((d, d.identity_key()?)))
+        else {
+            return Err(TurnOnFailure::NeedsKey);
+        };
+        // The identity this device holds must be the account's current one:
+        // after a fresh start elsewhere, a wrap of the old one would open for
+        // no new device.
+        let generation = self
+            .api()
+            .e2ee_directory()
+            .await
+            .map_err(|e| other(api_err(e)))?
+            .identity
+            .filter(|i| key32(&i.identity_key).is_ok_and(|k| k == key))
+            .map(|i| i.generation)
+            .ok_or(TurnOnFailure::NeedsKey)?;
+        let wrap = device
+            .seal_passkey_wrap_from_handoff(&result.unlock)
+            .map_err(|e| other(e.to_string()))?;
+        self.api()
+            .e2ee_put_passkey_wrap(&result.passkey, generation, &wrap)
+            .await
+            .map_err(|e| other(api_err(e)))?;
+        // The server stores the wrap without reading it: a wrap stored under
+        // another passkey than its credential's could never be opened, and
+        // removing the passkey that made it would not remove it.
+        let list = match self.api().e2ee_passkey_wraps().await {
+            Ok(list) => list,
+            Err(e) => {
+                log::debug!("e2ee: check the stored wrap: {e}");
+                self.refresh_wraps(inner).await;
+                return Err(TurnOnFailure::CheckFailed);
+            }
+        };
+        let stored = list
+            .passkeys
+            .iter()
+            .find(|p| p.passkey_id == result.passkey);
+        if !stored.is_some_and(|p| {
+            bytes(&p.credential_id).is_ok_and(|id| id == result.unlock.credential_id)
+        }) {
+            if let Err(e) = self.api().e2ee_delete_passkey_wrap(&result.passkey).await {
+                log::warn!("e2ee: remove a wrap of another passkey: {e}");
+            }
+            self.refresh_wraps(inner).await;
+            return Err(TurnOnFailure::WhichPasskey);
+        }
+        self.refresh_wraps(inner).await;
+        // A device that joins with this passkey learns the chats from the
+        // record: one that could not be written now is tried on a later sync.
+        if !self.write_record(inner, Vec::new()).await {
+            self.shared.record_dirty.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// The person read that a passkey was turned on, or why not.
+    pub fn dismiss_turn_on(&self) {
+        self.change(|w| {
+            w.e2ee.turning_on = TurningOn::Idle;
+            Changes::topic(view::TOPIC)
         });
     }
 
@@ -458,7 +657,9 @@ impl Engine {
         for r in &records {
             self.publish_conversation(inner, r);
         }
-        self.write_record(inner, Vec::new()).await;
+        if !self.write_record(inner, Vec::new()).await {
+            self.shared.record_dirty.store(true, Ordering::SeqCst);
+        }
         Self::with_notes(inner, |n| n.unlock_pending = false);
         Ok(())
     }
@@ -647,23 +848,40 @@ impl Engine {
     /// devices: merge this device's changes into the server's record and
     /// write it with the next counter; when another device wrote first, read,
     /// merge and write again. `devices` are entries to add.
-    pub(super) async fn write_record(&self, inner: &mut Inner, devices: Vec<RecordDevice>) {
-        if !inner.device.as_ref().is_some_and(|d| d.holds_identity()) {
-            return;
-        }
+    ///
+    /// Returns `false` when the write failed in a way a later try can fix
+    /// (the server did not answer, or others kept writing first), so the
+    /// caller tries again on a later sync; `true` when the record is written,
+    /// unchanged, or not this device's to write.
+    pub(super) async fn write_record(&self, inner: &mut Inner, devices: Vec<RecordDevice>) -> bool {
+        let Some(key) = inner
+            .device
+            .as_ref()
+            .filter(|d| d.holds_identity())
+            .and_then(|d| d.identity_key())
+        else {
+            return true;
+        };
         let has_wraps = inner
             .passkeys
             .wraps
             .as_ref()
             .is_some_and(|w| !w.passkeys.is_empty());
         if !has_wraps {
-            return;
+            return true;
         }
         let Ok(directory) = self.api().e2ee_directory().await else {
-            return;
+            return false;
         };
-        let Some(generation) = directory.identity.as_ref().map(|i| i.generation) else {
-            return;
+        // Someone started fresh elsewhere: this device's identity is not the
+        // account's any more, and a record it sealed would open for nobody.
+        let Some(generation) = directory
+            .identity
+            .as_ref()
+            .filter(|i| key32(&i.identity_key).is_ok_and(|k| k == key))
+            .map(|i| i.generation)
+        else {
+            return true;
         };
         let current: Vec<String> = directory
             .devices
@@ -673,8 +891,11 @@ impl Engine {
         let notes = Self::notes(inner);
         let marks = notes.marks.clone();
         for _ in 0..3 {
-            let Some(server) = self.read_record(inner).await else {
-                return;
+            let server = match self.fetch_record(inner).await {
+                RecordRead::Opened(record) => record,
+                // One that does not open stays; another device rewrites it.
+                RecordRead::Refused => return true,
+                RecordRead::Failed => return false,
             };
             let fresh = server.is_empty();
             let mut extra = devices.clone();
@@ -714,7 +935,7 @@ impl Engine {
             );
             if !fresh && merged == server {
                 self.clear_marks(inner, &marks);
-                return;
+                return true;
             }
             let json = Value::Object(merged).to_string();
             let too_large = json.len() > rules::RECORD_MAX_BYTES;
@@ -727,20 +948,20 @@ impl Engine {
             });
             if too_large {
                 log::warn!("e2ee: the account record is too large to write");
-                return;
+                return true;
             }
             let Some(device) = inner.device.as_ref() else {
-                return;
+                return true;
             };
             let sealed = match device.seal_account_record(&json) {
                 Ok(s) => s,
                 Err(e) => {
                     log::warn!("e2ee: seal the account record: {e}");
-                    return;
+                    return true;
                 }
             };
             let Some(counter) = rules::encoded_counter(&sealed) else {
-                return;
+                return true;
             };
             match self
                 .api()
@@ -757,15 +978,16 @@ impl Engine {
                     }
                     self.clear_marks(inner, &marks);
                     self.publish_added(inner);
-                    return;
+                    return true;
                 }
                 Err(ApiError::Http { status: 409, .. }) => continue,
                 Err(e) => {
                     log::info!("e2ee: write the account record: {e}");
-                    return;
+                    return false;
                 }
             }
         }
+        false
     }
 
     /// All of this device's verification marks, for a record that does not
@@ -852,8 +1074,12 @@ impl Engine {
             .wraps
             .as_ref()
             .is_some_and(|w| !w.passkeys.is_empty());
-        if has_wraps && self.shared.record_dirty.swap(false, Ordering::SeqCst) {
-            self.write_record(inner, Vec::new()).await;
+        if has_wraps
+            && self.shared.record_dirty.swap(false, Ordering::SeqCst)
+            && !self.write_record(inner, Vec::new()).await
+        {
+            // Tried again on the next sync.
+            self.shared.record_dirty.store(true, Ordering::SeqCst);
         }
     }
 
