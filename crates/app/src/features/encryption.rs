@@ -13,7 +13,9 @@
 //!   code and its QR code to verify the other person, and a search of this
 //!   device's encrypted messages;
 //! - banners: the other person started fresh, a message arrived
-//!   unencrypted, this device is not approved yet;
+//!   unencrypted, this device is not approved yet, it waits to be let into
+//!   the chat after a passkey added it; and on every page, a device of the
+//!   account that another device added (with a system notification);
 //! - in the composer, "Encrypted message to …"; sending, replies and files in
 //!   an encrypted conversation go through the engine, never in the clear;
 //! - in the timeline, the parts of long messages and events this client does
@@ -39,7 +41,7 @@ use ircord_client::Client;
 use ircord_client::e2ee::Engine;
 use ircord_client::e2ee::engine as e2ee_rules;
 use ircord_client::e2ee::vault::{Unreadable, VaultKey};
-use ircord_client::store::e2ee::{self as view, Attention, Blocked, Shown};
+use ircord_client::store::e2ee::{self as view, Attention, Blocked, ListHold, Shown};
 use ircord_client::store::people;
 use ircord_client::store::{Changes, Workspace};
 
@@ -92,6 +94,11 @@ pub fn init(cx: &mut App) {
             };
             if check {
                 ensure(session, cx);
+            }
+            if let SessionEvent::Changed(changes) = event
+                && changes.touches(view::TOPIC)
+            {
+                alert_new_devices(session, cx);
             }
         })
         .detach();
@@ -148,6 +155,8 @@ pub fn init(cx: &mut App) {
             .order(menu_order::member::ENCRYPTED_MESSAGE),
         );
         r.banners.add(Slot::new("encryption", banner).order(5));
+        r.banners
+            .add(Slot::new("encryption-devices", devices_banner).order(4));
         r.composer
             .above
             .add(Slot::new("encryption", composer_note).order(5));
@@ -615,6 +624,8 @@ enum Part {
     Lock,
     Banner,
     Composer,
+    /// Devices of the account that another device added, on every page.
+    Devices,
 }
 
 #[derive(Default)]
@@ -678,6 +689,7 @@ impl Render for Watched {
             Part::Lock => self.lock(&theme, cx).into_any_element(),
             Part::Banner => self.banner(&theme, cx),
             Part::Composer => self.note(&theme, cx),
+            Part::Devices => self.devices(&theme, cx),
         }
     }
 }
@@ -835,6 +847,58 @@ impl Watched {
                 .test_support()
                 .into_any_element();
         }
+        let waiting = with(&self.session, cx, |w| {
+            w.e2ee.let_in.get(&self.conversation).copied()
+        })
+        .flatten();
+        if let Some(since) = waiting.filter(|_| on && ready) {
+            let long = chrono::Utc::now().timestamp_millis() - since
+                >= ircord_client::e2ee::passkey::LET_IN_OFFER
+                && groups::group_of(&session, &conversation, cx).is_none();
+            let mut strip =
+                strip("encryption-banner-let-in", theme.warning, theme).child(text_column(
+                    if long {
+                        t!("encryption-let-in-waiting-long", name = name.clone())
+                    } else {
+                        t!("encryption-let-in-waiting", name = name.clone())
+                    },
+                    theme,
+                ));
+            if long {
+                strip = strip.child(
+                    Button::new("encryption-banner-start-over")
+                        .small()
+                        .label(t!("encryption-let-in-start-over"))
+                        .on_click(move |_, _, cx| {
+                            if let Some(engine) = engine(&session, cx) {
+                                engine.start_over(&conversation);
+                            }
+                        }),
+                );
+            }
+            return strip.test_support().into_any_element();
+        }
+        let held = with(&session, cx, |w| {
+            w.e2ee
+                .held_back_in(&conversation)
+                .into_iter()
+                .map(|(account, why)| {
+                    let own = account.eq_ignore_ascii_case(&w.e2ee.account);
+                    let who = (!own).then(|| groups::name_of(w, &account));
+                    held_text(who.as_deref(), why)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        if ready && !held.is_empty() {
+            let text = held.join(" ");
+            return strip("encryption-banner-held", theme.warning, theme)
+                .role(Role::Status)
+                .aria_label(SharedString::from(text.clone()))
+                .child(text_column(text, theme))
+                .test_support()
+                .into_any_element();
+        }
         if on && !ready {
             return strip("encryption-banner-not-ready", theme.warning, theme)
                 .child(text_column(t!("encryption-banner-not-ready").into(), theme))
@@ -850,6 +914,47 @@ impl Watched {
                 .into_any_element();
         }
         div().into_any_element()
+    }
+
+    fn devices(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(first) = with(&self.session, cx, |w| w.e2ee.notices.first().cloned()).flatten()
+        else {
+            return div().into_any_element();
+        };
+        let (s1, s2, device) = (
+            self.session.clone(),
+            self.session.clone(),
+            first.device.clone(),
+        );
+        let text = crate::settings::encryption::notice_text(&first);
+        strip("encryption-banner-device", theme.warning, theme)
+            .aria_label(SharedString::from(text.clone()))
+            .child(text_column(text, theme))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("encryption-banner-device-review")
+                            .small()
+                            .label(t!("encryption-added-review"))
+                            .on_click(move |_, _, cx| {
+                                crate::settings::open(&s1, Some("encryption-devices"), cx)
+                            }),
+                    )
+                    .child(
+                        Button::new("encryption-banner-device-dismiss")
+                            .small()
+                            .label(t!("encryption-added-dismiss"))
+                            .on_click(move |_, _, cx| {
+                                if let Some(engine) = engine(&s2, cx) {
+                                    engine.dismiss_notice(&device);
+                                }
+                            }),
+                    ),
+            )
+            .test_support()
+            .into_any_element()
     }
 
     fn note(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -912,6 +1017,23 @@ impl Watched {
     }
 }
 
+/// Why someone's new devices are on hold in a chat: their device list did
+/// not check (`docs/wire.md` 7.4.5). `who` is `None` for this account.
+pub fn held_text(who: Option<&str>, why: ListHold) -> String {
+    let reason = match why {
+        ListHold::Withheld => t!("encryption-held-withheld"),
+        ListHold::Older => t!("encryption-held-older"),
+        ListHold::Conflicting => t!("encryption-held-conflicting"),
+        ListHold::OtherAccount => t!("encryption-held-other-account"),
+        ListHold::Invalid => t!("encryption-held-invalid"),
+        ListHold::Unanchored => t!("encryption-held-unanchored"),
+    };
+    match who {
+        None => t!("encryption-held-own", reason = reason),
+        Some(name) => t!("encryption-held", name = name, reason = reason),
+    }
+}
+
 /// The engine's short error codes, in words; anything else as it came.
 pub fn error_text(error: &str, name: &str) -> String {
     match error {
@@ -921,6 +1043,10 @@ pub fn error_text(error: &str, name: &str) -> String {
         "not-encrypted" => t!("encryption-error-not-encrypted").into(),
         "peer-no-answer" => t!("encryption-blocked-no-answer", name = name),
         "not-in-group" => t!("encryption-group-not-in").into(),
+        "waiting-let-in" => t!("encryption-error-waiting-let-in", name = name),
+        "list-refused" => t!("encryption-error-list-refused", name = name),
+        "list-missing" => t!("encryption-error-list-missing", name = name),
+        "keys-refused" => t!("encryption-error-keys-refused", name = name),
         other => t!("encryption-error", error = other),
     }
 }
@@ -956,6 +1082,39 @@ fn banner(ctx: &BannerCtx, _window: &mut Window, cx: &mut App) -> Option<AnyElem
     let relevant = with(&ctx.session, cx, |w| w.e2ee.conversation(id).is_some()).unwrap_or(false);
     relevant.then(|| watched(&ctx.session, id, Part::Banner, cx).into_any_element())
 }
+
+/// A device of the account that another device added, on whatever page is
+/// open, until the person dismisses it.
+fn devices_banner(ctx: &BannerCtx, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let any = with(&ctx.session, cx, |w| !w.e2ee.notices.is_empty()).unwrap_or(false);
+    any.then(|| watched(&ctx.session, "", Part::Devices, cx).into_any_element())
+}
+
+/// A system notification for each device the engine noticed since it
+/// started, once (an old notice still waiting to be dismissed shows only on
+/// the page).
+fn alert_new_devices(session: &mut Session, cx: &mut Context<Session>) {
+    let Some(client) = session.client().cloned() else {
+        return;
+    };
+    let notices = client.read().e2ee.notices.clone();
+    for n in notices {
+        if !n.fresh || !cx.default_global::<Alerted>().0.insert(n.device.clone()) {
+            continue;
+        }
+        crate::notify::system(
+            cx,
+            format!("ircord-e2ee-device-{}", n.device),
+            t!("encryption-added-title").into(),
+            crate::settings::encryption::notice_text(&n),
+        );
+    }
+}
+
+/// Device notices this run raised a system notification for.
+#[derive(Default)]
+struct Alerted(std::collections::BTreeSet<String>);
+impl Global for Alerted {}
 
 fn composer_note(ctx: &ComposerCtx, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let relevant = with(&ctx.session, cx, |w| {
@@ -1594,6 +1753,13 @@ mod tests {
     #[test]
     fn errors_have_words() {
         assert!(error_text("peer-not-set-up", "Bob").contains("Bob"));
+        assert!(error_text("list-refused", "Bob").contains("Bob"));
+        assert!(error_text("list-missing", "Bob").contains("Bob"));
+        assert!(error_text("keys-refused", "Bob").contains("Bob"));
+        assert!(super::groups::error_text("list-missing:bob").contains("bob"));
+        assert!(super::groups::error_text("keys-refused:bob").contains("bob"));
+        assert!(super::groups::error_text("list-refused:bob").contains("bob"));
+        assert!(super::groups::error_text("started-fresh:bob").contains("bob"));
         assert!(!error_text("something odd", "Bob").is_empty());
         assert!(!unreadable_text(&Unreadable::BeforeDevice).is_empty());
     }

@@ -69,6 +69,61 @@ pub struct OwnDevice {
     /// Its certificate is signed by the account's identity key.
     pub approved: bool,
     pub key_packages: i64,
+    /// How it was added, as the account record says (only the account's own
+    /// devices can read it).
+    pub added: Option<AddedWith>,
+    /// The passkey's name, when a passkey added it.
+    pub passkey: Option<String>,
+}
+
+pub use crate::e2ee::passkey::AddedWith;
+
+/// A passkey of the account that can add a device to its encrypted chats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WrappedPasskey {
+    /// The backend's ID for the passkey.
+    pub id: String,
+    pub name: String,
+}
+
+/// Adding this device to the encrypted chats with a passkey.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Unlocking {
+    #[default]
+    Idle,
+    /// The browser page is open, or the wrap is being opened.
+    Busy,
+    Failed(UnlockFailure),
+}
+
+/// Why a passkey could not add this device (`docs/wire.md` 12; the plan's
+/// messages).
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnlockFailure {
+    /// The browser or passkey manager gave no secret for the passkey.
+    NoResult,
+    /// The passkey's secret opens no wrap of this account: another
+    /// account's passkey, or an identity from before a fresh start.
+    WrongAccount,
+    /// No passkey of the account can add devices.
+    NoneOn,
+    Other(String),
+}
+
+/// A device of the account that another device added, until the person
+/// dismisses the notice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceNotice {
+    pub device: String,
+    pub label: String,
+    /// When it was added, in milliseconds.
+    pub at: i64,
+    /// How, as the account record says, when it says.
+    pub added: Option<AddedWith>,
+    pub passkey: Option<String>,
+    /// This device found it since it started (not a notice kept from
+    /// before): worth a system notification.
+    pub fresh: bool,
 }
 
 /// Approving another device from this one, with the code it shows.
@@ -301,6 +356,74 @@ pub struct State {
     /// The channel conversation of the group this device started last, so
     /// the view that started it can open it once it is listed.
     pub created: Option<String>,
+    /// The account's passkeys that can add devices, once read.
+    pub passkeys: Option<Vec<WrappedPasskey>>,
+    /// The relying-party ID those passkeys belong to.
+    pub passkey_rp: Option<String>,
+    /// Adding this device with a passkey.
+    pub unlocking: Unlocking,
+    /// This device was just added with a passkey: Settings says what happens
+    /// next.
+    pub added_with_passkey: bool,
+    /// Devices of the account this device did not add.
+    pub notices: Vec<DeviceNotice>,
+    /// Every passkey that could add devices is gone (the operator's password
+    /// reset removes them all): said once.
+    pub passkeys_vanished: bool,
+    /// The account record no longer fits the core's limit.
+    pub record_too_large: bool,
+    /// Conversations this device waits to be let into after a passkey added
+    /// it, with since when (milliseconds).
+    pub let_in: HashMap<String, i64>,
+    /// This account on the home network, as encryption knows it.
+    pub account: String,
+    /// Accounts (lower case) whose device list the core refused when this
+    /// device last read it, and why: their new devices are on hold in every
+    /// conversation with them until a list checks (`docs/wire.md` 7.4.5).
+    pub held_back: HashMap<String, ListHold>,
+}
+
+impl State {
+    /// The accounts of `conversation`, this one first, whose new devices are
+    /// on hold, and why.
+    pub fn held_back_in(&self, conversation: &str) -> Vec<(String, ListHold)> {
+        let mut accounts: Vec<String> = vec![self.account.clone()];
+        if let Some(g) = self.groups.get(conversation) {
+            accounts.extend(g.members.iter().map(|m| m.account.clone()));
+        } else if let Some(c) = self.conversations.get(conversation).filter(|c| c.on) {
+            accounts.push(c.peer.clone());
+        } else {
+            return Vec::new();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        accounts
+            .into_iter()
+            .filter(|a| !a.is_empty() && seen.insert(a.to_lowercase()))
+            .filter_map(|a| {
+                let why = *self.held_back.get(&a.to_lowercase())?;
+                Some((a, why))
+            })
+            .collect()
+    }
+}
+
+/// Why an account's device list was not taken, so that its new devices are
+/// on hold (the core's `ListRefused`, less the cases shown otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListHold {
+    /// The server left the list out, though this device checked one before.
+    Withheld,
+    /// The server showed an older list than one this device checked.
+    Older,
+    /// Another list under the counter of one this device checked.
+    Conflicting,
+    /// The list of another account.
+    OtherAccount,
+    /// A list that does not verify.
+    Invalid,
+    /// This account's own list, on a device that has none to start from
+    /// yet, that does not name it.
+    Unanchored,
 }
 
 impl State {

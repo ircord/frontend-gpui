@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Experimental: a passkey you turned on in the web client can add this app to your encrypted chats with no other device at hand, as Use a passkey beside the approval code or straight from Sign in with your browser; the other devices of your account show a notice for a device they did not add, Settings → Encryption shows how each device was added, and every approved device can now approve the next one. Which devices join an encrypted chat is now decided by the encryption core from the server's answers as they arrived, so a key package the server labels as another device's, or a device list it withholds or swaps, adds nothing; the chat says when someone's new devices are on hold, and a device signed out is also taken out of chats by the other person when your own devices could not. It needs a server and web client updated for it.
+
 ## v0.11.0 — 2026-11-29
 
 ### New

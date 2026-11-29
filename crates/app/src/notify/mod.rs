@@ -180,6 +180,22 @@ fn present(cx: &mut App, toast: Toast, fallback: Option<Chime>) {
     }
 }
 
+/// A system notification of the app's own, with no sound and no
+/// conversation to open (a new device of the account, say).
+pub fn system(cx: &mut App, tag: String, title: String, body: String) {
+    let plan = Plan {
+        toast: Some(false),
+        chime: None,
+    };
+    let note = Note {
+        tag,
+        title,
+        body,
+        chime: None,
+    };
+    play(cx, plan, note, None);
+}
+
 /// Show the settings' test notification, through the same path with sound on.
 pub fn send_test(cx: &mut App) {
     let plan = Plan {

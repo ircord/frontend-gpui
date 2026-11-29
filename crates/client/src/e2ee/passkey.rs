@@ -1,0 +1,442 @@
+//! Adding a device to encrypted chats with a passkey (ircord/issues#236; the
+//! core's `docs/wire.md` section 12): the account record's JSON and how a
+//! device merges it, and the passkey hand-offs a browser page returned to
+//! this app. Everything here is pure (or a small in-memory hold), so it is
+//! tested without the core. Which devices go into the account's device list
+//! and into conversations is the core's decision (admission, 7.4.5), not a
+//! rule here.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use super::core::PasskeyUnlock;
+
+/// The largest record JSON the core seals: 65,536 bytes of UTF-8.
+pub const RECORD_MAX_BYTES: usize = 65_536;
+/// How long the record keeps a conversation turned off, and a removed mark.
+pub const RECORD_OFF_KEEP: i64 = 30 * 24 * 60 * 60_000;
+/// How long this device keeps a device it approved from raising a notice
+/// while the directory does not show it yet.
+pub const APPROVED_KEEP: i64 = 24 * 60 * 60_000;
+/// How often another account's directory is read for letting its devices in
+/// (the core's wait before its member adds one, `docs/wire.md` 7.4.5).
+pub const LET_IN_GRACE: Duration = Duration::from_millis(ircord_e2ee_native::ADD_GRACE_MS);
+/// How long a member waits before trying again to add or remove devices
+/// after it failed to.
+pub const LET_IN_BACKOFF: Duration = Duration::from_secs(10 * 60);
+/// How long a device a passkey added waits to be let into a conversation
+/// before it may start a new group there.
+pub const LET_IN_WAIT: i64 = 7 * 24 * 60 * 60_000;
+/// After this long waiting in a direct chat, the person may start a new
+/// encrypted chat instead: the other person's client may predate the rule.
+pub const LET_IN_OFFER: i64 = 10 * 60_000;
+/// How long a hand-off from a browser page is kept for the engine to use.
+pub const HELD_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// How a device of the account was added (`docs/wire.md` 12.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AddedWith {
+    First,
+    Code,
+    Passkey,
+}
+
+/// One device entry of the account record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordDevice {
+    /// 32 hex digits.
+    #[serde(rename = "deviceId")]
+    pub device_id: String,
+    pub added: AddedWith,
+    /// The passkey's name, when it was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<String>,
+    /// Milliseconds since 1970.
+    pub at: i64,
+}
+
+/// A verification mark this device set or removed, kept until the record
+/// carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkChange {
+    pub account: String,
+    /// Standard base64.
+    pub identity_key: String,
+    pub verified: bool,
+    /// When the person changed it, in milliseconds.
+    pub at: i64,
+}
+
+/// Reads a record's JSON text; anything but an object reads as an empty
+/// record.
+pub fn parse_record(json: &str) -> Map<String, Value> {
+    match serde_json::from_str::<Value>(json) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    }
+}
+
+fn list(record: &Map<String, Value>, key: &str) -> Vec<Value> {
+    record
+        .get(key)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn at_of(v: &Value) -> i64 {
+    v.get("at").and_then(Value::as_i64).unwrap_or(0)
+}
+
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The record's device entries that are well formed.
+pub fn record_devices(record: &Map<String, Value>) -> Vec<RecordDevice> {
+    list(record, "devices")
+        .into_iter()
+        .filter_map(|d| serde_json::from_value::<RecordDevice>(d).ok())
+        .filter(|d| is_hex32(&d.device_id))
+        .collect()
+}
+
+/// A verified identity in the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordMark {
+    pub account: String,
+    /// Standard base64.
+    pub identity_key: String,
+}
+
+/// The verified identities the record carries.
+pub fn record_verified(record: &Map<String, Value>) -> Vec<RecordMark> {
+    list(record, "verified")
+        .iter()
+        .filter_map(|v| {
+            Some(RecordMark {
+                account: v.get("account")?.as_str()?.to_string(),
+                identity_key: v.get("identityKey")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// What this device merges into the record.
+#[derive(Clone, Debug, Default)]
+pub struct RecordUpdate {
+    /// The marks this device changed since its last write (all its marks
+    /// when the record is new).
+    pub marks: Vec<MarkChange>,
+    /// This device's encrypted conversations, as the code handover carries
+    /// them (`conversationId`, `groupId`, `peer`, `on`, `by`, `at`).
+    pub conversations: Vec<Value>,
+    pub devices: Vec<RecordDevice>,
+    /// Devices the account has now: entries of other devices are dropped.
+    pub current: Option<Vec<String>>,
+    /// Now, in milliseconds: what was turned off long ago is dropped.
+    pub now: Option<i64>,
+}
+
+/// Merges this device's changes into the server's record, keeping fields
+/// this client does not know (`docs/wire.md` 12.4).
+///
+/// - Marks: only what this device changed counts, and per account the
+///   newest of the record's mark, the record's removal and this device's
+///   change wins. A removed mark stays as a dated removal (`unverified`, a
+///   field older readers ignore), so another device's older "verified" does
+///   not bring it back.
+/// - Conversations: this device's entry wins unless the server's is newer
+///   by `at`.
+/// - Devices: entries are added or updated; with `current`, those of
+///   devices the account no longer has are dropped. With `now`,
+///   conversations turned off and removals more than [`RECORD_OFF_KEEP`]
+///   old are dropped, so the record does not only grow.
+pub fn merge_record(server: &Map<String, Value>, update: &RecordUpdate) -> Map<String, Value> {
+    struct Entry {
+        mark: Value,
+        verified: bool,
+        at: i64,
+        mine: bool,
+    }
+    let mut newest: BTreeMap<String, Entry> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut offer = |account: &str, entry: Entry, newest: &mut BTreeMap<String, Entry>| {
+        let key = account.to_lowercase();
+        let take = match newest.get(&key) {
+            None => {
+                order.push(key.clone());
+                true
+            }
+            // On equal times this device's change wins: it is the one written.
+            Some(held) => entry.at > held.at || (entry.at == held.at && entry.mine),
+        };
+        if take {
+            newest.insert(key, entry);
+        }
+    };
+    let valid = |v: &Value| {
+        v.get("account").and_then(Value::as_str).is_some()
+            && v.get("identityKey").and_then(Value::as_str).is_some()
+    };
+    for (key, verified) in [("verified", true), ("unverified", false)] {
+        for v in list(server, key).into_iter().filter(valid) {
+            let account = v["account"].as_str().unwrap_or_default().to_string();
+            let at = at_of(&v);
+            offer(
+                &account,
+                Entry {
+                    mark: v,
+                    verified,
+                    at,
+                    mine: false,
+                },
+                &mut newest,
+            );
+        }
+    }
+    for m in &update.marks {
+        let mut mark = newest
+            .get(&m.account.to_lowercase())
+            .map(|e| e.mark.clone())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        mark["account"] = json!(m.account);
+        mark["identityKey"] = json!(m.identity_key);
+        mark["at"] = json!(m.at);
+        offer(
+            &m.account,
+            Entry {
+                mark,
+                verified: m.verified,
+                at: m.at,
+                mine: true,
+            },
+            &mut newest,
+        );
+    }
+    let mut verified = Vec::new();
+    let mut unverified = Vec::new();
+    for key in &order {
+        let Some(e) = newest.get(key) else { continue };
+        if e.verified {
+            verified.push(e.mark.clone());
+        } else if update.now.is_none_or(|now| now - e.at < RECORD_OFF_KEEP) {
+            unverified.push(e.mark.clone());
+        }
+    }
+
+    let mut conversations: Vec<Value> = list(server, "conversations")
+        .into_iter()
+        .filter(|c| c.get("conversationId").and_then(Value::as_str).is_some())
+        .collect();
+    for c in &update.conversations {
+        let Some(id) = c.get("conversationId").and_then(Value::as_str) else {
+            continue;
+        };
+        match conversations
+            .iter_mut()
+            .find(|o| o["conversationId"].as_str() == Some(id))
+        {
+            Some(old) if at_of(old) > at_of(c) => {}
+            Some(old) => {
+                if let (Some(o), Some(n)) = (old.as_object_mut(), c.as_object()) {
+                    for (k, v) in n {
+                        o.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            None => conversations.push(c.clone()),
+        }
+    }
+    if let Some(now) = update.now {
+        conversations.retain(|c| {
+            c.get("on") != Some(&Value::Bool(false)) || now - at_of(c) < RECORD_OFF_KEEP
+        });
+    }
+
+    let raw = list(server, "devices");
+    let mut devices: Vec<Value> = raw
+        .into_iter()
+        .filter(|d| {
+            serde_json::from_value::<RecordDevice>(d.clone()).is_ok_and(|d| is_hex32(&d.device_id))
+        })
+        .collect();
+    for d in &update.devices {
+        let new = serde_json::to_value(d).expect("a device entry serialises");
+        match devices
+            .iter_mut()
+            .find(|o| o["deviceId"].as_str() == Some(d.device_id.as_str()))
+        {
+            Some(old) => {
+                if let (Some(o), Some(n)) = (old.as_object_mut(), new.as_object()) {
+                    for (k, v) in n {
+                        o.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            None => devices.push(new),
+        }
+    }
+    if let Some(current) = &update.current {
+        let current: BTreeSet<String> = current.iter().map(|d| d.to_lowercase()).collect();
+        devices.retain(|d| {
+            d["deviceId"]
+                .as_str()
+                .is_some_and(|id| current.contains(id))
+        });
+    }
+
+    let mut out = server.clone();
+    out.insert("verified".into(), Value::Array(verified));
+    out.insert("unverified".into(), Value::Array(unverified));
+    out.insert("conversations".into(), Value::Array(conversations));
+    out.insert("devices".into(), Value::Array(devices));
+    out
+}
+
+/// The counter of a signed device list or an account record as encoded:
+/// after the version byte, the account (a length byte and its bytes) and the
+/// 32-byte identity key, a big-endian uint64. Both upload routes take it.
+pub fn encoded_counter(bytes: &[u8]) -> Option<i64> {
+    let at = 2 + usize::from(*bytes.get(1)?) + 32;
+    let raw: [u8; 8] = bytes.get(at..at + 8)?.try_into().ok()?;
+    i64::try_from(u64::from_be_bytes(raw))
+        .ok()
+        .filter(|c| *c <= super::core::MAX_RECORD_COUNTER as i64)
+}
+
+/// Hand-offs a browser page returned with a sign-in, by server origin, until
+/// the engine of that server uses one or it expires.
+static HELD: Mutex<Vec<(String, Instant, PasskeyUnlock)>> = Mutex::new(Vec::new());
+
+/// Keep a hand-off the sign-in page returned for `origin`'s engine, which
+/// starts once the sign-in is done. One per origin; a newer one replaces it.
+pub fn hold(origin: &str, unlock: PasskeyUnlock) {
+    let mut held = HELD.lock().unwrap();
+    held.retain(|(o, at, _)| o != origin && at.elapsed() < HELD_FOR);
+    held.push((origin.to_string(), Instant::now(), unlock));
+}
+
+/// The hand-off held for `origin`, taken: it is used once.
+pub fn take(origin: &str) -> Option<PasskeyUnlock> {
+    let mut held = HELD.lock().unwrap();
+    held.retain(|(_, at, _)| at.elapsed() < HELD_FOR);
+    let i = held.iter().position(|(o, _, _)| o == origin)?;
+    Some(held.remove(i).2)
+}
+
+/// Whether a hand-off is held for `origin`.
+pub fn held(origin: &str) -> bool {
+    let mut held = HELD.lock().unwrap();
+    held.retain(|(_, at, _)| at.elapsed() < HELD_FOR);
+    held.iter().any(|(o, _, _)| o == origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn mark(account: &str, verified: bool, at: i64) -> MarkChange {
+        MarkChange {
+            account: account.into(),
+            identity_key: format!("key-{account}"),
+            verified,
+            at,
+        }
+    }
+
+    #[test]
+    fn a_removed_mark_stays_removed_against_an_older_verified() {
+        // Device A verified Bob at 10; device B removed the mark at 20.
+        let a = merge_record(
+            &Map::new(),
+            &RecordUpdate {
+                marks: vec![mark("bob", true, 10)],
+                ..Default::default()
+            },
+        );
+        let b = merge_record(
+            &a,
+            &RecordUpdate {
+                marks: vec![mark("bob", false, 20)],
+                ..Default::default()
+            },
+        );
+        assert!(record_verified(&b).is_empty());
+        // A writes again with its old change: the newer removal holds.
+        let again = merge_record(
+            &b,
+            &RecordUpdate {
+                marks: vec![mark("bob", true, 10)],
+                ..Default::default()
+            },
+        );
+        assert!(record_verified(&again).is_empty());
+        // A device that changed no mark leaves the record's marks alone.
+        let c = merge_record(&a, &RecordUpdate::default());
+        assert_eq!(record_verified(&c).len(), 1);
+    }
+
+    #[test]
+    fn the_record_keeps_unknown_fields_and_prunes_what_is_gone() {
+        let server = parse_record(
+            r#"{"future": 1,
+                "conversations": [{"conversationId": "c1", "groupId": "g", "peer": "bob", "on": false, "at": 0},
+                                  {"conversationId": "c2", "groupId": "h", "peer": "eve", "on": true, "at": 50}],
+                "devices": [{"deviceId": "00000000000000000000000000000001", "added": "first", "at": 1},
+                            {"deviceId": "00000000000000000000000000000002", "added": "code", "at": 2, "extra": true}]}"#,
+        );
+        let merged = merge_record(
+            &server,
+            &RecordUpdate {
+                conversations: vec![
+                    json!({"conversationId": "c2", "groupId": "old", "peer": "eve", "on": true, "at": 10}),
+                    json!({"conversationId": "c3", "groupId": "i", "peer": "dan", "on": true, "at": 70}),
+                ],
+                devices: vec![RecordDevice {
+                    device_id: "00000000000000000000000000000003".into(),
+                    added: AddedWith::Passkey,
+                    passkey: Some("YubiKey".into()),
+                    at: 3,
+                }],
+                current: Some(ids(&[
+                    "00000000000000000000000000000002",
+                    "00000000000000000000000000000003",
+                ])),
+                now: Some(RECORD_OFF_KEEP + 1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(merged["future"], json!(1));
+        let conversations = merged["conversations"].as_array().unwrap();
+        // c1 was turned off long ago; c2's server entry is newer; c3 is new.
+        assert_eq!(conversations.len(), 2);
+        assert_eq!(conversations[0]["groupId"], json!("h"));
+        assert_eq!(conversations[1]["conversationId"], json!("c3"));
+        let devices = record_devices(&merged);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[1].passkey.as_deref(), Some("YubiKey"));
+        assert_eq!(merged["devices"][0]["extra"], json!(true));
+    }
+
+    #[test]
+    fn counters_are_read_where_the_core_writes_them() {
+        let mut bytes = vec![1, 5];
+        bytes.extend_from_slice(b"alice");
+        bytes.extend_from_slice(&[7u8; 32]);
+        bytes.extend_from_slice(&42u64.to_be_bytes());
+        bytes.push(0);
+        assert_eq!(encoded_counter(&bytes), Some(42));
+        assert_eq!(encoded_counter(&bytes[..20]), None);
+    }
+}

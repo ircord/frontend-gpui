@@ -35,6 +35,55 @@ const AAD_STATE: &[u8] = b"ircord-gpui e2ee device state v1";
 /// own beside the log, so versions that do not know it still open the log.
 const PENDING: &str = "pending.sealed";
 const AAD_PENDING: &[u8] = b"ircord-gpui e2ee pending invitees v1";
+/// What this device notes about adding devices with a passkey ([`Notes`]):
+/// a file of its own too.
+const NOTES: &str = "notes.sealed";
+const AAD_NOTES: &[u8] = b"ircord-gpui e2ee device notes v1";
+
+/// What this device remembers for adding devices with a passkey and for the
+/// notices about devices it did not add (`docs/e2ee.md`), sealed beside the
+/// log. Which devices are the account's is the core's to remember. Notes of
+/// another device (one made before starting fresh) are not this one's:
+/// [`Vault::notes`] reads them as empty.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notes {
+    /// The device these notes are about (32 hex digits).
+    pub device: String,
+    /// Devices this device approved with a code that the directory does
+    /// not show yet, with when (milliseconds): no notice for them when they
+    /// appear.
+    pub approved: Vec<(String, i64)>,
+    /// How this device was added, for its entry in the account record.
+    pub added: Option<super::passkey::RecordDevice>,
+    /// The account's devices this device knows of; `None` before its first
+    /// look, which only learns them.
+    pub known: Option<Vec<String>>,
+    /// Devices of the account this device did not add, until the person
+    /// dismisses them.
+    pub notices: Vec<DeviceNotice>,
+    /// A passkey could add devices when this device last looked.
+    pub had_wraps: bool,
+    /// Verification marks changed here that the account record does not
+    /// carry yet.
+    pub marks: Vec<super::passkey::MarkChange>,
+    /// Conversations this device learnt of from the account record after a
+    /// passkey added it, with when: it waits for a member to let it in.
+    pub let_in: BTreeMap<String, i64>,
+    /// A passkey gave this device the identity key, and publishing it, its
+    /// device list and the account record is not done yet: the engine
+    /// finishes it on its next sync, even after a restart.
+    pub unlock_pending: bool,
+}
+
+/// A device of the account that another device added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceNotice {
+    pub device: String,
+    pub label: String,
+    /// When it was added, in milliseconds.
+    pub at: i64,
+}
 
 /// Someone invited to an encrypted group who has no encryption keys yet:
 /// their account, and the nick their notice went to.
@@ -316,9 +365,37 @@ impl Vault {
         write_atomic(&self.dir.join(PENDING), &self.key.seal(AAD_PENDING, &plain))
     }
 
+    /// What this device noted ([`Notes`]); empty when the file is missing,
+    /// does not open, or is about another device.
+    pub fn notes(&self, device: &str) -> Notes {
+        let Ok(sealed) = fs::read(self.dir.join(NOTES)) else {
+            return Notes::default();
+        };
+        self.key
+            .open(AAD_NOTES, &sealed)
+            .and_then(|plain| serde_json::from_slice::<Notes>(&plain).ok())
+            .filter(|n| n.device == device)
+            .unwrap_or_default()
+    }
+
+    /// Keep `notes` in place of what [`Vault::notes`] read.
+    pub fn set_notes(&self, notes: &Notes) -> Result<(), String> {
+        let plain = serde_json::to_vec(notes).expect("notes serialise");
+        write_atomic(&self.dir.join(NOTES), &self.key.seal(AAD_NOTES, &plain))
+    }
+
     /// Whether a store exists in `dir`.
     pub fn exists(dir: &Path) -> bool {
         dir.join(LOG).exists() || dir.join(STATE).exists()
+    }
+
+    /// The core's storage of the store in `dir`, sealed with `key`, without
+    /// opening the store's log (another process or engine may have it open).
+    pub fn device_storage_in(dir: &Path, key: VaultKey) -> SealedState {
+        SealedState {
+            path: dir.join(STATE),
+            key,
+        }
     }
 
     /// The core's storage, sealed with this store's key.

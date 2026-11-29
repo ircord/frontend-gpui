@@ -132,6 +132,32 @@ struct State {
     /// Accounts whose directory answers only after this long, as when
     /// their IRCord server is asked over IRC.
     slow: HashMap<String, std::time::Duration>,
+    /// account → its passkeys: (ID, name, credential ID in base64).
+    passkeys: HashMap<String, Vec<(String, String, String)>>,
+    /// (account, passkey ID) → (generation, wrap in base64).
+    wraps: BTreeMap<(String, String), (i64, String)>,
+    /// account → (generation, counter, record in base64).
+    records: HashMap<String, (i64, i64, String)>,
+    /// account → how many of its next device publishes fail with a 503.
+    failing_puts: HashMap<String, usize>,
+    /// account → how many of its next group log commits fail with a 503.
+    failing_commits: HashMap<String, usize>,
+    /// Accounts whose device deletes the server refuses, listing the device
+    /// on.
+    refusing_deletes: BTreeSet<String>,
+    /// (account, device label) → the key package (base64) a claim of that
+    /// account hands out under that label, as a hostile server would.
+    relabels: HashMap<(String, String), String>,
+    /// account → a device list served in place of its own.
+    overlay: HashMap<String, (String, i64)>,
+    /// Accounts whose device list is left out of every answer.
+    withheld: BTreeSet<String>,
+    /// (account, device) → a device's record kept aside, to list it again.
+    stash: HashMap<(String, String), Dev>,
+    /// Every device list an account tried to publish, accepted or not.
+    puts: Vec<(String, String)>,
+    /// account → how many of its next record reads fail with a 503.
+    failing_reads: HashMap<String, usize>,
 }
 
 /// See the module docs.
@@ -443,6 +469,12 @@ impl E2eeBackend {
         route("GET", "/api/v1/e2ee/devices/*/approvals", list_approvals);
         route("DELETE", "/api/v1/e2ee/approvals/*", delete_approval);
         route("PUT", "/api/v1/e2ee/device-list", put_device_list);
+        route("GET", "/api/v1/e2ee/passkey-wraps", list_wraps);
+        route("GET", "/api/v1/e2ee/passkey-wraps/*", get_wrap);
+        route("DELETE", "/api/v1/e2ee/passkey-wraps/*", delete_wrap);
+        route("GET", "/api/v1/e2ee/record", get_record);
+        route("PUT", "/api/v1/e2ee/record", put_record);
+        route("GET", "/api/v1/auth/passkeys", list_passkeys);
         route("GET", "/api/v1/e2ee/chats", list_chats);
         route("POST", "/api/v1/e2ee/chats", create_chat);
         route("POST", "/api/v1/e2ee/chats/*/join", join_chat);
@@ -508,6 +540,189 @@ impl E2eeBackend {
 
     /// The relay's messages for one device (or mailbox) of an account: the
     /// sending device and the payload, base64.
+    /// Give `account` a passkey (as signing up one in the browser would).
+    pub fn add_passkey(&self, account: &str, id: &str, name: &str, credential: &[u8]) {
+        use base64::Engine as _;
+        let credential = base64::engine::general_purpose::STANDARD.encode(credential);
+        self.state
+            .lock()
+            .unwrap()
+            .passkeys
+            .entry(account.to_string())
+            .or_default()
+            .push((id.into(), name.into(), credential));
+    }
+
+    /// Store a wrap of `account`'s identity key for one of its passkeys, as
+    /// the web client does when the person turns the passkey on there.
+    pub fn put_wrap(&self, account: &str, passkey: &str, wrap: &[u8]) {
+        use base64::Engine as _;
+        let mut s = self.state.lock().unwrap();
+        let generation = s.identities.get(account).map_or(1, |(_, g)| *g);
+        s.wraps.insert(
+            (account.to_string(), passkey.to_string()),
+            (
+                generation,
+                base64::engine::general_purpose::STANDARD.encode(wrap),
+            ),
+        );
+    }
+
+    /// Remove every passkey of `account`, and so every wrap, as the
+    /// operator's password reset does.
+    pub fn reset_passkeys(&self, account: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.passkeys.remove(account);
+        s.wraps.retain(|(a, _), _| a != account);
+    }
+
+    /// Take one of `device`'s key packages out of the directory, or out of
+    /// the record kept aside for it (its last resort when it has none
+    /// left), as a server keeps them.
+    pub fn take_package(&self, account: &str, device: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        let mut s = self.state.lock().unwrap();
+        let key = (account.to_string(), device.to_string());
+        let State { devices, stash, .. } = &mut *s;
+        let d = devices
+            .get_mut(account)
+            .and_then(|d| d.get_mut(device))
+            .or_else(|| stash.get_mut(&key))
+            .expect("a device of the account, listed or kept aside");
+        let package = if d.packages.is_empty() {
+            d.last_resort.clone().expect("a last-resort package")
+        } else {
+            d.packages.remove(0)
+        };
+        base64::engine::general_purpose::STANDARD
+            .decode(package)
+            .unwrap()
+    }
+
+    /// Hand out `package` in place of `label`'s own whenever `account` is
+    /// claimed, keeping the label (`None` stops it): what a hostile server
+    /// does to get another device added.
+    pub fn relabel(&self, account: &str, label: &str, package: Option<&[u8]>) {
+        use base64::Engine as _;
+        let key = (account.to_string(), label.to_string());
+        let mut s = self.state.lock().unwrap();
+        match package {
+            Some(p) => {
+                s.relabels
+                    .insert(key, base64::engine::general_purpose::STANDARD.encode(p));
+            }
+            None => {
+                s.relabels.remove(&key);
+            }
+        }
+    }
+
+    /// Fail `account`'s next `n` account record reads, as a backend that
+    /// does not answer.
+    pub fn fail_record_reads(&self, account: &str, n: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .failing_reads
+            .insert(account.to_string(), n);
+    }
+
+    /// Serve `list` as `account`'s device list in every answer, as a hostile
+    /// server would.
+    pub fn overlay_list(&self, account: &str, list: &[u8]) {
+        use base64::Engine as _;
+        let list = base64::engine::general_purpose::STANDARD.encode(list);
+        let mut s = self.state.lock().unwrap();
+        let counter = s.device_lists.get(account).map_or(1, |(_, c)| c + 1);
+        s.overlay.insert(account.to_string(), (list, counter));
+    }
+
+    /// Leave `account`'s device list out of every answer (or stop).
+    pub fn withhold_list(&self, account: &str, on: bool) {
+        let mut s = self.state.lock().unwrap();
+        if on {
+            s.withheld.insert(account.to_string());
+        } else {
+            s.withheld.remove(account);
+        }
+    }
+
+    /// Keep a copy of `device`'s record (with its key packages), to list it
+    /// again after it was signed out.
+    pub fn stash_device(&self, account: &str, device: &str) {
+        let mut s = self.state.lock().unwrap();
+        let d = s.devices[account][device].clone();
+        s.stash.insert((account.to_string(), device.to_string()), d);
+    }
+
+    /// List a stashed device again, as a hostile server would.
+    pub fn restore_device(&self, account: &str, device: &str) {
+        let mut s = self.state.lock().unwrap();
+        let d = s.stash[&(account.to_string(), device.to_string())].clone();
+        s.devices
+            .entry(account.to_string())
+            .or_default()
+            .insert(device.to_string(), d);
+    }
+
+    /// Every device list `account` tried to publish, in order.
+    pub fn list_puts(&self, account: &str) -> Vec<Vec<u8>> {
+        use base64::Engine as _;
+        self.state
+            .lock()
+            .unwrap()
+            .puts
+            .iter()
+            .filter(|(a, _)| a == account)
+            .filter_map(|(_, l)| base64::engine::general_purpose::STANDARD.decode(l).ok())
+            .collect()
+    }
+
+    /// Fail `account`'s next `n` device publishes, as a backend that does
+    /// not answer.
+    pub fn fail_device_puts(&self, account: &str, n: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .failing_puts
+            .insert(account.to_string(), n);
+    }
+
+    /// The server refuses to delete `account`'s devices (a 503) and goes on
+    /// listing them, as a hostile or broken server would.
+    pub fn refuse_device_deletes(&self, account: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .refusing_deletes
+            .insert(account.to_string());
+    }
+
+    /// The next `n` commits `account` posts to a group log fail with a 503,
+    /// as if the backend stopped answering.
+    pub fn fail_commits(&self, account: &str, n: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .failing_commits
+            .insert(account.to_string(), n);
+    }
+
+    /// The account that posted each commit of the group log `group`, in
+    /// order.
+    pub fn commits_by(&self, group: &str) -> Vec<String> {
+        let s = self.state.lock().unwrap();
+        s.groups
+            .get(group)
+            .map(|g| g.commits.iter().map(|c| c.1.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The account record's counter, if one is stored.
+    pub fn record_counter(&self, account: &str) -> Option<i64> {
+        self.state.lock().unwrap().records.get(account).map(|r| r.1)
+    }
+
     pub fn approvals_to(&self, account: &str, device: &str) -> Vec<(String, String)> {
         self.state
             .lock()
@@ -537,10 +752,7 @@ fn own_directory(s: &mut State, me: &str, _: &Recorded) -> Reply {
                 .collect()
         })
         .unwrap_or_default();
-    let list = s
-        .device_lists
-        .get(me)
-        .map(|(l, c)| json!({"list": l, "counter": c}));
+    let list = served_list(s, me);
     ok(json!({"identity": identity, "devices": devices, "deviceList": list, "elsewhere": false}))
 }
 
@@ -555,6 +767,9 @@ fn publish_identity(s: &mut State, me: &str, r: &Recorded) -> Reply {
             s.devices.remove(me);
             s.welcomes.retain(|w| w.1 != me);
             s.approvals.retain(|a| a.1 != me);
+            s.device_lists.remove(me);
+            s.wraps.retain(|(a, _), _| a != me);
+            s.records.remove(me);
             g + 1
         }
         None => 1,
@@ -565,6 +780,10 @@ fn publish_identity(s: &mut State, me: &str, r: &Recorded) -> Reply {
 }
 
 fn put_device(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    if let Some(n) = s.failing_puts.get_mut(me).filter(|n| **n > 0) {
+        *n -= 1;
+        return Reply::problem(503, "the backend is not answering");
+    }
     let id = segment(r, 4);
     let body = r.json();
     let generation = body["generation"].as_i64().unwrap_or(0);
@@ -583,6 +802,9 @@ fn put_device(s: &mut State, me: &str, r: &Recorded) -> Reply {
 }
 
 fn delete_device(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    if s.refusing_deletes.contains(me) {
+        return Reply::problem(503, "the backend is not answering");
+    }
     let id = segment(r, 4);
     match s.devices.get_mut(me).and_then(|d| d.remove(&id)) {
         Some(_) => Reply::empty(),
@@ -627,10 +849,7 @@ fn peer_directory(s: &mut State, _me: &str, r: &Recorded) -> Reply {
     } else {
         "server"
     };
-    let list = s
-        .device_lists
-        .get(&account)
-        .map(|(l, c)| json!({"list": l, "counter": c}));
+    let list = served_list(s, &account);
     ok(
         json!({"account": account, "identityKey": key, "generation": generation, "devices": devices,
             "source": source, "deviceList": list}),
@@ -652,6 +871,11 @@ fn claim(s: &mut State, _me: &str, r: &Recorded) -> Reply {
         } else {
             (d.packages.remove(0), false)
         };
+        let package = s
+            .relabels
+            .get(&(account.clone(), id.clone()))
+            .cloned()
+            .unwrap_or(package);
         items.push(json!({"deviceId": id, "certificate": d.certificate,
             "keyPackage": package, "lastResort": last_resort}));
     }
@@ -660,10 +884,7 @@ fn claim(s: &mut State, _me: &str, r: &Recorded) -> Reply {
     } else {
         "server"
     };
-    let list = s
-        .device_lists
-        .get(&account)
-        .map(|(l, c)| json!({"list": l, "counter": c}));
+    let list = served_list(s, &account);
     ok(
         json!({"account": account, "identityKey": key, "generation": generation, "items": items,
             "source": source, "deviceList": list}),
@@ -733,6 +954,10 @@ fn get_group(s: &mut State, me: &str, r: &Recorded) -> Reply {
 }
 
 fn post_commit(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    if let Some(n) = s.failing_commits.get_mut(me).filter(|n| **n > 0) {
+        *n -= 1;
+        return Reply::problem(503, "the backend is not answering");
+    }
     let id = segment(r, 4);
     let body = r.json();
     let epoch = body["epoch"].as_i64().unwrap_or(-1);
@@ -1020,16 +1245,104 @@ fn page(s: &mut State, me: &str, r: &Recorded) -> Reply {
 
 // ---- Chats carried over IRC ----
 
+/// The device list the server shows for `account`: its own, or what a test
+/// put in its place, or none while it is withheld.
+fn served_list(s: &State, account: &str) -> Option<Value> {
+    if s.withheld.contains(account) {
+        return None;
+    }
+    s.overlay
+        .get(account)
+        .or_else(|| s.device_lists.get(account))
+        .map(|(l, c)| json!({"list": l, "counter": c}))
+}
+
 fn put_device_list(s: &mut State, me: &str, r: &Recorded) -> Reply {
     let body = r.json();
     let list = body["list"].as_str().unwrap_or_default().to_string();
     let counter = body["counter"].as_i64().unwrap_or(0);
+    s.puts.push((me.to_string(), list.clone()));
     if s.device_lists.get(me).is_some_and(|(_, c)| *c >= counter) {
         return Reply::problem(409, "a newer list is published");
     }
     s.device_lists
         .insert(me.to_string(), (list.clone(), counter));
     ok(json!({"list": list, "counter": counter}))
+}
+
+fn list_wraps(s: &mut State, me: &str, _: &Recorded) -> Reply {
+    let passkeys: Vec<Value> = s
+        .passkeys
+        .get(me)
+        .into_iter()
+        .flatten()
+        .filter(|(id, _, _)| s.wraps.contains_key(&(me.to_string(), id.clone())))
+        .map(|(id, name, credential)| {
+            json!({"passkeyId": id, "name": name, "credentialId": credential,
+                "createdAt": "2026-11-29T10:00:00Z"})
+        })
+        .collect();
+    ok(json!({"rpId": "localhost", "passkeys": passkeys}))
+}
+
+fn get_wrap(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let id = segment(r, 4);
+    match s.wraps.get(&(me.to_string(), id.clone())) {
+        Some((generation, wrap)) => ok(json!({"passkeyId": id, "generation": generation,
+            "wrap": wrap, "createdAt": "2026-11-29T10:00:00Z"})),
+        None => not_found(),
+    }
+}
+
+fn delete_wrap(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    match s.wraps.remove(&(me.to_string(), segment(r, 4))) {
+        Some(_) => Reply::empty(),
+        None => not_found(),
+    }
+}
+
+fn record_json(r: &(i64, i64, String)) -> Value {
+    json!({"generation": r.0, "counter": r.1, "record": r.2, "updatedAt": "2026-11-29T10:00:00Z"})
+}
+
+fn get_record(s: &mut State, me: &str, _: &Recorded) -> Reply {
+    if let Some(n) = s.failing_reads.get_mut(me).filter(|n| **n > 0) {
+        *n -= 1;
+        return Reply::problem(503, "the backend is not answering");
+    }
+    match s.records.get(me) {
+        Some(r) => ok(record_json(r)),
+        None => not_found(),
+    }
+}
+
+fn put_record(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let body = r.json();
+    let generation = body["generation"].as_i64().unwrap_or(0);
+    let counter = body["counter"].as_i64().unwrap_or(0);
+    let record = body["record"].as_str().unwrap_or_default().to_string();
+    if s.identities.get(me).map(|(_, g)| *g) != Some(generation)
+        || s.records.get(me).is_some_and(|(_, c, _)| *c >= counter)
+    {
+        return Reply::problem(409, "a record with this counter or higher is stored");
+    }
+    let stored = (generation, counter, record);
+    s.records.insert(me.to_string(), stored.clone());
+    ok(record_json(&stored))
+}
+
+fn list_passkeys(s: &mut State, me: &str, _: &Recorded) -> Reply {
+    let passkeys: Vec<Value> = s
+        .passkeys
+        .get(me)
+        .into_iter()
+        .flatten()
+        .map(|(id, name, _)| {
+            json!({"id": id, "name": name, "createdAt": "2026-11-29T10:00:00Z", "synced": true,
+                "encryption": s.wraps.contains_key(&(me.to_string(), id.clone()))})
+        })
+        .collect();
+    ok(json!({"passkeys": passkeys}))
 }
 
 /// Tell `account`'s clients that their encryption state changed.

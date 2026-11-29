@@ -212,6 +212,53 @@ impl Api {
         Ok(())
     }
 
+    // ---- Adding a device with a passkey (ircord/issues#236) ----
+
+    /// Your passkeys that can add a device (they have a wrap of your
+    /// identity key), with the relying-party ID they belong to.
+    pub async fn e2ee_passkey_wraps(&self) -> Result<c::E2EEWrappedPasskeys, ApiError> {
+        self.get("/api/v1/e2ee/passkey-wraps").await
+    }
+
+    /// One passkey's wrap of your identity key. 404: it has none.
+    pub async fn e2ee_passkey_wrap(&self, passkey: &str) -> Result<c::E2EEPasskeyWrap, ApiError> {
+        self.get(&format!("/api/v1/e2ee/passkey-wraps/{}", segment(passkey)))
+            .await
+    }
+
+    /// Stop a passkey adding devices. Devices it added keep their keys.
+    pub async fn e2ee_delete_passkey_wrap(&self, passkey: &str) -> Result<(), ApiError> {
+        self.delete(&format!("/api/v1/e2ee/passkey-wraps/{}", segment(passkey)))
+            .await
+    }
+
+    /// The account record your devices sealed. 404: none under the current
+    /// identity.
+    pub async fn e2ee_record(&self) -> Result<c::E2EERecord, ApiError> {
+        self.get("/api/v1/e2ee/record").await
+    }
+
+    /// Store an account record with a higher counter; the answer is the
+    /// record now stored. 409: one with this counter or higher is stored.
+    pub async fn e2ee_put_record(
+        &self,
+        generation: i64,
+        counter: i64,
+        record: &[u8],
+    ) -> Result<c::E2EERecord, ApiError> {
+        let body = c::E2EERecordInputBody {
+            generation,
+            counter,
+            record: encode(record),
+        };
+        self.call(Method::PUT, "/api/v1/e2ee/record", &body).await
+    }
+
+    /// Your passkeys (any, not only those that can add devices).
+    pub async fn passkeys(&self) -> Result<c::PasskeyList, ApiError> {
+        self.get("/api/v1/auth/passkeys").await
+    }
+
     // ---- Encrypted chats carried over IRC (direct chats across servers, groups) ----
 
     /// Your encrypted chats carried over IRC, with invitations not answered yet.

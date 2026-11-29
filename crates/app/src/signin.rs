@@ -256,7 +256,9 @@ impl SignInView {
         let (opened, page) = futures::channel::oneshot::channel();
         let address = server.clone();
         let task = runtime.spawn(async move {
-            let handoff = BrowserSignIn::start(&address).await?;
+            // The page may also add this app to the encrypted chats with a
+            // passkey; the engine picks that up once it starts.
+            let handoff = BrowserSignIn::start_with_unlock(&address).await?;
             let _ = opened.send(handoff.page().to_string());
             let api = Api::new(address);
             let cookie = handoff.finish(&api, &done).await?;
@@ -323,6 +325,10 @@ impl SignInView {
                     cx.notify();
                 }
                 Ok(Err(BrowserSignInError::Listen(e))) => {
+                    s.error = Some(t!("core-signin-browser-listen-failed", error = e));
+                    cx.notify();
+                }
+                Ok(Err(BrowserSignInError::Unlock(e))) => {
                     s.error = Some(t!("core-signin-browser-listen-failed", error = e));
                     cx.notify();
                 }

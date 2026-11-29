@@ -885,3 +885,252 @@ fn a_new_group_with_invitees_is_listed_at_its_creator() {
         listed(w, &group)
     });
 }
+
+/// A passkey registered with a software authenticator: WebAuthn's "none"
+/// attestation of a P-256 key, from the origin the backend allows for
+/// passkeys in this environment. Nothing is ever signed with it; the
+/// backend only needs the passkey to exist for a wrap to be stored under it.
+async fn register_passkey(
+    address: &ServerAddress,
+    cookie: &str,
+    password: &str,
+    name: &str,
+) -> (String, Vec<u8>) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::{Digest, Sha256};
+    let http = reqwest::Client::new();
+    let options: serde_json::Value = http
+        .post(address.join("/api/v1/auth/passkeys/registration/options"))
+        .header("Origin", address.origin())
+        .header("Cookie", cookie)
+        .json(&serde_json::json!({"password": password}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ceremony = options["ceremony"]
+        .as_str()
+        .expect("a ceremony")
+        .to_string();
+    let creation = options["options"]
+        .get("publicKey")
+        .unwrap_or(&options["options"]);
+    let challenge = creation["challenge"].as_str().expect("a challenge");
+    let rp = creation["rp"]["id"].as_str().unwrap_or("localhost");
+    let origin = format!("http://{rp}:{}", address.url().port().unwrap_or(8080));
+    let client_data = serde_json::json!({
+        "type": "webauthn.create", "challenge": challenge, "origin": origin, "crossOrigin": false,
+    })
+    .to_string();
+    let credential: Vec<u8> = (0..16).map(|_| rand::random::<u8>()).collect();
+    // The P-256 generator as the public key: a valid point nobody signs with.
+    let x = hex_bytes("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296");
+    let y = hex_bytes("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5");
+    let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    cose.extend_from_slice(&x);
+    cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+    cose.extend_from_slice(&y);
+    let mut auth_data = Sha256::digest(rp.as_bytes()).to_vec();
+    // User present, user verified, attested credential data.
+    auth_data.push(0x45);
+    auth_data.extend_from_slice(&[0; 4]);
+    auth_data.extend_from_slice(&[0; 16]);
+    auth_data.extend_from_slice(&(credential.len() as u16).to_be_bytes());
+    auth_data.extend_from_slice(&credential);
+    auth_data.extend_from_slice(&cose);
+    let mut attestation = vec![0xa3, 0x63];
+    attestation.extend_from_slice(b"fmt");
+    attestation.push(0x64);
+    attestation.extend_from_slice(b"none");
+    attestation.push(0x67);
+    attestation.extend_from_slice(b"attStmt");
+    attestation.extend_from_slice(&[0xa0, 0x68]);
+    attestation.extend_from_slice(b"authData");
+    attestation.extend_from_slice(&[0x59]);
+    attestation.extend_from_slice(&(auth_data.len() as u16).to_be_bytes());
+    attestation.extend_from_slice(&auth_data);
+    let id = URL_SAFE_NO_PAD.encode(&credential);
+    let body = serde_json::json!({
+        "ceremony": ceremony,
+        "name": name,
+        "credential": {
+            "id": id, "rawId": id, "type": "public-key", "authenticatorAttachment": "platform",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client_data.as_bytes()),
+                "attestationObject": URL_SAFE_NO_PAD.encode(&attestation),
+                "transports": ["internal"],
+            },
+            "clientExtensionResults": {"credProps": {"rk": true}},
+        },
+    });
+    let response = http
+        .post(address.join("/api/v1/auth/passkeys"))
+        .header("Origin", address.origin())
+        .header("Cookie", cookie)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let added: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(status, 201, "add the passkey: {added}");
+    (added["id"].as_str().unwrap().to_string(), credential)
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Alice on server A has an encrypted direct chat with carol on server B
+/// (carried over IRC), turns a passkey on (a wrap sealed from her phone's
+/// stored state, as the web client seals it), and her phone stops. A new
+/// device of hers joins with the passkey alone: it certifies itself, signs a
+/// device list that adds it, takes the chat from the account record, carol's
+/// client lets it in after the minute's wait, and it reads what carol sends.
+#[test]
+fn a_passkey_adds_a_device_while_no_other_device_runs() {
+    let Some((server, _)) = environment() else {
+        return;
+    };
+    let (Ok(server_b), Some(_)) = (
+        std::env::var("IRCORD_IT_SERVER_B"),
+        std::env::var_os("IRCORD_IT_E2EE"),
+    ) else {
+        eprintln!("skipped: needs two backends with encryption (IRCORD_IT_E2EE=1)");
+        return;
+    };
+    use ircord_client::e2ee::core::{Device, HandoffKey, seal_handoff};
+    use ircord_client::e2ee::vault::Vault;
+    let rt = ircord_client::client::runtime().unwrap();
+    let a = ServerAddress::parse(&server).unwrap();
+    let b = ServerAddress::parse(&server_b).unwrap();
+    wait_for_backend(&rt, &a);
+    wait_for_backend(&rt, &b);
+    let (na, nc) = (unique("pa"), unique("pc"));
+    let password = ircord_client::client::random_id();
+    let cookie = rt.block_on(signup(&a, &na, &password));
+    let api = Api::new(a.clone());
+    api.set_cookie(Some(cookie.clone()));
+    let (client, updates) = Client::start(rt.clone(), api);
+    wait_live(&client);
+    wait_until(&client, WAIT, "the home network to carry encryption", |w| {
+        w.capabilities.encryption.is_some() && w.networks.iter().any(|n| n.features.encryption)
+    });
+    let phone_dir = tempfile::tempdir().unwrap();
+    let phone_key = VaultKey::random();
+    let engine = Engine::start(
+        client.handle().clone(),
+        rt.handle().clone(),
+        phone_dir.path().to_path_buf(),
+        phone_key.clone(),
+        "live test phone".into(),
+        texts(),
+    );
+    let phone = Person {
+        client,
+        engine,
+        _dir: tempfile::tempdir().unwrap(),
+        _updates: updates,
+    };
+    wait_until(&phone.client, WAIT, "the phone set up", |w| {
+        w.e2ee.device.ready()
+    });
+    let carol = person(&rt, &b, &nc);
+    let at_alice = direct(&rt, &phone, &nc);
+    let at_carol = direct_from(&carol, &na);
+    start_encrypted(&phone, &at_alice);
+    wait_until(&carol.client, WAIT, "carol's side on", |w| {
+        w.e2ee.is_on(&at_carol)
+    });
+    carol.engine.send(&at_carol, "before the passkey", None);
+    wait_until(&phone.client, WAIT, "the phone reads it", |w| {
+        has_text(w, &at_alice, "before the passkey")
+    });
+
+    // The passkey, turned on: a wrap of the identity key under its secret.
+    let (passkey, credential) = rt.block_on(register_passkey(&a, &cookie, &password, "Test key"));
+    let prf: [u8; 32] = rand::random();
+    let storage = Vault::device_storage_in(phone_dir.path(), phone_key.clone());
+    let wrap = Device::open(storage)
+        .unwrap()
+        .seal_passkey_wrap(&credential, &prf)
+        .unwrap();
+    let generation = rt
+        .block_on(phone.client.api().e2ee_directory())
+        .unwrap()
+        .identity
+        .unwrap()
+        .generation;
+    let stored = rt.block_on(async {
+        reqwest::Client::new()
+            .put(a.join(&format!("/api/v1/e2ee/passkey-wraps/{passkey}")))
+            .header("Origin", a.origin())
+            .header("Cookie", &cookie)
+            .json(&serde_json::json!({
+                "generation": generation,
+                "wrap": ircord_client::api::e2ee::encode(&wrap),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    assert_eq!(stored, 204, "the wrap is stored");
+    // The phone sees that a passkey can add devices and writes the record.
+    let deadline = std::time::Instant::now() + WAIT;
+    while rt.block_on(phone.client.api().e2ee_record()).is_err() {
+        assert!(std::time::Instant::now() < deadline, "the account record");
+        phone.engine.poke();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    drop(phone);
+
+    // The new device, signed in by password: nobody is there to approve it.
+    let api = Api::new(a.clone());
+    rt.block_on(api.login(&na, &password)).expect("sign in");
+    let laptop = start(&rt, api, &na);
+    wait_until(&laptop.client, WAIT, "the laptop to wait", |w| {
+        matches!(w.e2ee.device, DeviceState::Waiting { .. })
+            && w.e2ee.passkeys.as_ref().is_some_and(|p| p.len() == 1)
+    });
+    let key = HandoffKey::generate().unwrap();
+    let sealed = seal_handoff(&key.public_key(), &credential, &prf).unwrap();
+    laptop.engine.add_with_handoff(key.open(&sealed).unwrap());
+    wait_until(
+        &laptop.client,
+        WAIT,
+        "the laptop added with the passkey",
+        |w| w.e2ee.device == DeviceState::Ready { approver: true } && w.e2ee.added_with_passkey,
+    );
+    let at_laptop = direct_from(&laptop, &nc);
+    wait_until(&laptop.client, WAIT, "the record carried the chat", |w| {
+        w.e2ee.is_on(&at_laptop)
+    });
+
+    // Carol's client lets it in after its minute's wait.
+    let deadline = std::time::Instant::now() + 3 * WAIT;
+    while laptop.client.read().e2ee.let_in.contains_key(&at_laptop) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "carol lets the laptop in"
+        );
+        carol.engine.poke();
+        laptop.engine.poke();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    carol.engine.send(&at_carol, "after the passkey", None);
+    wait_until(&laptop.client, WAIT, "the laptop reads it", |w| {
+        has_text(w, &at_laptop, "after the passkey")
+    });
+    assert!(!has_text(
+        &laptop.client.read(),
+        &at_laptop,
+        "before the passkey"
+    ));
+}

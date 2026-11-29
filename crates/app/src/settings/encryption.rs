@@ -5,6 +5,15 @@
 //! as a QR code, as the web client does. Starting fresh is here too, behind
 //! a confirmation that says what follows. There is no recovery key: the page
 //! says so.
+//!
+//! A passkey the person turned on in the web client can add a device here
+//! instead of a code (ircord/issues#236): a new device offers **Use a
+//! passkey**, which opens the server's `/desktop/unlock` page in the browser
+//! for the prompt. This app cannot turn a passkey on (it never sees a
+//! passkey's secret it could trust to seal the identity key under), so the
+//! page shows which passkeys can add devices, lets the person turn one off,
+//! and says where to turn one on. Devices of the account that another device
+//! added are noticed here until dismissed.
 
 use gpui_kit::TestSupportExt;
 use std::collections::HashMap;
@@ -14,7 +23,11 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use ircord_client::store::e2ee::{ApprovalFailure, Approving, DeviceState};
+use ircord_client::browser_sign_in::{BrowserSignInError, BrowserUnlock, ReturnPage};
+use ircord_client::store::e2ee::{
+    AddedWith, ApprovalFailure, Approving, DeviceNotice, DeviceState, UnlockFailure, Unlocking,
+    WrappedPasskey,
+};
 
 use super::{block, row};
 use crate::features::encryption::{engine, qr_code};
@@ -38,6 +51,10 @@ pub fn init(cx: &mut App) {
                 .row(
                     SettingsRow::new("encryption-devices", t!("encryption-settings-devices"))
                         .keywords(t!("encryption-settings-devices-keywords")),
+                )
+                .row(
+                    SettingsRow::new("encryption-passkeys", t!("encryption-passkey-title"))
+                        .keywords(t!("encryption-passkey-keywords")),
                 )
                 .row(
                     SettingsRow::new("encryption-fresh", t!("encryption-settings-fresh"))
@@ -64,6 +81,14 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
     let waiting_approvals = w.e2ee.waiting_approvals;
     let approving = w.e2ee.approving.clone();
     let error = w.e2ee.errors.get("").cloned();
+    let passkeys = w.e2ee.passkeys.clone().unwrap_or_default();
+    // Without a relying-party ID the server has passkeys turned off.
+    let passkeys_usable = !passkeys.is_empty() && w.e2ee.passkey_rp.is_some();
+    let unlocking = w.e2ee.unlocking.clone();
+    let added_with_passkey = w.e2ee.added_with_passkey;
+    let vanished = w.e2ee.passkeys_vanished;
+    let too_large = w.e2ee.record_too_large;
+    let notices = w.e2ee.notices.clone();
     drop(w);
     let mut page = div()
         .id("encryption-settings")
@@ -101,7 +126,58 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
         device_control(&ctx.session, &state, &theme),
         &theme,
     ));
+    for n in &notices {
+        page = page.child(notice(&ctx.session, n, &theme));
+    }
+    if vanished || added_with_passkey {
+        let text = if vanished {
+            t!("encryption-passkey-vanished").to_string()
+        } else {
+            format!(
+                "{} {}",
+                t!("encryption-passkey-added"),
+                t!("encryption-passkey-review")
+            )
+        };
+        let session = ctx.session.clone();
+        page = page.child(
+            div()
+                .id("encryption-passkey-note")
+                .test_support()
+                .role(Role::Status)
+                .aria_label(SharedString::from(text.clone()))
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(if vanished {
+                    theme.warning
+                } else {
+                    theme.border
+                })
+                .child(div().flex_1().text_sm().text_color(theme.text).child(text))
+                .child(
+                    Button::new("encryption-passkey-note-ok")
+                        .small()
+                        .label(t!("encryption-passkey-ok"))
+                        .on_click(move |_, _, cx| {
+                            if let Some(engine) = engine(&session, cx) {
+                                engine.dismiss_passkey_notes();
+                            }
+                        }),
+                ),
+        );
+    }
     if let DeviceState::Waiting { qr, code } = &state {
+        if passkeys_usable || unlocking != Unlocking::Idle {
+            // Cancel stops a wait for the browser, not the engine's own work.
+            let browser = cx
+                .try_global::<UnlockWaits>()
+                .is_some_and(|w| w.0.contains_key(&ctx.session.entity_id()));
+            page = page.child(use_passkey_block(&ctx.session, &unlocking, browser, &theme));
+        }
         page = page.child(waiting(qr, code, &theme));
     }
     if let Some(e) = error {
@@ -155,6 +231,21 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
             .text_color(theme.muted)
             .child(t!("encryption-settings-keys-only")),
     );
+    if matches!(state, DeviceState::Ready { approver: true }) {
+        page = page.child(block(
+            ctx,
+            "encryption-passkeys",
+            t!("encryption-passkey-title"),
+            passkeys_block(
+                &ctx.session,
+                client.api().server().origin(),
+                &passkeys,
+                too_large,
+                &theme,
+            ),
+            &theme,
+        ));
+    }
     if state.ready() {
         page = page.child(block(
             ctx,
@@ -480,6 +571,21 @@ fn device_list(
             } else {
                 t!("encryption-settings-device-unapproved")
             };
+            // How it was added, as the account record says: only the
+            // account's own devices can read it.
+            let added = match (d.added, &d.passkey) {
+                (Some(AddedWith::Passkey), Some(name)) => Some(t!(
+                    "encryption-settings-device-passkey",
+                    name = name.clone()
+                )),
+                (Some(AddedWith::Code), _) => Some(t!("encryption-settings-device-code").into()),
+                (Some(AddedWith::First), _) => Some(t!("encryption-settings-device-first").into()),
+                _ => None,
+            };
+            let state: String = match added {
+                Some(added) => format!("{state} · {added}"),
+                None => state.to_string(),
+            };
             let (session, id) = (session.clone(), d.id.clone());
             div()
                 .id(SharedString::from(format!("encryption-device-{}", d.id)))
@@ -533,4 +639,371 @@ fn ask_fresh(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
             }
         },
     );
+}
+
+/// A device of the account that another device added: what, when and how,
+/// until the person dismisses it.
+fn notice(session: &Entity<Session>, n: &DeviceNotice, theme: &Theme) -> impl IntoElement {
+    let text = notice_text(n);
+    let (s1, s2, device) = (session.clone(), session.clone(), n.device.clone());
+    div()
+        .id(SharedString::from(format!(
+            "encryption-notice-{}",
+            n.device
+        )))
+        .test_support()
+        .role(Role::Alert)
+        .aria_label(SharedString::from(text.clone()))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.warning)
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.text)
+                .child(t!("encryption-added-title")),
+        )
+        .child(div().text_sm().text_color(theme.muted).child(text))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "encryption-notice-review-{}",
+                        n.device
+                    )))
+                    .small()
+                    .label(t!("encryption-added-review"))
+                    .on_click(move |_, _, cx| {
+                        crate::settings::open(&s1, Some("encryption-devices"), cx)
+                    }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "encryption-notice-dismiss-{}",
+                        n.device
+                    )))
+                    .small()
+                    .label(t!("encryption-added-dismiss"))
+                    .on_click(move |_, _, cx| {
+                        if let Some(engine) = engine(&s2, cx) {
+                            engine.dismiss_notice(&device);
+                        }
+                    }),
+                ),
+        )
+}
+
+/// The words of a device notice, with the passkey's name when the account
+/// record names one.
+pub fn notice_text(n: &DeviceNotice) -> String {
+    let when = chrono::DateTime::from_timestamp_millis(n.at)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default();
+    match (n.added, &n.passkey) {
+        (Some(AddedWith::Passkey), Some(passkey)) => t!(
+            "encryption-added-passkey",
+            passkey = passkey.clone(),
+            device = n.label.clone(),
+            when = when
+        ),
+        (Some(AddedWith::Code), _) => {
+            t!(
+                "encryption-added-code",
+                device = n.label.clone(),
+                when = when
+            )
+        }
+        _ => t!(
+            "encryption-added-unknown",
+            device = n.label.clone(),
+            when = when
+        ),
+    }
+}
+
+/// On a new device: add it with a passkey instead of a code.
+fn use_passkey_block(
+    session: &Entity<Session>,
+    unlocking: &Unlocking,
+    browser: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let outcome = match unlocking {
+        Unlocking::Idle => None,
+        Unlocking::Busy => Some((
+            t!("encryption-passkey-busy").to_string(),
+            theme.muted,
+            Role::Status,
+        )),
+        Unlocking::Failed(f) => Some((
+            match f {
+                UnlockFailure::NoResult => t!("encryption-passkey-no-result").to_string(),
+                UnlockFailure::WrongAccount => t!("encryption-passkey-wrong-account").to_string(),
+                UnlockFailure::NoneOn => t!("encryption-passkey-none-on").to_string(),
+                UnlockFailure::Other(e) => t!("encryption-passkey-failed", error = e.clone()),
+            },
+            theme.danger,
+            Role::Alert,
+        )),
+    };
+    let busy = *unlocking == Unlocking::Busy;
+    let cancel = session.clone();
+    let session = session.clone();
+    div()
+        .id("encryption-use-passkey")
+        .test_support()
+        .role(Role::Group)
+        .aria_label(t!("encryption-passkey-use"))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .text_sm()
+                .text_color(theme.muted)
+                .child(t!("encryption-passkey-use-help")),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("encryption-use-passkey-button")
+                        .small()
+                        .primary()
+                        .label(t!("encryption-passkey-use"))
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| use_passkey(&session, cx)),
+                )
+                .when(browser, |row| {
+                    row.child(
+                        Button::new("encryption-use-passkey-cancel")
+                            .small()
+                            .label(t!("encryption-passkey-cancel"))
+                            .on_click(move |_, _, cx| cancel_passkey(&cancel, cx)),
+                    )
+                }),
+        )
+        .children(outcome.map(|(text, color, role)| {
+            div()
+                .id("encryption-use-passkey-outcome")
+                .test_support()
+                .role(role)
+                .aria_label(SharedString::from(text.clone()))
+                .text_sm()
+                .text_color(color)
+                .child(text)
+        }))
+}
+
+/// Open the server's unlock page in the browser, wait for what it returns,
+/// and let the engine add this device with it.
+fn use_passkey(session: &Entity<Session>, cx: &mut App) {
+    let Some(engine) = engine(session, cx) else {
+        return;
+    };
+    let Some(client) = session.read(cx).client().cloned() else {
+        return;
+    };
+    let address = client.api().server().clone();
+    let rp = client.read().e2ee.passkey_rp.clone();
+    let runtime = session.read(cx).runtime.clone();
+    let done = ReturnPage {
+        title: t!("encryption-passkey-return-title").into(),
+        body: t!("encryption-passkey-return-body").into(),
+    };
+    engine.unlock_started();
+    let (opened, page) = futures::channel::oneshot::channel();
+    let task = runtime.spawn(async move {
+        let unlock = BrowserUnlock::start(&address, rp.as_deref()).await?;
+        let _ = opened.send(unlock.page().to_string());
+        unlock.finish(&done).await
+    });
+    // A newer wait replaces an older one, which stops listening.
+    let key = session.entity_id();
+    let waits = cx.default_global::<UnlockWaits>();
+    waits.1 += 1;
+    let ticket = waits.1;
+    if let Some((_, old)) = waits.0.insert(key, (ticket, task.abort_handle())) {
+        old.abort();
+    }
+    cx.spawn(async move |cx| {
+        if let Ok(page) = page.await {
+            cx.update(|cx| cx.open_url(&page));
+        }
+        let result = task.await;
+        // This wait is over: no Cancel for it any more.
+        cx.update(|cx| {
+            let waits = cx.default_global::<UnlockWaits>();
+            if waits.0.get(&key).is_some_and(|(t, _)| *t == ticket) {
+                waits.0.remove(&key);
+            }
+        });
+        match result {
+            Ok(Ok(unlock)) => engine.add_with_handoff(unlock),
+            // Closed on the page, or the browser never came back: nothing to say.
+            Ok(Err(BrowserSignInError::Cancelled | BrowserSignInError::TimedOut)) => {
+                engine.unlock_failed(None)
+            }
+            // An answer that does not open is no passkey of this app's key.
+            Ok(Err(BrowserSignInError::Unlock(_))) => {
+                engine.unlock_failed(Some(UnlockFailure::NoResult))
+            }
+            Ok(Err(e)) => engine.unlock_failed(Some(UnlockFailure::Other(e.to_string()))),
+            // Stopped here: Cancel already said so.
+            Err(e) if e.is_cancelled() => {}
+            Err(e) => engine.unlock_failed(Some(UnlockFailure::Other(e.to_string()))),
+        }
+    })
+    .detach();
+}
+
+/// The browser waits for a passkey, by session, so Cancel can stop it.
+#[derive(Default)]
+struct UnlockWaits(HashMap<EntityId, (u64, tokio::task::AbortHandle)>, u64);
+impl Global for UnlockWaits {}
+
+/// Stop waiting for the browser: the person closed the page, or changed
+/// their mind. The loopback listener goes with the wait.
+fn cancel_passkey(session: &Entity<Session>, cx: &mut App) {
+    if let Some((_, wait)) = cx
+        .default_global::<UnlockWaits>()
+        .0
+        .remove(&session.entity_id())
+    {
+        wait.abort();
+    }
+    if let Some(engine) = engine(session, cx) {
+        engine.unlock_failed(None);
+    }
+}
+
+/// On a device that holds the identity key: the passkeys that can add
+/// devices, what that costs, and where to turn one on.
+fn passkeys_block(
+    session: &Entity<Session>,
+    origin: String,
+    passkeys: &[WrappedPasskey],
+    too_large: bool,
+    theme: &Theme,
+) -> impl IntoElement {
+    let mut list = div()
+        .id("encryption-passkeys-list")
+        .test_support()
+        .role(Role::List)
+        .flex()
+        .flex_col()
+        .gap_1();
+    if passkeys.is_empty() {
+        list = list.child(
+            div()
+                .text_sm()
+                .text_color(theme.muted)
+                .child(t!("encryption-passkey-none")),
+        );
+    }
+    for p in passkeys {
+        let label = t!("encryption-passkey-on", name = p.name.clone());
+        let (session, id, name) = (session.clone(), p.id.clone(), p.name.clone());
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("encryption-passkey-{}", p.id)))
+                .test_support()
+                .role(Role::ListItem)
+                .aria_label(SharedString::from(label.clone()))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .py_1()
+                .child(div().text_sm().text_color(theme.text).child(label))
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "encryption-passkey-off-{}",
+                        p.id
+                    )))
+                    .small()
+                    .label(t!("encryption-passkey-turn-off"))
+                    .on_click(move |_, window, cx| {
+                        let (session, id) = (session.clone(), id.clone());
+                        confirm(
+                            window,
+                            cx,
+                            Confirm {
+                                title: t!("encryption-passkey-turn-off-title", name = name.clone())
+                                    .into(),
+                                body: t!("encryption-passkey-turn-off-body").into(),
+                                ok: t!("encryption-passkey-turn-off").into(),
+                                danger: false,
+                            },
+                            move |_, cx| {
+                                if let Some(engine) = engine(&session, cx) {
+                                    engine.turn_off_passkey(&id);
+                                }
+                            },
+                        );
+                    }),
+                ),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .id("encryption-passkey-trade")
+                .test_support()
+                .role(Role::Note)
+                .text_sm()
+                .text_color(theme.muted)
+                .child(t!("encryption-passkey-trade")),
+        )
+        .child(list)
+        .when(too_large, |d| {
+            d.child(
+                div()
+                    .id("encryption-passkey-too-large")
+                    .test_support()
+                    .role(Role::Alert)
+                    .text_sm()
+                    .text_color(theme.warning)
+                    .child(t!("encryption-passkey-too-large")),
+            )
+        })
+        .child(
+            div()
+                .id("encryption-passkey-where")
+                .test_support()
+                .role(Role::Note)
+                .text_sm()
+                .text_color(theme.muted)
+                .child(t!("encryption-passkey-where")),
+        )
+        .child(
+            div().child(
+                Button::new("encryption-passkey-open-web")
+                    .small()
+                    .label(t!("encryption-passkey-open-web"))
+                    .on_click(move |_, _, cx| {
+                        if !origin.is_empty() {
+                            cx.open_url(&origin);
+                        }
+                    }),
+            ),
+        )
 }
