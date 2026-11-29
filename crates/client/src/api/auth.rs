@@ -74,6 +74,40 @@ impl Api {
         Ok(cookie)
     }
 
+    /// Finish a sign-in through the browser
+    /// ([`crate::browser_sign_in`]): trade the one-time `code` the browser
+    /// page handed over, and the secret whose hash it was tied to, for a
+    /// session of this app's own. Returns the cookie pair to store.
+    pub async fn exchange_handoff(&self, code: &str, verifier: &str) -> Result<String, ApiError> {
+        let body = c::HandoffExchange {
+            code: code.to_string(),
+            verifier: verifier.to_string(),
+        };
+        let response = self
+            .send(
+                self.request(Method::POST, "/api/v1/auth/handoff/exchange")
+                    .json(&body),
+            )
+            .await
+            .map_err(|e| match e {
+                ApiError::Unauthorized => ApiError::Http {
+                    status: 401,
+                    detail: "The sign-in from the browser expired or was already used. Try again."
+                        .into(),
+                },
+                e => e,
+            })?;
+        let cookie = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(session_cookie)
+            .ok_or_else(|| ApiError::Decode("the sign-in response set no session".into()))?;
+        self.set_cookie(Some(cookie.clone()));
+        Ok(cookie)
+    }
+
     pub async fn logout(&self) -> Result<(), ApiError> {
         let result = self
             .send(self.request(Method::POST, "/api/v1/auth/logout"))
@@ -101,7 +135,8 @@ impl Api {
     /// says so.
     pub async fn change_password(&self, current: &str, password: &str) -> Result<(), ApiError> {
         let body = c::PasswordChange {
-            current: current.to_string(),
+            current: Some(current.to_string()),
+            confirmation: None,
             password: password.to_string(),
         };
         self.call_empty(Method::POST, "/api/v1/auth/password", &body)
@@ -112,7 +147,8 @@ impl Api {
     /// The session ends with it.
     pub async fn delete_account(&self, password: &str) -> Result<(), ApiError> {
         let body = c::AccountDeletion {
-            password: password.to_string(),
+            password: Some(password.to_string()),
+            confirmation: None,
         };
         self.call_empty(Method::DELETE, "/api/v1/auth/account", &body)
             .await?;

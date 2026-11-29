@@ -72,7 +72,12 @@ pub struct Account {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountDeletion {
-    pub password: String,
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// The current password. Needed unless confirmation is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -2729,6 +2734,35 @@ pub struct GuideDirectoryChannel {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct HandoffCode {
+    pub code: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffExchange {
+    pub code: String,
+    /// The desktop app's secret, whose SHA-256 was the challenge.
+    pub verifier: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HandoffStart {
+    /// The desktop app's challenge: the SHA-256 of its secret, base64url-encoded without padding.
+    pub challenge: String,
+    /// A confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// The account's current password. Needed unless confirmation is given or this browser signed in within the last five minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HashFieldEntry {
     pub name: String,
     /// Place in the table, starting at 1
@@ -4462,8 +4496,85 @@ pub struct PartyUpdatedEvent {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Passkey {
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    pub id: String,
+    /// When the passkey last signed in or confirmed; absent if it never has.
+    #[serde(rename = "lastUsedAt", skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    pub name: String,
+    /// Whether the passkey can sync between devices, for example through a password manager.
+    pub synced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasskeyAssertion {
+    pub ceremony: String,
+    /// The browser's PublicKeyCredential, as its toJSON() returns it.
+    pub credential: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasskeyConfirmation {
+    pub confirmation: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasskeyList {
+    pub passkeys: Vec<Passkey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasskeyOptions {
+    /// Identifies this request when it is finished. Valid once, for five minutes.
+    pub ceremony: String,
+    /// WebAuthn options in their JSON form: PublicKeyCredentialCreationOptionsJSON when adding a passkey, PublicKeyCredentialRequestOptionsJSON otherwise.
+    pub options: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasskeyProof {
+    /// A confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// The account's current password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasskeyRegistration {
+    pub ceremony: String,
+    /// The browser's PublicKeyCredential, as its toJSON() returns it.
+    pub credential: serde_json::Value,
+    /// How the passkey appears in Account settings.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasskeyRename {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PasswordChange {
-    pub current: String,
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the current password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// The current password. Needed unless confirmation is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     pub password: String,
 }
 
@@ -4481,6 +4592,9 @@ pub struct PasswordResetResult {
     /// Why a reset is still pending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Passkeys of the account that this reset removed. For a pending reset whose removal failed, the backend removes them when the reset finishes and logs the count.
+    #[serde(rename = "passkeysRemoved")]
+    pub passkeys_removed: i64,
     /// Signed-in IRCord sessions that this reset signed out.
     #[serde(rename = "sessionsRevoked")]
     pub sessions_revoked: i64,
@@ -4857,6 +4971,8 @@ pub enum RedactResponseAuthority {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RegistrationPolicy {
+    /// Whether accounts can add passkeys and sign in with them.
+    pub passkeys: bool,
     #[serde(rename = "registrationEnabled")]
     pub registration_enabled: bool,
     #[serde(rename = "registrationKeyRequired")]

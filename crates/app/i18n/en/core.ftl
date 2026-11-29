@@ -36,6 +36,15 @@ core-signin-signing-in = Signing in…
 core-signin-submit = Sign in
 core-signin-create-account = Create an account
 core-signin-change-server = Change server
+core-signin-or = or
+core-signin-browser = Sign in with your browser
+core-signin-browser-hint = Use a passkey, or your password, on your server’s page.
+core-signin-browser-waiting = Finish signing in in your browser.
+core-signin-browser-reopen = Open the page again
+core-signin-browser-cancel = Cancel
+core-signin-browser-timed-out = Signing in through the browser took too long. Try again.
+core-signin-browser-return-title = Return to IRCord
+core-signin-browser-return-body = You can close this tab and go back to the app.
 
 # Workspace
 core-connecting = Connecting…

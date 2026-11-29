@@ -46,6 +46,7 @@ mod settings;
 mod settings_messages;
 mod sidebar;
 mod sidebar_glide;
+mod sign_in_browser;
 mod text;
 mod text_blocks;
 mod theme_fade;
