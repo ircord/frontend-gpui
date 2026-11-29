@@ -88,12 +88,13 @@ Each signed-in account has a folder under the app's settings folder,
 - `notes.sealed`: what this device noted about the account's devices (see
   "Adding a device with a passkey"): whether it checked a device list and
   was named in it, devices it approved that no list names yet, how it was
-  added, the devices it knows of and the notices not dismissed, verification
-  marks the account record does not carry yet, and conversations it waits to
-  be let into. Notes of another device (from before starting fresh) are
+  added, the devices it knows of and the notices not dismissed, whether a
+  passkey could add devices when it last looked, verification marks the
+  account record does not carry yet, conversations it waits to be let into,
+  and whether adding it with a passkey still has to be finished. Notes of another device (from before starting fresh) are
   ignored.
 
-Every frame of both files is XChaCha20-Poly1305 with a random nonce, under a
+Every frame of these files is XChaCha20-Poly1305 with a random nonce, under a
 32-byte key kept in the operating system's credential store (entry
 `e2ee-vault:<origin>:<account ID>`, beside the sign-in). The key is made on
 first use and is not removed at sign-out, so signing in again opens the same
@@ -199,11 +200,12 @@ The engine then (`engine/passkey.rs`):
    `unlock_with_handoff` on the device waiting for a code), which checks the
    wrap's account and that its key is the one the device pinned or, without
    a pin, the one the directory publishes, and certifies the device;
-3. publishes the device, signs a device list that adds it, reads the
-   account record (`GET /api/v1/e2ee/record`), pins and marks the verified
+3. takes back its request for a code from the relay, then publishes the
+   device, signs a device list that adds it, reads the account record (`GET /api/v1/e2ee/record`), pins and marks the verified
    identities in it and keeps its encrypted conversations, each waiting for
    a member to let this device in, and notes in the record that a passkey
-   added it.
+   added it. Until all of this went through, the device notes it and
+   finishes on its next sync, also after a restart.
 
 Settings then says: "This device was added. Your encrypted chats will open
 here as your other devices, or the people you chat with, come online." A

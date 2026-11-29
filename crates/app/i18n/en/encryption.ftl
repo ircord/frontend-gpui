@@ -194,6 +194,7 @@ encryption-passkey-turn-off-body = The passkey still signs you in. Devices it ad
 encryption-passkey-use = Use a passkey
 encryption-passkey-use-help = A passkey you turned on can add this device instead of another device and a code. Your browser opens for the passkey prompt.
 encryption-passkey-busy = Waiting for the passkey in your browser…
+encryption-passkey-cancel = Cancel
 encryption-passkey-no-result = This browser could not use the passkey for encrypted chats. Try another browser, or use another device and a code.
 encryption-passkey-wrong-account = That passkey does not belong to this account's encryption keys.
 encryption-passkey-none-on = None of your passkeys can add devices to encrypted chats.

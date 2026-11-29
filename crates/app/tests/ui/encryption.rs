@@ -1143,10 +1143,30 @@ fn a_new_device_uses_a_passkey_and_notices_a_device_added_later(cx: &mut TestApp
     assert!(present(&f, cx, "encryption-settings-code"));
     audit(&f, cx, "settings offering a passkey");
 
-    // The browser page came back with another passkey's secret.
     let engine = cx
         .update(|cx| ircord_app::features::encryption::engine(&session, cx))
         .unwrap();
+    // While the browser page is open, the wait can be stopped here.
+    engine.unlock_started();
+    wait(cx, "waiting for the browser", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.unlocking == ircord_client::store::e2ee::Unlocking::Busy)
+    });
+    draw(&f, cx);
+    assert!(shown(&f, cx, "encryption-use-passkey-cancel"));
+    click(&f, cx, "encryption-use-passkey-cancel");
+    wait(cx, "the wait stopped", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.unlocking == ircord_client::store::e2ee::Unlocking::Idle)
+    });
+    draw(&f, cx);
+    assert!(!present(&f, cx, "encryption-use-passkey-cancel"));
+
+    // The browser page came back with another passkey's secret.
     engine.add_with_handoff(hand_off(b"not-mine", &prf));
     wait(cx, "the refusal", |cx| {
         f.session.read(cx).client().is_some_and(|c| {

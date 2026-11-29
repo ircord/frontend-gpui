@@ -1389,7 +1389,6 @@ fn hand_off(credential: &[u8], prf: &[u8; 32]) -> super::core::PasskeyUnlock {
 #[test]
 fn a_passkey_adds_a_device_while_no_other_device_runs() {
     use crate::store::e2ee::{AddedWith, UnlockFailure, Unlocking, WrappedPasskey};
-    super::passkey::set_let_in_grace(Duration::ZERO);
     let rt = runtime().unwrap();
     let backend = E2eeBackend::new();
     let (da, db, da2) = (
@@ -1420,6 +1419,8 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
     );
     ready(&phone);
     ready(&bob);
+    // Bob lets Alice's devices in without the minute's wait.
+    bob.engine.set_let_in_grace(Duration::ZERO);
     phone.engine.start_chat("dm-bob");
     wait_until(&bob.client, WAIT, "bob's side on", |w| {
         w.e2ee.is_on("dm-alice")
@@ -1429,6 +1430,11 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
     // phone sees that a passkey can add devices and writes the account
     // record, which carries the encrypted conversation.
     let (credential, prf) = (b"yubikey-credential".as_slice(), [42u8; 32]);
+    // Two passkeys can add devices; the hand-off opens the one it names.
+    let (phone_credential, phone_prf) = (b"phone-credential".as_slice(), [24u8; 32]);
+    backend.add_passkey("alice", "pk0", "Phone", phone_credential);
+    let wrap = seal_wrap(da.path(), &phone_key, phone_credential, &phone_prf);
+    backend.put_wrap("alice", "pk0", &wrap);
     backend.add_passkey("alice", "pk1", "YubiKey", credential);
     let wrap = seal_wrap(da.path(), &phone_key, credential, &prf);
     backend.put_wrap("alice", "pk1", &wrap);
@@ -1454,13 +1460,24 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
     wait_until(&laptop.client, WAIT, "the laptop to wait", |w| {
         matches!(&w.e2ee.device, DeviceState::Waiting { .. })
     });
-    wait_until(&laptop.client, WAIT, "the passkey offered", |w| {
+    wait_until(&laptop.client, WAIT, "the passkeys offered", |w| {
         w.e2ee.passkeys
-            == Some(vec![WrappedPasskey {
-                id: "pk1".into(),
-                name: "YubiKey".into(),
-            }])
+            == Some(vec![
+                WrappedPasskey {
+                    id: "pk0".into(),
+                    name: "Phone".into(),
+                },
+                WrappedPasskey {
+                    id: "pk1".into(),
+                    name: "YubiKey".into(),
+                },
+            ])
     });
+    assert_eq!(
+        backend.approvals_to("alice", approval::MAILBOX).len(),
+        1,
+        "the laptop's request for a code"
+    );
 
     // Another account's passkey (or a forged hand-off) opens nothing.
     laptop
@@ -1478,10 +1495,28 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
     });
     assert!(!laptop.client.read().e2ee.device.ready());
 
+    // The backend stops answering right after the passkey gave the laptop
+    // its key: the laptop finishes on a later sync.
+    backend.fail_device_puts("alice", 1);
     laptop.engine.add_with_handoff(hand_off(credential, &prf));
+    wait_until(&laptop.client, WAIT, "the failure", |w| {
+        matches!(w.e2ee.unlocking, Unlocking::Failed(UnlockFailure::Other(_)))
+    });
+    for _ in 0..200 {
+        laptop.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        let w = laptop.client.read();
+        if w.e2ee.device == (DeviceState::Ready { approver: true }) && w.e2ee.added_with_passkey {
+            break;
+        }
+    }
     wait_until(&laptop.client, WAIT, "the laptop added", |w| {
         w.e2ee.device == DeviceState::Ready { approver: true } && w.e2ee.added_with_passkey
     });
+    assert!(
+        backend.approvals_to("alice", approval::MAILBOX).is_empty(),
+        "the request for a code is taken back"
+    );
     let w = laptop.client.read();
     assert!(
         w.e2ee.is_on("dm-bob"),
@@ -1519,12 +1554,14 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
         !laptop.client.read().e2ee.let_in.contains_key("dm-bob"),
         "bob let the laptop in"
     );
+    // Bob's message joins what Alice's side received (the "on" before it).
+    let before = backend.history("alice").len();
     bob.engine.send("dm-alice", "after the passkey", None);
     for (seq, m) in (0..200)
         .find_map(|_| {
             std::thread::sleep(Duration::from_millis(50));
             let h = backend.history("alice");
-            h.iter().any(|m| m.text == PLACEHOLDER).then_some(h)
+            (h.len() > before && h.last().is_some_and(|m| m.text == PLACEHOLDER)).then_some(h)
         })
         .unwrap()
         .into_iter()

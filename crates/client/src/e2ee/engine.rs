@@ -152,6 +152,9 @@ struct Shared {
     /// Marks or encrypted conversations changed: the account record is
     /// written on the next sync.
     record_dirty: AtomicBool,
+    /// Milliseconds another account's member waits to let a device in;
+    /// `u64::MAX` for the specification's minute (a test sets less).
+    grace_ms: std::sync::atomic::AtomicU64,
 }
 
 /// Text waiting to be encrypted and sent.
@@ -190,6 +193,9 @@ struct Waiting {
     message: Vec<u8>,
     /// When it was last posted; `None` until a post went through.
     posted: Option<std::time::Instant>,
+    /// The relay's ID for the request last posted, to take it back when a
+    /// passkey adds this device instead.
+    posted_id: Option<i64>,
 }
 
 type Result<T, E = String> = std::result::Result<T, E>;
@@ -404,6 +410,7 @@ impl Engine {
                 waking: AtomicBool::new(false),
                 queue,
                 record_dirty: AtomicBool::new(false),
+                grace_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
             }),
         };
         let weak = Arc::downgrade(&engine.shared);
@@ -1531,6 +1538,7 @@ impl Engine {
             code: code.clone(),
             message,
             posted: None,
+            posted_id: None,
         });
         self.post_request(inner).await;
         self.set_device(DeviceState::Waiting {
@@ -1552,7 +1560,10 @@ impl Engine {
             .e2ee_relay(&me, approval::MAILBOX, &waiting.message)
             .await
         {
-            Ok(_) => waiting.posted = Some(std::time::Instant::now()),
+            Ok(id) => {
+                waiting.posted = Some(std::time::Instant::now());
+                waiting.posted_id = Some(id);
+            }
             Err(e) => log::info!("e2ee: post the approval request: {e}"),
         }
     }
@@ -1744,8 +1755,7 @@ impl Engine {
         let _ = self.api().e2ee_delete_approval(id).await;
         // This device vouches for it: the next list it signs names it.
         Self::note_approved(inner, &new);
-        self.write_record(inner, vec![Self::code_entry(&new)], false)
-            .await;
+        self.write_record(inner, vec![Self::code_entry(&new)]).await;
         inner.to_add.insert(new);
         Ok(())
     }
@@ -2779,6 +2789,14 @@ impl Engine {
         self.relay(&mut inner).await;
         if inner.waiting.is_some() {
             self.use_held_handoff(&mut inner).await;
+            // A passkey turned on in the web client meanwhile is offered here.
+            if inner
+                .passkeys
+                .wraps_read
+                .is_none_or(|at| at.elapsed() >= SYNC_EVERY)
+            {
+                self.refresh_wraps(&mut inner).await;
+            }
         }
         if let Some(waiting) = &inner.waiting {
             // The same request, so the code shown stays good.
@@ -2792,6 +2810,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|d| d.certificate().is_some())
         {
+            self.finish_pending_unlock(&mut inner).await;
             self.sync_groups(&mut inner).await;
             self.refresh_directory(&mut inner).await;
             self.let_in_listed(&mut inner).await;

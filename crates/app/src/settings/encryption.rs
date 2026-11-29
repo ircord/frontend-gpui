@@ -82,6 +82,8 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
     let approving = w.e2ee.approving.clone();
     let error = w.e2ee.errors.get("").cloned();
     let passkeys = w.e2ee.passkeys.clone().unwrap_or_default();
+    // Without a relying-party ID the server has passkeys turned off.
+    let passkeys_usable = !passkeys.is_empty() && w.e2ee.passkey_rp.is_some();
     let unlocking = w.e2ee.unlocking.clone();
     let added_with_passkey = w.e2ee.added_with_passkey;
     let vanished = w.e2ee.passkeys_vanished;
@@ -169,7 +171,7 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
         );
     }
     if let DeviceState::Waiting { qr, code } = &state {
-        if !passkeys.is_empty() || unlocking != Unlocking::Idle {
+        if passkeys_usable || unlocking != Unlocking::Idle {
             page = page.child(use_passkey_block(&ctx.session, &unlocking, &theme));
         }
         page = page.child(waiting(qr, code, &theme));
@@ -749,8 +751,9 @@ fn use_passkey_block(
             Role::Alert,
         )),
     };
-    let session = session.clone();
     let busy = *unlocking == Unlocking::Busy;
+    let cancel = session.clone();
+    let session = session.clone();
     div()
         .id("encryption-use-passkey")
         .test_support()
@@ -770,14 +773,25 @@ fn use_passkey_block(
                 .child(t!("encryption-passkey-use-help")),
         )
         .child(
-            div().child(
-                Button::new("encryption-use-passkey-button")
-                    .small()
-                    .primary()
-                    .label(t!("encryption-passkey-use"))
-                    .disabled(busy)
-                    .on_click(move |_, _, cx| use_passkey(&session, cx)),
-            ),
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("encryption-use-passkey-button")
+                        .small()
+                        .primary()
+                        .label(t!("encryption-passkey-use"))
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| use_passkey(&session, cx)),
+                )
+                .when(busy, |row| {
+                    row.child(
+                        Button::new("encryption-use-passkey-cancel")
+                            .small()
+                            .label(t!("encryption-passkey-cancel"))
+                            .on_click(move |_, _, cx| cancel_passkey(&cancel, cx)),
+                    )
+                }),
         )
         .children(outcome.map(|(text, color, role)| {
             div()
@@ -814,6 +828,14 @@ fn use_passkey(session: &Entity<Session>, cx: &mut App) {
         let _ = opened.send(unlock.page().to_string());
         unlock.finish(&done).await
     });
+    // A newer wait replaces an older one, which stops listening.
+    if let Some(old) = cx
+        .default_global::<UnlockWaits>()
+        .0
+        .insert(session.entity_id(), task.abort_handle())
+    {
+        old.abort();
+    }
     cx.spawn(async move |cx| {
         if let Ok(page) = page.await {
             cx.update(|cx| cx.open_url(&page));
@@ -829,10 +851,32 @@ fn use_passkey(session: &Entity<Session>, cx: &mut App) {
                 engine.unlock_failed(Some(UnlockFailure::NoResult))
             }
             Ok(Err(e)) => engine.unlock_failed(Some(UnlockFailure::Other(e.to_string()))),
+            // Stopped here: Cancel already said so.
+            Err(e) if e.is_cancelled() => {}
             Err(e) => engine.unlock_failed(Some(UnlockFailure::Other(e.to_string()))),
         }
     })
     .detach();
+}
+
+/// The browser waits for a passkey, by session, so Cancel can stop it.
+#[derive(Default)]
+struct UnlockWaits(HashMap<EntityId, tokio::task::AbortHandle>);
+impl Global for UnlockWaits {}
+
+/// Stop waiting for the browser: the person closed the page, or changed
+/// their mind. The loopback listener goes with the wait.
+fn cancel_passkey(session: &Entity<Session>, cx: &mut App) {
+    if let Some(wait) = cx
+        .default_global::<UnlockWaits>()
+        .0
+        .remove(&session.entity_id())
+    {
+        wait.abort();
+    }
+    if let Some(engine) = engine(session, cx) {
+        engine.unlock_failed(None);
+    }
 }
 
 /// On a device that holds the identity key: the passkeys that can add

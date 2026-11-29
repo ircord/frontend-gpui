@@ -43,26 +43,12 @@ pub(super) struct Passkeys {
     pub lists: HashMap<String, (Instant, Option<Vec<String>>)>,
     /// Devices noticed since this engine started.
     pub fresh: BTreeSet<String>,
+    /// When the passkeys that can add devices were last read.
+    pub wraps_read: Option<Instant>,
 }
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-
-/// The wait before another account's member lets a device in: a minute, or
-/// what a test set.
-fn grace() -> Duration {
-    match super::super::passkey::GRACE_MS.load(Ordering::Relaxed) {
-        u64::MAX => rules::LET_IN_GRACE,
-        ms => Duration::from_millis(ms),
-    }
-}
-
-/// How long another account's checked device list is reused: the grace,
-/// since a device it names waits that long for its own account's devices
-/// anyway.
-fn others_list_for() -> Duration {
-    grace()
 }
 
 fn failure(e: CoreError) -> UnlockFailure {
@@ -73,6 +59,24 @@ fn failure(e: CoreError) -> UnlockFailure {
 }
 
 impl Engine {
+    /// The wait before another account's member lets a device in: a minute,
+    /// or what a test set for this engine.
+    fn grace(&self) -> Duration {
+        match self.shared.grace_ms.load(Ordering::Relaxed) {
+            u64::MAX => rules::LET_IN_GRACE,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    /// Let other accounts' devices in after `grace` instead of a minute, so
+    /// a test need not wait. This engine only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_let_in_grace(&self, grace: Duration) {
+        self.shared
+            .grace_ms
+            .store(grace.as_millis() as u64, Ordering::Relaxed);
+    }
+
     // ---- What this device notes ----
 
     pub(super) fn notes(inner: &Inner) -> Notes {
@@ -140,6 +144,7 @@ impl Engine {
     /// Read which passkeys can add devices, and show them. `None` while the
     /// server does not answer (what was read before stays).
     pub(super) async fn refresh_wraps(&self, inner: &mut Inner) -> Option<c::E2EEWrappedPasskeys> {
+        inner.passkeys.wraps_read = Some(Instant::now());
         let list = match self.api().e2ee_passkey_wraps().await {
             Ok(list) => list,
             // A backend from before passkey wraps.
@@ -276,13 +281,18 @@ impl Engine {
     /// A hand-off the sign-in page returned, waiting for this engine: used
     /// once this device needs one.
     pub(super) async fn use_held_handoff(&self, inner: &mut Inner) {
-        let needs = inner.device.as_ref().is_none_or(|d| !d.holds_identity());
-        if !needs || !super::super::passkey::held(&self.api().server().origin()) {
+        let origin = self.api().server().origin();
+        if !super::super::passkey::held(&origin) {
             return;
         }
-        let Some(unlock) = super::super::passkey::take(&self.api().server().origin()) else {
+        let Some(unlock) = super::super::passkey::take(&origin) else {
             return;
         };
+        // Not needed here: the secret goes at once instead of waiting in memory.
+        if inner.device.as_ref().is_some_and(|d| d.holds_identity()) {
+            drop(unlock);
+            return;
+        }
         self.change(|w| {
             w.e2ee.unlocking = Unlocking::Busy;
             Changes::topic(view::TOPIC)
@@ -309,7 +319,9 @@ impl Engine {
             .refresh_wraps(inner)
             .await
             .ok_or_else(|| other("the server did not say which passkeys can add devices".into()))?;
-        if list.passkeys.is_empty() {
+        // Without a relying-party ID the server has passkeys turned off, and
+        // its wraps cannot be used.
+        if list.passkeys.is_empty() || list.rp_id.is_none() {
             return Err(UnlockFailure::NoneOn);
         }
         // A forged hand-off opens nothing: only a wrap the server stores for
@@ -343,7 +355,14 @@ impl Engine {
             .as_ref()
             .is_none_or(|d| d.certificate().is_none());
         match inner.device.as_mut() {
-            Some(d) if d.holds_identity() => return Ok(()),
+            // A passkey already gave it the key; what failed after is done now.
+            Some(d) if d.holds_identity() => {
+                return if Self::notes(inner).unlock_pending {
+                    self.finish_unlock(inner).await.map_err(other)
+                } else {
+                    Ok(())
+                };
+            }
             Some(d) if d.account() != inner.account => {
                 return Err(UnlockFailure::WrongAccount);
             }
@@ -364,14 +383,20 @@ impl Engine {
                 inner.device = Some(device);
             }
         }
-        inner.waiting = None;
+        // The request for a code goes, so no device counts it as waiting.
+        if let Some(id) = inner.waiting.take().and_then(|w| w.posted_id)
+            && let Err(e) = self.api().e2ee_delete_approval(id).await
+        {
+            log::debug!("e2ee: take the approval request back: {e}");
+        }
         inner.generation = identity.generation;
         inner.started = true;
         if added {
             Self::note_added(inner, AddedWith::Passkey, Some(entry.name.clone()));
         }
         // Devices this one finds from here on are noticed; those there now
-        // are the account's.
+        // are the account's. Until the rest is done, it is finished on every
+        // sync.
         Self::with_notes(inner, |n| {
             n.known = Some(
                 directory
@@ -380,8 +405,17 @@ impl Engine {
                     .map(|d| d.device_id.clone())
                     .collect(),
             );
+            n.unlock_pending = true;
         });
-        self.publish_device(inner).await.map_err(other)?;
+        self.finish_unlock(inner).await.map_err(other)
+    }
+
+    /// Finish adding this device after a passkey gave it the identity key:
+    /// publish it and a device list that adds it, take the account record,
+    /// and note in the record how it was added. Safe to run again after a
+    /// failure part way.
+    async fn finish_unlock(&self, inner: &mut Inner) -> Result<()> {
+        self.publish_device(inner).await?;
         self.publish_device_list(inner).await;
         if let Some(record) = self.read_record(inner).await {
             self.apply_record(inner, &record, true);
@@ -395,8 +429,29 @@ impl Engine {
         for r in &records {
             self.publish_conversation(inner, r);
         }
-        self.write_record(inner, Vec::new(), false).await;
+        self.write_record(inner, Vec::new()).await;
+        Self::with_notes(inner, |n| n.unlock_pending = false);
         Ok(())
+    }
+
+    /// A passkey unlock that failed part way (the server did not answer, the
+    /// app quit) is finished on the next sync.
+    pub(super) async fn finish_pending_unlock(&self, inner: &mut Inner) {
+        let holds = inner
+            .device
+            .as_ref()
+            .is_some_and(|d| d.holds_identity() && d.certificate().is_some());
+        if !holds || !Self::notes(inner).unlock_pending {
+            return;
+        }
+        match self.finish_unlock(inner).await {
+            Ok(()) => self.change(|w| {
+                w.e2ee.added_with_passkey = true;
+                w.e2ee.unlocking = Unlocking::Idle;
+                Changes::topic(view::TOPIC)
+            }),
+            Err(e) => log::info!("e2ee: finish adding this device: {e}"),
+        }
     }
 
     /// Take what the account record carries, as a code approval's handover:
@@ -548,12 +603,7 @@ impl Engine {
     /// devices: merge this device's changes into the server's record and
     /// write it with the next counter; when another device wrote first, read,
     /// merge and write again. `devices` are entries to add.
-    pub(super) async fn write_record(
-        &self,
-        inner: &mut Inner,
-        devices: Vec<RecordDevice>,
-        force: bool,
-    ) {
+    pub(super) async fn write_record(&self, inner: &mut Inner, devices: Vec<RecordDevice>) {
         if !inner.device.as_ref().is_some_and(|d| d.holds_identity()) {
             return;
         }
@@ -562,7 +612,7 @@ impl Engine {
             .wraps
             .as_ref()
             .is_some_and(|w| !w.passkeys.is_empty());
-        if !force && !has_wraps {
+        if !has_wraps {
             return;
         }
         let Ok(directory) = self.api().e2ee_directory().await else {
@@ -759,7 +809,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|w| !w.passkeys.is_empty());
         if has_wraps && self.shared.record_dirty.swap(false, Ordering::SeqCst) {
-            self.write_record(inner, Vec::new(), false).await;
+            self.write_record(inner, Vec::new()).await;
         }
     }
 
@@ -794,14 +844,21 @@ impl Engine {
                     .unwrap_or_else(now_ms),
             })
             .collect();
-        let gone: BTreeSet<&String> = known.iter().filter(|k| !ids.contains(k)).collect();
-        if fresh.is_empty() && gone.is_empty() && !notes.notices.is_empty() {
+        // The devices there now, and those this device approved that have
+        // not published themselves yet; a device signed out is forgotten.
+        let mut now_known: BTreeSet<String> = ids.into_iter().collect();
+        now_known.extend(
+            known
+                .iter()
+                .filter(|k| notes.approved.iter().any(|(d, _)| d == *k))
+                .cloned(),
+        );
+        let unchanged = known.iter().cloned().collect::<BTreeSet<_>>() == now_known;
+        if fresh.is_empty() && unchanged {
             self.show_notices(inner, &notes.notices);
             return;
         }
-        let mut all: BTreeSet<String> = known.iter().cloned().collect();
-        all.extend(ids);
-        notes.known = Some(all.into_iter().collect());
+        notes.known = Some(now_known.into_iter().collect());
         notes
             .notices
             .retain(|n| !fresh.iter().any(|f| f.device == n.device));
@@ -964,11 +1021,14 @@ impl Engine {
         let ids: Vec<String> = checked.devices.iter().map(|d| d.to_hex()).collect();
         let own = device.device_id().to_hex();
         let named: BTreeSet<&String> = ids.iter().collect();
-        Self::with_notes(inner, |n| {
-            n.saw_list = true;
-            n.was_listed |= named.contains(&own);
-            n.approved.retain(|(d, _)| !named.contains(d));
-        });
+        let mut notes = Self::notes(inner);
+        let before = notes.clone();
+        notes.saw_list = true;
+        notes.was_listed |= named.contains(&own);
+        notes.approved.retain(|(d, _)| !named.contains(d));
+        if notes != before {
+            Self::save_notes(inner, &notes);
+        }
         inner.to_add.retain(|d| !named.contains(d));
         let key = inner.account.to_lowercase();
         inner
@@ -982,7 +1042,8 @@ impl Engine {
 
     /// The devices an account's newest signed list names, checked. The
     /// account's own list is read once per pass; another account's (which may
-    /// come over IRC from its server) once a minute ([`others_list_for`]).
+    /// come over IRC from its server) once per grace: a device it names waits
+    /// that long for its own account's devices anyway.
     async fn listed_devices(
         &self,
         inner: &mut Inner,
@@ -993,7 +1054,7 @@ impl Engine {
         let own = account.eq_ignore_ascii_case(&inner.account);
         if !fresh
             && let Some((at, devices)) = inner.passkeys.lists.get(&key)
-            && at.elapsed() < others_list_for()
+            && at.elapsed() < self.grace()
         {
             return devices.clone();
         }
@@ -1080,10 +1141,11 @@ impl Engine {
                     continue;
                 };
                 let waiting = rules::devices_to_let_in(&members, &person, &listed, &own);
-                let due = inner
-                    .passkeys
-                    .let_in
-                    .due(waiting, mine, &scope, Instant::now(), grace());
+                let due =
+                    inner
+                        .passkeys
+                        .let_in
+                        .due(waiting, mine, &scope, Instant::now(), self.grace());
                 if due.is_empty() {
                     continue;
                 }

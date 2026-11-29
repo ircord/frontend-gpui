@@ -72,6 +72,10 @@ pub struct Notes {
     /// Conversations this device learnt of from the account record after a
     /// passkey added it, with when: it waits for a member to let it in.
     pub let_in: BTreeMap<String, i64>,
+    /// A passkey gave this device the identity key, and publishing it, its
+    /// device list and the account record is not done yet: the engine
+    /// finishes it on its next sync, even after a restart.
+    pub unlock_pending: bool,
 }
 
 /// A device of the account that another device added.

@@ -138,6 +138,8 @@ struct State {
     wraps: BTreeMap<(String, String), (i64, String)>,
     /// account → (generation, counter, record in base64).
     records: HashMap<String, (i64, i64, String)>,
+    /// account → how many of its next device publishes fail with a 503.
+    failing_puts: HashMap<String, usize>,
 }
 
 /// See the module docs.
@@ -556,6 +558,16 @@ impl E2eeBackend {
         s.wraps.retain(|(a, _), _| a != account);
     }
 
+    /// Fail `account`'s next `n` device publishes, as a backend that does
+    /// not answer.
+    pub fn fail_device_puts(&self, account: &str, n: usize) {
+        self.state
+            .lock()
+            .unwrap()
+            .failing_puts
+            .insert(account.to_string(), n);
+    }
+
     /// The account record's counter, if one is stored.
     pub fn record_counter(&self, account: &str) -> Option<i64> {
         self.state.lock().unwrap().records.get(account).map(|r| r.1)
@@ -621,6 +633,10 @@ fn publish_identity(s: &mut State, me: &str, r: &Recorded) -> Reply {
 }
 
 fn put_device(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    if let Some(n) = s.failing_puts.get_mut(me).filter(|n| **n > 0) {
+        *n -= 1;
+        return Reply::problem(503, "the backend is not answering");
+    }
     let id = segment(r, 4);
     let body = r.json();
     let generation = body["generation"].as_i64().unwrap_or(0);

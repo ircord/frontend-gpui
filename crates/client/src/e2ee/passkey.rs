@@ -9,7 +9,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -35,20 +34,6 @@ pub const LET_IN_WAIT: i64 = 7 * 24 * 60 * 60_000;
 /// After this long waiting in a direct chat, the person may start a new
 /// encrypted chat instead: the other person's client may predate the rule.
 pub const LET_IN_OFFER: i64 = 10 * 60_000;
-/// What a test set the grace to, in milliseconds; `u64::MAX` for
-/// [`LET_IN_GRACE`].
-pub(crate) static GRACE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// Let another account's member add a device after `grace` instead of a
-/// minute, so a test need not wait.
-#[cfg(any(test, feature = "test-support"))]
-pub fn set_let_in_grace(grace: Duration) {
-    GRACE_MS.store(
-        grace.as_millis() as u64,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-
 /// How long a hand-off from a browser page is kept for the engine to use.
 pub const HELD_FOR: Duration = Duration::from_secs(5 * 60);
 
@@ -496,10 +481,9 @@ pub fn take(origin: &str) -> Option<PasskeyUnlock> {
 
 /// Whether a hand-off is held for `origin`.
 pub fn held(origin: &str) -> bool {
-    HELD.lock()
-        .unwrap()
-        .iter()
-        .any(|(o, at, _)| o == origin && at.elapsed() < HELD_FOR)
+    let mut held = HELD.lock().unwrap();
+    held.retain(|(_, at, _)| at.elapsed() < HELD_FOR);
+    held.iter().any(|(o, _, _)| o == origin)
 }
 
 #[cfg(test)]
