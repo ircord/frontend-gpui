@@ -827,3 +827,61 @@ fn chats_started_over_irc_reach_the_accounts_other_devices() {
         }
     }
 }
+
+/// A group started with someone who has keys and someone who has none yet:
+/// the creator's own client lists it among the home network's channels as
+/// soon as the invitations are out, names it as the group it started, and
+/// still lists it after signing in again.
+#[test]
+fn a_new_group_with_invitees_is_listed_at_its_creator() {
+    let Some((server, _)) = environment() else {
+        return;
+    };
+    if std::env::var_os("IRCORD_IT_E2EE").is_none() {
+        eprintln!("skipped: needs a backend with encryption (IRCORD_IT_E2EE=1)");
+        return;
+    }
+    let rt = ircord_client::client::runtime().unwrap();
+    let a = ServerAddress::parse(&server).unwrap();
+    wait_for_backend(&rt, &a);
+    let (na, nb, nw) = (unique("ta"), unique("tb"), unique("tw"));
+    let alice = person(&rt, &a, &na);
+    let _bob = person(&rt, &a, &nb);
+    // An account without encryption keys: invited, not added.
+    rt.block_on(signup(&a, &nw, &ircord_client::client::random_id()));
+
+    use ircord_client::e2ee::vault::Invitee;
+    use ircord_client::store::sidebar_order::{Section, section_of};
+    alice.engine.create_group_inviting(
+        "With invitees",
+        [&nb, &nw]
+            .into_iter()
+            .map(|n| Invitee {
+                account: n.clone(),
+                nick: n.clone(),
+            })
+            .collect(),
+    );
+    let listed = |w: &Workspace, id: &str| {
+        w.conversation(id)
+            .is_some_and(|c| c.network_id == home(w) && section_of(c) == Section::Channels)
+    };
+    wait_until(&alice.client, WAIT, "the group among the channels", |w| {
+        w.e2ee
+            .created
+            .as_deref()
+            .is_some_and(|id| w.e2ee.groups.contains_key(id) && listed(w, id))
+    });
+    let group = alice.client.read().e2ee.created.clone().unwrap();
+    assert_eq!(
+        alice.client.read().e2ee.groups[&group].pending,
+        [nw.as_str()]
+    );
+
+    // Signed in again, from what the server keeps.
+    let (again, _updates) = Client::start(rt.clone(), alice.client.api().clone());
+    wait_live(&again);
+    wait_until(&again, WAIT, "the group after signing in again", |w| {
+        listed(w, &group)
+    });
+}

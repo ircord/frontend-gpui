@@ -856,6 +856,12 @@ impl Engine {
         for w in &made.warnings {
             log::info!("e2ee: creating a group: {w}");
         }
+        if let Some(id) = made.chat.conversation_id.clone() {
+            self.change(|w| {
+                w.e2ee.created = Some(id);
+                Changes::topic(view::TOPIC)
+            });
+        }
         inner.chats.list.insert(
             g.0.clone(),
             Chat {

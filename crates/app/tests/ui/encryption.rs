@@ -833,3 +833,229 @@ fn an_encrypted_group_from_invitation_to_its_panel(cx: &mut TestAppContext) {
     });
     assert!(backend.plaintext().is_empty(), "{:?}", backend.plaintext());
 }
+
+/// Starting a group from the lock beside Direct messages: the dialog waits
+/// while the group is being started. With only someone who has no keys yet
+/// it cannot start and says why, still open (the banner says it only once
+/// the dialog is closed); with someone who has keys it
+/// starts, the dialog closes, and the group opens, selected among its
+/// network's channels and named by its title.
+#[gpui_kit::test]
+fn a_new_group_opens_among_the_channels(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "bob", "d-me", "m-me", "me");
+    let bob = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("bob", "d-me", "m-me", "me"),
+        "d-me",
+    );
+    wait_until(&bob.client, WAIT, "bob set up", |w| w.e2ee.device.ready());
+    wait(cx, "this device set up", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.device.ready())
+    });
+    f.session
+        .update(cx, |s, cx| s.select_conversation("d-bob", cx));
+    draw(&f, cx);
+    click(&f, cx, "encryption-group-new");
+    type_enter(&f, cx, "people-picker-input", "zed");
+    wait(cx, "zed marked as waiting", |cx| {
+        let mut seen = false;
+        cx.update_window(f.window, |_, window, cx| {
+            window.render_frame(cx);
+            seen = window.try_find("encryption-group-pending-note").is_some();
+        })
+        .unwrap();
+        seen
+    });
+    click(&f, cx, "encryption-group-submit");
+    wait(cx, "the refusal", |cx| {
+        let mut seen = false;
+        cx.update_window(f.window, |_, window, cx| {
+            window.render_frame(cx);
+            seen = window.try_find("encryption-group-failed").is_some();
+        })
+        .unwrap();
+        seen
+    });
+    assert_eq!(
+        label(&f, cx, "encryption-group-failed"),
+        "Nobody you chose has encryption set up yet, so the group can't start. Add at least one person who has."
+    );
+    assert!(present(&f, cx, "encryption-group-submit"));
+    let problems = cx
+        .update_window(f.window, |_, window, cx| {
+            crate::audit::audit_dialog("a new group that cannot start", window, cx)
+        })
+        .unwrap();
+    assert!(problems.is_empty(), "{problems:#?}");
+    // Said once, in the dialog; the banner says it once the dialog is gone.
+    assert!(!present(&f, cx, "encryption-group-error"));
+    click(&f, cx, "encryption-group-cancel");
+    assert!(present(&f, cx, "encryption-group-error"));
+
+    click(&f, cx, "encryption-group-new");
+    type_enter(&f, cx, "people-picker-input", "bob");
+    type_enter(&f, cx, "people-picker-input", "zed");
+    click(&f, cx, "encryption-group-submit");
+    wait(cx, "the group", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| !c.read().e2ee.groups.is_empty())
+    });
+    let group = app(&f, cx, |w| w.e2ee.groups.keys().next().unwrap().clone());
+    assert_eq!(
+        app(&f, cx, |w| ircord_client::store::sidebar_order::section_of(
+            w.conversation(&group).unwrap()
+        )),
+        ircord_client::store::sidebar_order::Section::Channels
+    );
+    wait(cx, "the group opened", |cx| {
+        f.session.read(cx).conversation.as_deref() == Some(group.as_str())
+    });
+    assert!(
+        !present(&f, cx, "encryption-group-submit"),
+        "the dialog closed"
+    );
+    // On its network's list, whichever network was showing.
+    let network = app(&f, cx, |w| {
+        w.conversation(&group).unwrap().network_id.clone()
+    });
+    assert_eq!(
+        cx.update(|cx| f.session.read(cx).network.clone()),
+        Some(network)
+    );
+    draw(&f, cx);
+    assert!(shown(&f, cx, &format!("conversation-{group}")));
+    assert_eq!(
+        label(&f, cx, &format!("conversation-{group}")),
+        app(&f, cx, |w| ircord_client::store::parties::title(
+            w,
+            w.conversation(&group).unwrap()
+        ))
+    );
+}
+
+/// One group starts at a time. While one is still being started (its
+/// people's keys are slow to find), cancelling its dialog and opening New
+/// encrypted group again shows that start under way, and starts nothing
+/// new; the group that opens is the one started, on its network, even after
+/// another network was chosen meanwhile.
+#[gpui_kit::test]
+fn a_group_still_starting_is_the_one_that_opens(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    backend.slow_directory("slowpoke", Duration::from_secs(3));
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        let mut snapshot = e2ee_snapshot("me", "d-bob", "m-bob", "bob");
+        snapshot
+            .networks
+            .push(ircord_client::testing::network("n-other", "Other"));
+        snapshot
+            .conversations
+            .push(ircord_client::contract::Conversation {
+                id: "c-other".into(),
+                network_id: "n-other".into(),
+                kind: ircord_client::contract::ConversationKind::Channel,
+                name: "elsewhere".into(),
+                joined: true,
+                member_ids: vec![ircord_client::testing::ME.into()],
+                ..Default::default()
+            });
+        server.snapshot(&snapshot);
+    });
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "bob", "d-me", "m-me", "me");
+    let bob = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("bob", "d-me", "m-me", "me"),
+        "d-me",
+    );
+    wait_until(&bob.client, WAIT, "bob set up", |w| w.e2ee.device.ready());
+    wait(cx, "this device set up", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.device.ready())
+    });
+    let home = app(&f, cx, |w| {
+        w.conversation("d-bob").unwrap().network_id.clone()
+    });
+    f.session
+        .update(cx, |s, cx| s.select_conversation("d-bob", cx));
+    draw(&f, cx);
+
+    // The first start, slow: slowpoke's keys take a while to look up.
+    click(&f, cx, "encryption-group-new");
+    type_enter(&f, cx, "people-picker-input", "bob");
+    type_enter(&f, cx, "people-picker-input", "slowpoke");
+    click(&f, cx, "encryption-group-submit");
+    assert!(shown(&f, cx, "encryption-group-starting"));
+    assert_eq!(
+        label(&f, cx, "encryption-group-starting"),
+        "Starting the group. Finding out who has encryption set up can take half a minute or more for each person whose IRCord server is asked."
+    );
+    let problems = cx
+        .update_window(f.window, |_, window, cx| {
+            crate::audit::audit_dialog("a new group starting", window, cx)
+        })
+        .unwrap();
+    assert!(problems.is_empty(), "{problems:#?}");
+    click(&f, cx, "encryption-group-cancel");
+    assert!(!present(&f, cx, "encryption-group-submit"));
+
+    // Opened again meanwhile: the start under way, not a second one.
+    click(&f, cx, "encryption-group-new");
+    assert!(
+        shown(&f, cx, "encryption-group-starting"),
+        "the dialog shows the start under way"
+    );
+    type_enter(&f, cx, "people-picker-input", "bob");
+    click(&f, cx, "encryption-group-submit");
+    click(&f, cx, "encryption-group-cancel");
+
+    // Another network is showing when the group is ready.
+    f.session
+        .update(cx, |s, cx| s.select_conversation("c-other", cx));
+    assert_eq!(
+        cx.update(|cx| f.session.read(cx).network.clone())
+            .as_deref(),
+        Some("n-other")
+    );
+    wait(cx, "the group opened", |cx| {
+        let s = f.session.read(cx);
+        s.conversation
+            .as_deref()
+            .is_some_and(|c| s.client().unwrap().read().e2ee.groups.contains_key(c))
+    });
+    let group = cx.update(|cx| f.session.read(cx).conversation.clone().unwrap());
+    // The first start's group, with slowpoke waiting, and no second one.
+    assert_eq!(
+        app(&f, cx, |w| w.e2ee.groups[&group].pending.clone()),
+        ["slowpoke"]
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(app(&f, cx, |w| w.e2ee.groups.len()), 1);
+    assert_eq!(
+        cx.update(|cx| f.session.read(cx).network.clone()),
+        Some(home)
+    );
+    draw(&f, cx);
+    assert!(shown(&f, cx, &format!("conversation-{group}")));
+    assert!(!present(&f, cx, "encryption-group-submit"));
+}

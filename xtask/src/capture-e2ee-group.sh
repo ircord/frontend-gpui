@@ -73,7 +73,8 @@ win_shot "$WIN" e2ee-group-6-messages
 
 # New encrypted group, from the lock beside Direct messages: Alex is
 # suggested by name, and an account without encryption set up is marked as
-# waiting for an invitation message. Cancelled, so nothing is sent.
+# waiting for an invitation message. Create group starts it; the dialog
+# waits, and the group opens among the channels.
 click "$WIN" "${E2EE_NEW_X:-176}" "${E2EE_NEW_Y:-381}" 2
 xdotool type --delay 20 "Next trip"
 xdotool key Tab
@@ -88,8 +89,17 @@ sleep 1
 xdotool key Return
 sleep 3
 win_shot "$WIN" e2ee-group-8-chosen
-xdotool key Escape
-sleep 1
+# Asking other servers for nobodyyet's keys takes half a minute or more;
+# the dialog waits, then closes as the group opens (the app logs it).
+click "$WIN" "${E2EE_CREATE_X:-790}" "${E2EE_CREATE_Y:-572}" 3
+win_shot "$WIN" e2ee-group-9-starting
+i=0
+until grep -q "opened the group just started" "$XDG_CONFIG_HOME/com.ircord.gpui/ircord.log"; do
+  i=$((i + 1)); [ "$i" -lt 600 ] || { echo "the new group never opened; e2ee-group-10-created shows why"; break; }
+  sleep 0.2
+done
+sleep 2
+win_shot "$WIN" e2ee-group-10-created
 
 kill "$ALEX_PID" "$SAM_PID" 2>/dev/null || true
 stop_app e2ee-group
