@@ -1,13 +1,12 @@
 //! Adding a device to encrypted chats with a passkey (ircord/issues#236; the
 //! core's `docs/wire.md` section 12): the account record's JSON and how a
-//! device merges it, which devices a device holding the identity key signs
-//! into the account's device list, which devices a member lets into a
-//! conversation, and the passkey hand-offs a browser page returned to this
-//! app. Everything here is pure (or a small in-memory hold), so it is tested
-//! without the core. The web client keeps the same rules in its
-//! `shared/e2ee/passkey.ts`.
+//! device merges it, and the passkey hand-offs a browser page returned to
+//! this app. Everything here is pure (or a small in-memory hold), so it is
+//! tested without the core. Which devices go into the account's device list
+//! and into conversations is the core's decision (admission, 7.4.5), not a
+//! rule here.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,13 +19,14 @@ use super::core::PasskeyUnlock;
 pub const RECORD_MAX_BYTES: usize = 65_536;
 /// How long the record keeps a conversation turned off, and a removed mark.
 pub const RECORD_OFF_KEEP: i64 = 30 * 24 * 60 * 60_000;
-/// How long this device vouches for a device it approved that no list names.
+/// How long this device keeps a device it approved from raising a notice
+/// while the directory does not show it yet.
 pub const APPROVED_KEEP: i64 = 24 * 60 * 60_000;
-/// How long another account's member waits for the account's own devices to
-/// let a device in (`docs/wire.md` 7.4.5).
-pub const LET_IN_GRACE: Duration = Duration::from_secs(60);
-/// How long a member waits before trying again to let in a device it failed
-/// to add.
+/// How often another account's directory is read for letting its devices in
+/// (the core's wait before its member adds one, `docs/wire.md` 7.4.5).
+pub const LET_IN_GRACE: Duration = Duration::from_millis(ircord_e2ee_native::ADD_GRACE_MS);
+/// How long a member waits before trying again to add or remove devices
+/// after it failed to.
 pub const LET_IN_BACKOFF: Duration = Duration::from_secs(10 * 60);
 /// How long a device a passkey added waits to be let into a conversation
 /// before it may start a new group there.
@@ -300,64 +300,6 @@ pub fn merge_record(server: &Map<String, Value>, update: &RecordUpdate) -> Map<S
     out
 }
 
-/// What a device holding the identity key knows when it signs the account's
-/// next device list.
-#[derive(Clone, Debug, Default)]
-pub struct ListInputs {
-    /// The devices of the newest list this device checked, or `None` when
-    /// the server shows none (or it did not check).
-    pub checked: Option<Vec<String>>,
-    /// The devices in the server's directory.
-    pub directory: Vec<String>,
-    /// This device.
-    pub own: String,
-    /// This device checked a list of its account before: a missing one is
-    /// withheld, and nothing is signed.
-    pub seen_list: bool,
-    /// A list named this device before: one that no longer does signed it
-    /// out.
-    pub was_listed: bool,
-    /// Devices this device approved with a code that no list names yet.
-    pub approved: Vec<String>,
-}
-
-/// The devices to sign into the account's next device list
-/// (`docs/wire.md` 3.3), or `None` when this device signs none.
-///
-/// The list follows the newest list this device checked, never the server's
-/// directory alone: a signed-out device keeps a valid certificate, so a
-/// server that lists it in the directory again must not get it back into
-/// the signed list, which members trust to let devices into conversations
-/// (7.4.5). From the checked list it drops what the directory no longer has
-/// (a device signed out), and it adds only this device when no list named it
-/// yet (a device that just added itself, 12.3) and devices this device
-/// approved itself.
-pub fn next_device_list(input: &ListInputs) -> Option<Vec<String>> {
-    let fold = |ids: &[String]| ids.iter().map(|d| d.to_lowercase()).collect::<Vec<_>>();
-    let directory: BTreeSet<String> = fold(&input.directory).into_iter().collect();
-    let own = input.own.to_lowercase();
-    if !directory.contains(&own) {
-        return None;
-    }
-    let base: Vec<String> = match &input.checked {
-        Some(checked) => {
-            let checked = fold(checked);
-            if !checked.contains(&own) && input.was_listed {
-                return None;
-            }
-            checked.into_iter().chain([own.clone()]).collect()
-        }
-        None if input.seen_list => return None,
-        None => directory.iter().cloned().collect(),
-    };
-    let next: BTreeSet<String> = base
-        .into_iter()
-        .chain(fold(&input.approved))
-        .filter(|d| directory.contains(d))
-        .collect();
-    Some(next.into_iter().collect())
-}
-
 /// The counter of a signed device list or an account record as encoded:
 /// after the version byte, the account (a length byte and its bytes) and the
 /// 32-byte identity key, a big-endian uint64. Both upload routes take it.
@@ -367,103 +309,6 @@ pub fn encoded_counter(bytes: &[u8]) -> Option<i64> {
     i64::try_from(u64::from_be_bytes(raw))
         .ok()
         .filter(|c| *c <= super::core::MAX_RECORD_COUNTER as i64)
-}
-
-/// One device of an account in a conversation.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Waiting {
-    pub account: String,
-    pub device: String,
-}
-
-/// The devices of `account` that its newest signed list names and a
-/// conversation lacks (`docs/wire.md` 7.4.5). `own` is this device, which
-/// never adds itself.
-pub fn devices_to_let_in(
-    members: &[(String, String)],
-    account: &str,
-    listed: &[String],
-    own: &str,
-) -> Vec<Waiting> {
-    let present: BTreeSet<String> = members
-        .iter()
-        .filter(|(a, _)| a.eq_ignore_ascii_case(account))
-        .map(|(_, d)| d.to_lowercase())
-        .collect();
-    let listed: BTreeSet<String> = listed.iter().map(|d| d.to_lowercase()).collect();
-    listed
-        .into_iter()
-        .filter(|d| *d != own.to_lowercase() && !present.contains(d))
-        .map(|device| Waiting {
-            account: account.to_string(),
-            device,
-        })
-        .collect()
-}
-
-/// What a member remembers about devices waiting to be let in, by
-/// conversation and device.
-#[derive(Debug, Default)]
-pub struct LetIn {
-    /// When each device was first seen waiting.
-    since: HashMap<String, Instant>,
-    /// Until when a device that could not be added is left alone.
-    failed: HashMap<String, Instant>,
-}
-
-fn let_in_key(scope: &str, d: &Waiting) -> String {
-    format!("{scope}:{}:{}", d.account.to_lowercase(), d.device)
-}
-
-impl LetIn {
-    /// Which waiting devices this member adds now: the account's own devices
-    /// at once; another account's member (a direct chat's other person, or a
-    /// group admin) only after the device waited `grace`. A device this member
-    /// failed to add waits `backoff` ([`LET_IN_BACKOFF`]).
-    pub fn due(
-        &mut self,
-        waiting: Vec<Waiting>,
-        own: bool,
-        scope: &str,
-        now: Instant,
-        grace: Duration,
-    ) -> Vec<Waiting> {
-        waiting
-            .into_iter()
-            .filter(|d| {
-                let key = let_in_key(scope, d);
-                if self.failed.get(&key).is_some_and(|until| *until > now) {
-                    return false;
-                }
-                if own {
-                    return true;
-                }
-                let first = *self.since.entry(key).or_insert(now);
-                now.duration_since(first) >= grace
-            })
-            .collect()
-    }
-
-    /// Records the outcome of adding devices: done ones are forgotten,
-    /// failed ones back off.
-    pub fn done(
-        &mut self,
-        scope: &str,
-        devices: &[Waiting],
-        ok: bool,
-        now: Instant,
-        backoff: Duration,
-    ) {
-        for d in devices {
-            let key = let_in_key(scope, d);
-            if ok {
-                self.since.remove(&key);
-                self.failed.remove(&key);
-            } else {
-                self.failed.insert(key, now + backoff);
-            }
-        }
-    }
 }
 
 /// Hand-offs a browser page returned with a sign-in, by server origin, until
@@ -499,90 +344,6 @@ mod tests {
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn the_device_list_follows_the_checked_list_not_the_directory() {
-        // The server lists a signed-out device ("old") in its directory
-        // again: it stays out of the next list.
-        let next = next_device_list(&ListInputs {
-            checked: Some(ids(&["aa", "me"])),
-            directory: ids(&["aa", "me", "old"]),
-            own: "me".into(),
-            seen_list: true,
-            was_listed: true,
-            approved: vec![],
-        });
-        assert_eq!(next, Some(ids(&["aa", "me"])));
-        // A device this one approved with a code goes in, while it is in
-        // the directory.
-        let next = next_device_list(&ListInputs {
-            checked: Some(ids(&["aa", "me"])),
-            directory: ids(&["aa", "me", "new"]),
-            own: "me".into(),
-            seen_list: true,
-            was_listed: true,
-            approved: ids(&["new", "gone"]),
-        });
-        assert_eq!(next, Some(ids(&["aa", "me", "new"])));
-        // A device the directory dropped (signed out) leaves the list.
-        let next = next_device_list(&ListInputs {
-            checked: Some(ids(&["aa", "me"])),
-            directory: ids(&["me"]),
-            own: "me".into(),
-            seen_list: true,
-            was_listed: true,
-            approved: vec![],
-        });
-        assert_eq!(next, Some(ids(&["me"])));
-    }
-
-    #[test]
-    fn a_withheld_list_or_a_signed_out_device_signs_nothing() {
-        // This device saw a list before: none now is the server withholding it.
-        let withheld = ListInputs {
-            checked: None,
-            directory: ids(&["aa", "me", "old"]),
-            own: "me".into(),
-            seen_list: true,
-            ..Default::default()
-        };
-        assert_eq!(next_device_list(&withheld), None);
-        // A list named this device, the newest does not: it was signed out.
-        let out = ListInputs {
-            checked: Some(ids(&["aa"])),
-            directory: ids(&["aa", "me"]),
-            own: "me".into(),
-            seen_list: true,
-            was_listed: true,
-            ..Default::default()
-        };
-        assert_eq!(next_device_list(&out), None);
-        // A device that just added itself with a passkey goes on the list.
-        let added = ListInputs {
-            checked: Some(ids(&["aa"])),
-            directory: ids(&["aa", "me"]),
-            own: "me".into(),
-            seen_list: false,
-            was_listed: false,
-            ..Default::default()
-        };
-        assert_eq!(next_device_list(&added), Some(ids(&["aa", "me"])));
-        // An account that never had a list starts one from the directory.
-        let first = ListInputs {
-            checked: None,
-            directory: ids(&["me", "aa"]),
-            own: "me".into(),
-            ..Default::default()
-        };
-        assert_eq!(next_device_list(&first), Some(ids(&["aa", "me"])));
-        // Not in the directory: nothing.
-        let gone = ListInputs {
-            directory: ids(&["aa"]),
-            own: "me".into(),
-            ..Default::default()
-        };
-        assert_eq!(next_device_list(&gone), None);
     }
 
     fn mark(account: &str, verified: bool, at: i64) -> MarkChange {
@@ -677,39 +438,5 @@ mod tests {
         bytes.push(0);
         assert_eq!(encoded_counter(&bytes), Some(42));
         assert_eq!(encoded_counter(&bytes[..20]), None);
-    }
-
-    #[test]
-    fn own_devices_let_in_at_once_others_after_the_grace() {
-        let members = vec![
-            ("alice".to_string(), "a1".to_string()),
-            ("bob".to_string(), "b1".to_string()),
-        ];
-        let waiting = devices_to_let_in(&members, "alice", &ids(&["a1", "a2", "me"]), "me");
-        assert_eq!(
-            waiting,
-            vec![Waiting {
-                account: "alice".into(),
-                device: "a2".into()
-            }]
-        );
-        let mut state = LetIn::default();
-        let t0 = Instant::now();
-        let grace = Duration::from_secs(60);
-        assert_eq!(state.due(waiting.clone(), true, "g", t0, grace).len(), 1);
-        assert!(state.due(waiting.clone(), false, "g", t0, grace).is_empty());
-        assert_eq!(
-            state
-                .due(waiting.clone(), false, "g", t0 + grace, grace)
-                .len(),
-            1
-        );
-        state.done("g", &waiting, false, t0 + grace, LET_IN_BACKOFF);
-        assert!(
-            state
-                .due(waiting.clone(), true, "g", t0 + grace, grace)
-                .is_empty(),
-            "a failed add backs off"
-        );
     }
 }

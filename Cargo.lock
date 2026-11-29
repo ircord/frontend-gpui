@@ -5341,7 +5341,7 @@ dependencies = [
 [[package]]
 name = "ircord-e2ee"
 version = "0.1.0"
-source = "git+https://github.com/ircord/e2ee?rev=9f68f925c79a0d9bb45675f847af0a5ada100abd#9f68f925c79a0d9bb45675f847af0a5ada100abd"
+source = "git+https://github.com/ircord/e2ee?rev=9b8d76d6e11647db27a97b63a1e1816016c98ab0#9b8d76d6e11647db27a97b63a1e1816016c98ab0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -5363,7 +5363,7 @@ dependencies = [
 [[package]]
 name = "ircord-e2ee-native"
 version = "0.1.0"
-source = "git+https://github.com/ircord/e2ee?rev=9f68f925c79a0d9bb45675f847af0a5ada100abd#9f68f925c79a0d9bb45675f847af0a5ada100abd"
+source = "git+https://github.com/ircord/e2ee?rev=9b8d76d6e11647db27a97b63a1e1816016c98ab0#9b8d76d6e11647db27a97b63a1e1816016c98ab0"
 dependencies = [
  "ircord-e2ee",
  "serde_json",

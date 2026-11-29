@@ -41,7 +41,8 @@ const NOTES: &str = "notes.sealed";
 const AAD_NOTES: &[u8] = b"ircord-gpui e2ee device notes v1";
 
 /// What this device remembers for adding devices with a passkey and for the
-/// account's device list (`docs/e2ee.md`), sealed beside the log. Notes of
+/// notices about devices it did not add (`docs/e2ee.md`), sealed beside the
+/// log. Which devices are the account's is the core's to remember. Notes of
 /// another device (one made before starting fresh) are not this one's:
 /// [`Vault::notes`] reads them as empty.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -49,12 +50,9 @@ const AAD_NOTES: &[u8] = b"ircord-gpui e2ee device notes v1";
 pub struct Notes {
     /// The device these notes are about (32 hex digits).
     pub device: String,
-    /// This device checked a device list of its account.
-    pub saw_list: bool,
-    /// A device list this device checked named it.
-    pub was_listed: bool,
-    /// Devices this device approved with a code that no checked list names
-    /// yet, with when (milliseconds).
+    /// Devices this device approved with a code that the directory does
+    /// not show yet, with when (milliseconds): no notice for them when they
+    /// appear.
     pub approved: Vec<(String, i64)>,
     /// How this device was added, for its entry in the account record.
     pub added: Option<super::passkey::RecordDevice>,

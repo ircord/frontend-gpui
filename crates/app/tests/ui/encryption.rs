@@ -1146,14 +1146,25 @@ fn a_new_device_uses_a_passkey_and_notices_a_device_added_later(cx: &mut TestApp
     let engine = cx
         .update(|cx| ircord_app::features::encryption::engine(&session, cx))
         .unwrap();
-    // While the browser page is open, the wait can be stopped here.
-    engine.unlock_started();
-    wait(cx, "waiting for the browser", |cx| {
-        f.session
-            .read(cx)
-            .client()
-            .is_some_and(|c| c.read().e2ee.unlocking == ircord_client::store::e2ee::Unlocking::Busy)
-    });
+    // Use a passkey opens the server's unlock page and listens for it;
+    // Cancel stops the wait, and the app no longer listens.
+    click(&f, cx, "encryption-use-passkey-button");
+    let mut opened = None;
+    for _ in 0..400 {
+        cx.run_until_parked();
+        opened = cx.opened_url().filter(|u| u.contains("/desktop/unlock?"));
+        if opened.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let page = url::Url::parse(&opened.expect("the unlock page opened")).unwrap();
+    let port: u16 = page
+        .query_pairs()
+        .find(|(k, _)| k == "port")
+        .map(|(_, v)| v.parse().unwrap())
+        .unwrap();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
     draw(&f, cx);
     assert!(shown(&f, cx, "encryption-use-passkey-cancel"));
     click(&f, cx, "encryption-use-passkey-cancel");
@@ -1163,8 +1174,28 @@ fn a_new_device_uses_a_passkey_and_notices_a_device_added_later(cx: &mut TestApp
             .client()
             .is_some_and(|c| c.read().e2ee.unlocking == ircord_client::store::e2ee::Unlocking::Idle)
     });
+    let mut listening = true;
+    for _ in 0..100 {
+        listening = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        if !listening {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!listening, "the app still listens for the browser");
     draw(&f, cx);
     assert!(!present(&f, cx, "encryption-use-passkey-cancel"));
+    // The engine's own work shows no Cancel.
+    engine.unlock_started();
+    wait(cx, "busy without a browser", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.unlocking == ircord_client::store::e2ee::Unlocking::Busy)
+    });
+    draw(&f, cx);
+    assert!(!present(&f, cx, "encryption-use-passkey-cancel"));
+    engine.unlock_failed(None);
 
     // The browser page came back with another passkey's secret.
     engine.add_with_handoff(hand_off(b"not-mine", &prf));
@@ -1379,4 +1410,78 @@ fn a_passkey_the_sign_in_page_asked_adds_this_device(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(this_device(&f, cx), DeviceState::Ready { approver: true });
+}
+
+/// The server leaves Bob's device list out after this device checked one:
+/// the chat says his new devices are on hold, and why, until it shows a list
+/// that checks again.
+#[gpui_kit::test]
+fn a_withheld_device_list_puts_new_devices_on_hold(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "bob", "d-me", "m-me", "me");
+    let bob = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("bob", "d-me", "m-me", "me"),
+        "d-me",
+    );
+    wait_until(&bob.client, WAIT, "bob set up", |w| w.e2ee.device.ready());
+    wait(cx, "this device set up", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.device.ready())
+    });
+    let session = f.session.clone();
+    let engine = cx
+        .update(|cx| ircord_app::features::encryption::engine(&session, cx))
+        .unwrap();
+    // Bob's directory is read on every pass, not once a minute.
+    engine.hurry_let_in();
+    engine.start_chat("d-bob");
+    wait(cx, "encryption on", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.is_on("d-bob"))
+    });
+    f.session
+        .update(cx, |s, cx| s.select_conversation("d-bob", cx));
+    draw(&f, cx);
+    assert!(!present(&f, cx, "encryption-banner-held"));
+
+    backend.withhold_list("bob", true);
+    for _ in 0..400 {
+        if app(&f, cx, |w| w.e2ee.held_back.contains_key("bob")) {
+            break;
+        }
+        engine.poke();
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    draw(&f, cx);
+    assert!(shown(&f, cx, "encryption-banner-held"));
+    let text = label(&f, cx, "encryption-banner-held");
+    assert!(text.contains("bob"), "{text}");
+    assert!(text.contains("left it out"), "{text}");
+    audit(&f, cx, "a chat whose peer's new devices are on hold");
+
+    backend.withhold_list("bob", false);
+    for _ in 0..400 {
+        if !app(&f, cx, |w| w.e2ee.held_back.contains_key("bob")) {
+            break;
+        }
+        engine.poke();
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    draw(&f, cx);
+    assert!(!present(&f, cx, "encryption-banner-held"));
 }

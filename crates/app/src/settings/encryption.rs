@@ -172,7 +172,11 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
     }
     if let DeviceState::Waiting { qr, code } = &state {
         if passkeys_usable || unlocking != Unlocking::Idle {
-            page = page.child(use_passkey_block(&ctx.session, &unlocking, &theme));
+            // Cancel stops a wait for the browser, not the engine's own work.
+            let browser = cx
+                .try_global::<UnlockWaits>()
+                .is_some_and(|w| w.0.contains_key(&ctx.session.entity_id()));
+            page = page.child(use_passkey_block(&ctx.session, &unlocking, browser, &theme));
         }
         page = page.child(waiting(qr, code, &theme));
     }
@@ -731,6 +735,7 @@ pub fn notice_text(n: &DeviceNotice) -> String {
 fn use_passkey_block(
     session: &Entity<Session>,
     unlocking: &Unlocking,
+    browser: bool,
     theme: &Theme,
 ) -> impl IntoElement {
     let outcome = match unlocking {
@@ -784,7 +789,7 @@ fn use_passkey_block(
                         .disabled(busy)
                         .on_click(move |_, _, cx| use_passkey(&session, cx)),
                 )
-                .when(busy, |row| {
+                .when(browser, |row| {
                     row.child(
                         Button::new("encryption-use-passkey-cancel")
                             .small()
@@ -829,18 +834,26 @@ fn use_passkey(session: &Entity<Session>, cx: &mut App) {
         unlock.finish(&done).await
     });
     // A newer wait replaces an older one, which stops listening.
-    if let Some(old) = cx
-        .default_global::<UnlockWaits>()
-        .0
-        .insert(session.entity_id(), task.abort_handle())
-    {
+    let key = session.entity_id();
+    let waits = cx.default_global::<UnlockWaits>();
+    waits.1 += 1;
+    let ticket = waits.1;
+    if let Some((_, old)) = waits.0.insert(key, (ticket, task.abort_handle())) {
         old.abort();
     }
     cx.spawn(async move |cx| {
         if let Ok(page) = page.await {
             cx.update(|cx| cx.open_url(&page));
         }
-        match task.await {
+        let result = task.await;
+        // This wait is over: no Cancel for it any more.
+        cx.update(|cx| {
+            let waits = cx.default_global::<UnlockWaits>();
+            if waits.0.get(&key).is_some_and(|(t, _)| *t == ticket) {
+                waits.0.remove(&key);
+            }
+        });
+        match result {
             Ok(Ok(unlock)) => engine.add_with_handoff(unlock),
             // Closed on the page, or the browser never came back: nothing to say.
             Ok(Err(BrowserSignInError::Cancelled | BrowserSignInError::TimedOut)) => {
@@ -861,13 +874,13 @@ fn use_passkey(session: &Entity<Session>, cx: &mut App) {
 
 /// The browser waits for a passkey, by session, so Cancel can stop it.
 #[derive(Default)]
-struct UnlockWaits(HashMap<EntityId, tokio::task::AbortHandle>);
+struct UnlockWaits(HashMap<EntityId, (u64, tokio::task::AbortHandle)>, u64);
 impl Global for UnlockWaits {}
 
 /// Stop waiting for the browser: the person closed the page, or changed
 /// their mind. The loopback listener goes with the wait.
 fn cancel_passkey(session: &Entity<Session>, cx: &mut App) {
-    if let Some(wait) = cx
+    if let Some((_, wait)) = cx
         .default_global::<UnlockWaits>()
         .0
         .remove(&session.entity_id())

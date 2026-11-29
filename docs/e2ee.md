@@ -85,14 +85,16 @@ Each signed-in account has a folder under the app's settings folder,
   or sent, as plaintext records, and the encrypted conversations.
 - `pending.sealed`, once this account invited someone without keys to a
   group: who, by group (see "People without keys").
-- `notes.sealed`: what this device noted about the account's devices (see
-  "Adding a device with a passkey"): whether it checked a device list and
-  was named in it, devices it approved that no list names yet, how it was
-  added, the devices it knows of and the notices not dismissed, whether a
-  passkey could add devices when it last looked, verification marks the
-  account record does not carry yet, conversations it waits to be let into,
-  and whether adding it with a passkey still has to be finished. Notes of another device (from before starting fresh) are
-  ignored.
+- `notes.sealed`: what this device noted for passkeys and notices (see
+  "Adding a device with a passkey"): how it was added, the devices it knows
+  of, those it approved that the directory does not show yet, and the
+  notices not dismissed, whether a passkey could add devices when it last
+  looked, verification marks the account record does not carry yet,
+  conversations it waits to be let into, and whether adding it with a
+  passkey still has to be finished. Which devices are the account's (the
+  lists it checked, the devices it certified or signed out) is in the
+  core's state, not here. Notes of another device (from before starting
+  fresh) are ignored.
 
 Every frame of these files is XChaCha20-Poly1305 with a random nonce, under a
 32-byte key kept in the operating system's credential store (entry
@@ -134,13 +136,16 @@ person carries to the approving device by scanning or typing.
    and removes the request from `pending`. From version 3 the JSON also
    carries `"identity"`: the account's identity key, sealed with HPKE to the
    new device's own key (the core's `seal_identity_for`), so recording the
-   exchange and guessing the code later yields nothing.
+   exchange and guessing the code later yields nothing; and `"deviceList"`:
+   the newest list of the account the approver checked (the core's
+   `own_device_list`), so the new device starts from it (wire 3.3).
 3. The new device opens only an answer sealed under its own code, installs
    the certificate only if it is signed by the identity key the directory
    publishes for the account, installs the identity key only if it opens
    with its own key and is the key that signed the certificate, pins the
    verified identities, keeps the encrypted conversations (so the server
-   cannot make one look unencrypted on it), and publishes itself in the
+   cannot make one look unencrypted on it), records the approver's device
+   list as its anchor (`anchor_device_list`), and publishes itself in the
    directory. It signs a device list that adds itself, and the account's
    devices let it into each conversation (see "Letting devices in"); the
    core refuses external commits.
@@ -200,12 +205,15 @@ The engine then (`engine/passkey.rs`):
    `unlock_with_handoff` on the device waiting for a code), which checks the
    wrap's account and that its key is the one the device pinned or, without
    a pin, the one the directory publishes, and certifies the device;
-3. takes back its request for a code from the relay, then publishes the
-   device, signs a device list that adds it, reads the account record (`GET /api/v1/e2ee/record`), pins and marks the verified
-   identities in it and keeps its encrypted conversations, each waiting for
-   a member to let this device in, and notes in the record that a passkey
-   added it. Until all of this went through, the device notes it and
-   finishes on its next sync, also after a restart.
+3. takes back its request for a code from the relay, then reads the
+   account record (`GET /api/v1/e2ee/record`), whose device list the core
+   records as this device's anchor (wire 3.3), publishes the device, signs a
+   device list that adds it, pins and marks the verified identities in the
+   record and keeps its encrypted conversations, each waiting for a member
+   to let this device in, and notes in the record that a passkey added it. The device notes that this is pending before anything else can
+   fail, and finishes it on its next sync, also after a restart; a record
+   that could not be read (the server did not answer) is read again then,
+   so the device does not end up without its encrypted chats.
 
 Settings then says: "This device was added. Your encrypted chats will open
 here as your other devices, or the people you chat with, come online." A
@@ -240,40 +248,77 @@ here):
   account's own devices only: the method is in no certificate, and other
   people see only that a device was added.
 
+The core puts the newest list of the account it checked into every record
+it seals (`deviceList`), and says when a record it opens carries an older
+one or none (`list_stale`): the record is then written again on the next
+sync, as it is after this device publishes a new list. A record from before
+this field gives a device a passkey adds no anchor: it then waits for a
+device holding the identity key to write the record again (wire 3.3).
+
 When the record no longer fits the core's 65,536 bytes, Settings says so.
 
 ### The device list
 
-Several devices sign the account's device list now (wire 3.3). Signing
-records nothing: a device records a list only by checking the one the server
-kept, and after a 409 it reads the newest list, checks it, and signs the
-next counter on top. The list it signs follows the newest list it checked,
-never the server's directory alone (`e2ee::passkey::next_device_list`): a
-signed-out device keeps a valid certificate, so a server that lists it in
-the directory again must not get it signed back in. From the checked list it
-drops what the directory no longer has, and adds only itself when no list
-named it yet and devices it approved with a code in the last day. It signs
-nothing when it saw a list before and the server shows none (withheld), or
-when a list named it and the newest does not (it was signed out). A device
-from before these notes counts as having seen a list when its core recorded
-one.
+Several devices sign the account's device list now (wire 3.3), and what a
+list names is the core's decision: `Device::next_device_list` takes the
+server's directory as it arrived (its list and the device certificates it
+shows) and says whether to publish a list, and which. It starts from the
+newest list the core checked, adds this device when no list named it yet and
+the devices this one certified with a code in the last day, and drops the
+devices the person signed out here and those the directory no longer shows:
+the directory only ever shrinks the list, so a server that shows a
+signed-out device again does not get it signed back in. It signs nothing
+when the server's list is refused (withheld, older, another account's, or a
+list that does not verify) and when a list named this device and the newest
+does not (it was signed out). A device that was added starts from the list
+its approver handed over, or the one the account record carries: the
+anchor. Without one it takes only a list that names it. The engine
+(`engine::passkey::publish_device_list`) uploads what the core signs and,
+after the upload or a 409 from another device signing first, reads the
+directory again and asks again: signing records nothing, and the core
+records a list only from what the server kept.
 
 ### Letting devices in
 
-When an account's newest checked list names a device a conversation lacks
-(wire 7.4.5), the account's own devices add it at once; the other person in
-a direct chat, or an admin in a group, after a minute. Which device a key
-package is comes from the package's own certificate (the core's
-`key_package_device`), never from the server's label for it: a claimed
-package goes in only when that device is one of the account's checked list
-names and the one wanted, and the core refuses any other
-(`e2ee::engine::vet_claim`; the same check guards starting a chat or a group
-and adding people). So a server that labels a signed-out device's package,
-or another account's, as a listed device's gets nothing added. Another account's list
-is read again at most once a minute. A device that could not be added (no key
-package, a commit that lost) is tried again after ten minutes. This also adds
-devices approved with a code to chats carried over IRC, which earlier
-versions left out.
+Which devices of an account may be in a conversation is the core's decision
+too (admission, wire 7.4.5). The client hands it what the server returned
+about the account as it arrived, the claim or directory answer with its
+identity key, device list and key packages (`engine::claim_answer`,
+`peer_answer`, `own_answer`), and never picks devices out of it: the
+server's label for a key package is not passed, and each package is the
+device its own certificate names. Every call that adds devices takes such
+answers: starting a direct chat (`start_dm`, on this server or over IRC),
+creating a group, adding people and letting devices in (`add_devices`). A
+person none of whose devices the core lets in is not added, and the person
+is told why (`engine::not_admitted`): their list could not be checked,
+their server did not answer, they started fresh, or they have no device
+set up.
+
+On every sync the engine asks the core, for this account and each account
+it shares a conversation with, what each conversation lacks or has too many
+of (`Device::admit` and its `work`): devices the account's checked list
+names that a conversation lacks, and members its list no longer names. The
+account's own devices act at once; the other person in a direct chat, or an
+admin in a group, adds a device a minute after the gap was first seen and
+removes one after ten, so that the account's own devices go first. The
+engine claims key packages and sends the commits the core builds
+(`add_devices`, `remove_unlisted`); a commit that failed is tried again
+after ten minutes, so a failing add does not claim key packages on every
+sync. Another account's directory is read again at most once a minute. This
+also adds devices approved with a code to chats carried over IRC, which
+earlier versions left out, and removes a signed-out device from a
+conversation when its own account's devices did not, which earlier versions
+never did. Removing one of this account's devices in Settings signs it out
+in the core (`sign_out`), deletes it on the server, publishes the next list
+and takes it out of each conversation the same way.
+
+When the core refuses an account's list for a reason a server controls
+(withheld after this device checked one, older, another account's, one that
+does not verify, or for a new device one that does not name it), that
+account's new devices are on hold: each conversation with the account says
+so, with the reason (`State::held_back_in`), until a list checks again. A
+server that does not answer is asked again on the next pass and shows
+nothing.
 
 ### Devices this one did not add
 
@@ -360,12 +405,13 @@ IRC network, and groups of up to 32 accounts. The engine's side of it is
   server.
 - **Device list.** A device holding the identity key signs the list of the
   account's devices (`PUT /api/v1/e2ee/device-list`) whenever it changes
-  (see "The device list" above); a claimed key package whose own
-  certificate names a device its account's newest list does not is left
-  out, whatever the server labelled it.
+  (see "The device list" above); the core adds only key packages whose own
+  certificate names a device its account's newest checked list names,
+  whatever the server labelled them.
 - **This account's other devices.** Starting a direct chat or a group
-  carried over IRC claims a key package for each of this account's other
-  devices too (those its newest signed list names); the backend hands them the new chat's Welcome itself (its
+  carried over IRC claims key packages for this account's other devices
+  too, and the core adds those its newest checked list names; the backend
+  hands them the new chat's Welcome itself (its
   copy of a direct chat's Welcome is filed under the other person, with this
   account as sender, which a device accepts only for the person this
   account's chat lists). The device that started the
@@ -405,9 +451,12 @@ The web client keeps the same behaviour and wording.
 
 - `cargo test -p ircord-client e2ee`: two and three devices against the
   fake backend in `crates/client/src/testing/e2ee.rs`, including a second
-  device added with a passkey while the first one is stopped, a server that
-  relabels a signed-out device's or another account's key package, and the
-  rules of `e2ee::passkey` on their own.
+  device added with a passkey while the first one is stopped, and a hostile
+  server: one that relabels a signed-out device's or another account's key
+  package, serves another account's device list or withholds one, and shows
+  a signed-out device again. The other person removes a device the list
+  dropped when the account's own device could not. The record rules of
+  `e2ee::passkey` are tested on their own.
 - `cargo test -p ircord-app --test ui encryption`: the views, with a peer.
 - `IRCORD_IT_E2EE=1 cargo xtask integration`: two accounts against the real
   backend with encryption on and Ergo as its associated server, and two

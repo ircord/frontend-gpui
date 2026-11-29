@@ -41,7 +41,7 @@ use ircord_client::Client;
 use ircord_client::e2ee::Engine;
 use ircord_client::e2ee::engine as e2ee_rules;
 use ircord_client::e2ee::vault::{Unreadable, VaultKey};
-use ircord_client::store::e2ee::{self as view, Attention, Blocked, Shown};
+use ircord_client::store::e2ee::{self as view, Attention, Blocked, ListHold, Shown};
 use ircord_client::store::people;
 use ircord_client::store::{Changes, Workspace};
 
@@ -878,6 +878,27 @@ impl Watched {
             }
             return strip.test_support().into_any_element();
         }
+        let held = with(&session, cx, |w| {
+            w.e2ee
+                .held_back_in(&conversation)
+                .into_iter()
+                .map(|(account, why)| {
+                    let own = account.eq_ignore_ascii_case(&w.e2ee.account);
+                    let who = (!own).then(|| groups::name_of(w, &account));
+                    held_text(who.as_deref(), why)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        if ready && !held.is_empty() {
+            let text = held.join(" ");
+            return strip("encryption-banner-held", theme.warning, theme)
+                .role(Role::Status)
+                .aria_label(SharedString::from(text.clone()))
+                .child(text_column(text, theme))
+                .test_support()
+                .into_any_element();
+        }
         if on && !ready {
             return strip("encryption-banner-not-ready", theme.warning, theme)
                 .child(text_column(t!("encryption-banner-not-ready").into(), theme))
@@ -996,6 +1017,23 @@ impl Watched {
     }
 }
 
+/// Why someone's new devices are on hold in a chat: their device list did
+/// not check (`docs/wire.md` 7.4.5). `who` is `None` for this account.
+pub fn held_text(who: Option<&str>, why: ListHold) -> String {
+    let reason = match why {
+        ListHold::Withheld => t!("encryption-held-withheld"),
+        ListHold::Older => t!("encryption-held-older"),
+        ListHold::Conflicting => t!("encryption-held-conflicting"),
+        ListHold::OtherAccount => t!("encryption-held-other-account"),
+        ListHold::Invalid => t!("encryption-held-invalid"),
+        ListHold::Unanchored => t!("encryption-held-unanchored"),
+    };
+    match who {
+        None => t!("encryption-held-own", reason = reason),
+        Some(name) => t!("encryption-held", name = name, reason = reason),
+    }
+}
+
 /// The engine's short error codes, in words; anything else as it came.
 pub fn error_text(error: &str, name: &str) -> String {
     match error {
@@ -1006,6 +1044,7 @@ pub fn error_text(error: &str, name: &str) -> String {
         "peer-no-answer" => t!("encryption-blocked-no-answer", name = name),
         "not-in-group" => t!("encryption-group-not-in").into(),
         "waiting-let-in" => t!("encryption-error-waiting-let-in", name = name),
+        "list-refused" => t!("encryption-error-list-refused", name = name),
         other => t!("encryption-error", error = other),
     }
 }
@@ -1712,6 +1751,9 @@ mod tests {
     #[test]
     fn errors_have_words() {
         assert!(error_text("peer-not-set-up", "Bob").contains("Bob"));
+        assert!(error_text("list-refused", "Bob").contains("Bob"));
+        assert!(super::groups::error_text("list-refused:bob").contains("bob"));
+        assert!(super::groups::error_text("started-fresh:bob").contains("bob"));
         assert!(!error_text("something odd", "Bob").is_empty());
         assert!(!unreadable_text(&Unreadable::BeforeDevice).is_empty());
     }

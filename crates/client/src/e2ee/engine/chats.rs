@@ -17,9 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ircord_contract as c;
 
 use super::super::core::{Accepted, Body, Commit, ControlOp, Conversation as CoreConversation};
-use super::super::core::{DeviceRef, GroupIdBytes, Payload};
+use super::super::core::{DeviceRef, DmStarted, Fetched, GroupIdBytes, Payload};
 use super::super::vault::{Conversation, Invitee, Record};
-use super::{Engine, Inner, Result, Vetted, api_err, core_err, group_hex, group_of, key32, view};
+use super::{Engine, Inner, Result, api_err, core_err, group_hex, group_of, view};
 use crate::api::ApiError;
 use crate::api::e2ee::{bytes, encode};
 use crate::store::Changes;
@@ -832,14 +832,23 @@ impl Engine {
         if people.is_empty() {
             return Err("group-nobody-ready".into());
         }
-        let mut vetted = self.packages_for(inner, &people).await?;
-        vetted.extend(self.own_packages(inner).await?);
-        let (packages, expected) = super::split(vetted);
+        let answers = self.answers_for(&people).await?;
+        let own = self.own_claim(inner).await;
+        let now = self.clock();
         let device = inner.device.as_mut().ok_or("not-ready")?;
-        let created = device
-            .create_group(title, &packages, &expected)
-            .map_err(group_err)?;
+        let created = match device.create_group(title, &answers, &own, now) {
+            Ok(c) => c,
+            Err(e) => return Err(self.group_refused(e)),
+        };
+        self.note_held(&created.admissions);
         let g = created.group_id.clone();
+        // The core leaves out a person none of whose devices it lets in
+        // (`docs/wire.md` 7.4.5). The group is not started without them: the
+        // person is told why.
+        if let Some((why, account)) = super::first_refused(&created.admissions, &inner.account) {
+            let _ = device.forget_group(&g);
+            return Err(format!("{why}:{account}"));
+        }
         let name = new_name(&g, true);
         let body = c::E2EECreateChatInputBody {
             group_id: name.clone(),
@@ -1049,12 +1058,10 @@ impl Engine {
         }
     }
 
-    /// One key package for each device of these people, checked against
-    /// their signed device lists; their identity keys pinned on first sight.
-    /// A key package for each current device of each of `people`, vetted
-    /// against their checked device lists (`super::vet_claim`).
-    async fn packages_for(&self, inner: &mut Inner, people: &[String]) -> Result<Vec<Vetted>> {
-        let mut packages = Vec::new();
+    /// The server's key package claim for each of `people`, as it arrived:
+    /// the core decides which of their devices go in.
+    async fn answers_for(&self, people: &[String]) -> Result<Vec<(String, Fetched)>> {
+        let mut answers = Vec::new();
         for account in people {
             let claim = match self.api().e2ee_claim(account).await {
                 Ok(c) => c,
@@ -1066,39 +1073,30 @@ impl Engine {
                 }
                 Err(e) => return Err(api_err(e)),
             };
-            let device = inner.device.as_mut().ok_or("not-ready")?;
-            // A different key from the one pinned is no first contact: the
-            // core reports it, and the group shows them as started fresh.
-            let _ = device.pin_identity(account, key32(&claim.identity_key)?);
-            let vetted = super::vet_claim(device, account, &claim, None, None);
-            if vetted.is_empty() {
-                return Err(format!("peer-not-set-up:{account}"));
-            }
-            packages.extend(vetted);
+            answers.push((account.clone(), Some(super::claim_answer(&claim))));
         }
-        Ok(packages)
+        Ok(answers)
     }
 
-    /// One key package for each other device of this account: the backend
-    /// hands them a new chat's Welcome itself.
-    async fn own_packages(&self, inner: &mut Inner) -> Result<Vec<Vetted>> {
-        let me = inner
-            .device
-            .as_ref()
-            .ok_or("not-ready")?
-            .device_id()
-            .to_hex();
-        // Best effort: the group starts without them rather than not at all.
-        let claim = match self.api().e2ee_claim(&inner.account).await {
-            Ok(c) => c,
+    /// The claim of this account's other devices: the backend hands them a
+    /// new chat's Welcome itself. Best effort: without an answer the group
+    /// starts without them, and letting devices in adds them later.
+    async fn own_claim(&self, inner: &Inner) -> Fetched {
+        match self.api().e2ee_claim(&inner.account).await {
+            Ok(c) => Some(super::claim_answer(&c)),
             Err(e) => {
                 log::info!("e2ee: claim this account's other devices: {e}");
-                return Ok(Vec::new());
+                None
             }
-        };
-        let account = inner.account.clone();
-        let device = inner.device.as_mut().ok_or("not-ready")?;
-        Ok(super::vet_claim(device, &account, &claim, Some(&me), None))
+        }
+    }
+
+    /// A refused group change as an error text, noting lists on hold.
+    fn group_refused(&self, e: super::CoreError) -> String {
+        if let super::CoreError::NotAdmitted(admissions) = &e {
+            self.note_held(admissions);
+        }
+        group_err(e)
     }
 
     /// Add people to the group whose channel is `conversation`.
@@ -1139,19 +1137,28 @@ impl Engine {
             return Ok(());
         }
         self.settle(inner, g).await?;
-        let (packages, expected) = super::split(self.packages_for(inner, &people).await?);
+        let answers = self.answers_for(&people).await?;
+        let now = self.clock();
         let device = inner.device.as_mut().ok_or("not-ready")?;
-        let commit = device
-            .add_devices(g, &packages, &expected)
-            .map_err(group_err)?;
+        let added = match device.add_devices(g, &answers, now) {
+            Ok(a) => a,
+            Err(e) => return Err(self.group_refused(e)),
+        };
+        self.note_held(&added.admissions);
+        // Someone none of whose devices the core lets in stays out; the
+        // others go in.
+        let left_out = super::first_refused(&added.admissions, &inner.account);
+        people.retain(|p| added.added.iter().any(|d| d.account == *p));
         let body = c::E2EEChatCommitInputBody {
             added: Some(people),
             ..Default::default()
         };
-        if self.send_commit(inner, g, commit, body).await? {
-            Ok(())
-        } else {
-            Err("group-raced".into())
+        if !self.send_commit(inner, g, added.commit, body).await? {
+            return Err("group-raced".into());
+        }
+        match left_out {
+            Some((why, account)) => Err(format!("{why}:{account}")),
+            None => Ok(()),
         }
     }
 
@@ -1349,14 +1356,10 @@ impl Engine {
         inner: &mut Inner,
         conversation: &str,
         peer: &str,
-        packages: &[Vec<u8>],
-        expected: &[DeviceRef],
+        started: DmStarted,
         replaces: Option<String>,
     ) -> Result<String> {
         let device = inner.device.as_mut().ok_or("not-ready")?;
-        let started = device
-            .start_dm(peer, packages, expected)
-            .map_err(core_err)?;
         let g = started.group_id.clone();
         let name = new_name(&g, false);
         let body = c::E2EECreateChatInputBody {
@@ -1439,6 +1442,12 @@ fn group_err(e: super::CoreError) -> String {
     match e {
         super::CoreError::NeedsUpdate { account, .. } => format!("needs-update:{account}"),
         super::CoreError::NotAdmin(_) => "not-admin".into(),
+        super::CoreError::IdentityChanged { account, .. } => format!("started-fresh:{account}"),
+        super::CoreError::NotAdmitted(admissions) => super::first_refused(&admissions, "")
+            .map_or_else(
+                || "group-nobody-ready".into(),
+                |(why, a)| format!("{why}:{a}"),
+            ),
         e => e.to_string(),
     }
 }

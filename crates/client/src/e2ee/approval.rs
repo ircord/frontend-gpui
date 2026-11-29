@@ -157,6 +157,15 @@ pub struct Handover {
     /// look unencrypted to the new device.
     #[serde(default)]
     pub conversations: Vec<ConversationRecord>,
+    /// The newest list of the account (`docs/wire.md` 3.3) the approver
+    /// checked, standard base64: the new device starts from it, so a server
+    /// cannot get it to take an older list. Earlier approvers leave it out.
+    #[serde(
+        rename = "deviceList",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_list: Option<String>,
 }
 
 /// Seal the approver's answer under the code: a random 12-byte IV, then the
@@ -206,6 +215,7 @@ mod tests {
                 by: Some("alice".into()),
                 at: Some(1_795_841_882_000),
             }],
+            device_list: Some("bGlzdA==".into()),
         }
     }
 
@@ -241,6 +251,9 @@ mod tests {
     fn a_handover_opens_only_under_its_code() {
         let sealed = seal_handover(CODE, &handover());
         assert_eq!(open_handover(CODE, &sealed).unwrap(), handover());
+        // The field name the web client and the specification use (3.2.1).
+        let json = serde_json::to_string(&handover()).unwrap();
+        assert!(json.contains(r#""deviceList":"bGlzdA==""#), "{json}");
         assert!(open_handover("99999999999999999999", &sealed).is_err());
         assert!(open_handover(CODE, &sealed[..10]).is_err());
     }
@@ -264,7 +277,12 @@ mod tests {
         let sealed = STANDARD
             .decode(WEB_HANDOVER)
             .expect("the web's handover is base64");
-        assert_eq!(open_handover(CODE, &sealed).unwrap(), handover());
+        // Sealed before the handover carried the device list.
+        let expected = Handover {
+            device_list: None,
+            ..handover()
+        };
+        assert_eq!(open_handover(CODE, &sealed).unwrap(), expected);
     }
 
     const WEB_REQUEST: &str =

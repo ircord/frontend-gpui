@@ -375,6 +375,55 @@ pub struct State {
     /// Conversations this device waits to be let into after a passkey added
     /// it, with since when (milliseconds).
     pub let_in: HashMap<String, i64>,
+    /// This account on the home network, as encryption knows it.
+    pub account: String,
+    /// Accounts (lower case) whose device list the core refused when this
+    /// device last read it, and why: their new devices are on hold in every
+    /// conversation with them until a list checks (`docs/wire.md` 7.4.5).
+    pub held_back: HashMap<String, ListHold>,
+}
+
+impl State {
+    /// The accounts of `conversation`, this one first, whose new devices are
+    /// on hold, and why.
+    pub fn held_back_in(&self, conversation: &str) -> Vec<(String, ListHold)> {
+        let mut accounts: Vec<String> = vec![self.account.clone()];
+        if let Some(g) = self.groups.get(conversation) {
+            accounts.extend(g.members.iter().map(|m| m.account.clone()));
+        } else if let Some(c) = self.conversations.get(conversation).filter(|c| c.on) {
+            accounts.push(c.peer.clone());
+        } else {
+            return Vec::new();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        accounts
+            .into_iter()
+            .filter(|a| !a.is_empty() && seen.insert(a.to_lowercase()))
+            .filter_map(|a| {
+                let why = *self.held_back.get(&a.to_lowercase())?;
+                Some((a, why))
+            })
+            .collect()
+    }
+}
+
+/// Why an account's device list was not taken, so that its new devices are
+/// on hold (the core's `ListRefused`, less the cases shown otherwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListHold {
+    /// The server left the list out, though this device checked one before.
+    Withheld,
+    /// The server showed an older list than one this device checked.
+    Older,
+    /// Another list under the counter of one this device checked.
+    Conflicting,
+    /// The list of another account.
+    OtherAccount,
+    /// A list that does not verify.
+    Invalid,
+    /// This account's own list, on a device that has none to start from
+    /// yet, that does not name it.
+    Unanchored,
 }
 
 impl State {
