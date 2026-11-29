@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.11.0 — 2026-11-29
+
 ### New
 
 - Sign in with your browser: on a server that offers passkeys, the sign-in screen offers Sign in with your browser, which opens the server's page, where you sign in with a passkey (or your password); the app is then signed in as a device of its own. It needs a server and web client updated for it.
