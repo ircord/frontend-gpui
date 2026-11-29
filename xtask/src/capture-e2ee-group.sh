@@ -73,7 +73,8 @@ win_shot "$WIN" e2ee-group-6-messages
 
 # New encrypted group, from the lock beside Direct messages: Alex is
 # suggested by name, and an account without encryption set up is marked as
-# waiting for an invitation message. Cancelled, so nothing is sent.
+# waiting for an invitation message. Create group starts it; the dialog
+# waits, and the group opens among the channels.
 click "$WIN" "${E2EE_NEW_X:-176}" "${E2EE_NEW_Y:-381}" 2
 xdotool type --delay 20 "Next trip"
 xdotool key Tab
@@ -88,8 +89,12 @@ sleep 1
 xdotool key Return
 sleep 3
 win_shot "$WIN" e2ee-group-8-chosen
-xdotool key Escape
-sleep 1
+# Asking other servers for nobodyyet's keys takes about half a minute; the
+# dialog waits, then closes as the group opens.
+click "$WIN" "${E2EE_CREATE_X:-790}" "${E2EE_CREATE_Y:-572}" 3
+win_shot "$WIN" e2ee-group-9-starting
+sleep 45
+win_shot "$WIN" e2ee-group-10-created
 
 kill "$ALEX_PID" "$SAM_PID" 2>/dev/null || true
 stop_app e2ee-group

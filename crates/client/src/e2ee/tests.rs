@@ -1011,6 +1011,11 @@ fn someone_without_keys_is_told_kept_pending_and_added_once_set_up() {
     wait_until(&alice.client, WAIT, "carol pending", |w| {
         w.e2ee.groups[&a].pending == ["carol", "eve"]
     });
+    // The view that started it opens it from here.
+    assert_eq!(
+        alice.client.read().e2ee.created.as_deref(),
+        Some(a.as_str())
+    );
     assert_eq!(alice.client.read().e2ee.groups[&a].members.len(), 2);
     let told: Vec<String> = alice
         .server

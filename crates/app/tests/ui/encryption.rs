@@ -833,3 +833,109 @@ fn an_encrypted_group_from_invitation_to_its_panel(cx: &mut TestAppContext) {
     });
     assert!(backend.plaintext().is_empty(), "{:?}", backend.plaintext());
 }
+
+/// Starting a group from the lock beside Direct messages: the dialog waits
+/// while the group is being started. With only someone who has no keys yet
+/// it cannot start and says why, still open; with someone who has keys it
+/// starts, the dialog closes, and the group opens, selected among its
+/// network's channels and named by its title.
+#[gpui_kit::test]
+fn a_new_group_opens_among_the_channels(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "bob", "d-me", "m-me", "me");
+    let bob = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("bob", "d-me", "m-me", "me"),
+        "d-me",
+    );
+    wait_until(&bob.client, WAIT, "bob set up", |w| w.e2ee.device.ready());
+    wait(cx, "this device set up", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.device.ready())
+    });
+    f.session
+        .update(cx, |s, cx| s.select_conversation("d-bob", cx));
+    draw(&f, cx);
+    click(&f, cx, "encryption-group-new");
+    type_enter(&f, cx, "people-picker-input", "zed");
+    wait(cx, "zed marked as waiting", |cx| {
+        let mut seen = false;
+        cx.update_window(f.window, |_, window, cx| {
+            window.render_frame(cx);
+            seen = window.try_find("encryption-group-pending-note").is_some();
+        })
+        .unwrap();
+        seen
+    });
+    click(&f, cx, "encryption-group-submit");
+    wait(cx, "the refusal", |cx| {
+        let mut seen = false;
+        cx.update_window(f.window, |_, window, cx| {
+            window.render_frame(cx);
+            seen = window.try_find("encryption-group-failed").is_some();
+        })
+        .unwrap();
+        seen
+    });
+    assert_eq!(
+        label(&f, cx, "encryption-group-failed"),
+        "Nobody you chose has encryption set up yet, so the group can't start. Add at least one person who has."
+    );
+    assert!(present(&f, cx, "encryption-group-submit"));
+    let problems = cx
+        .update_window(f.window, |_, window, cx| {
+            crate::audit::audit_dialog("a new group that cannot start", window, cx)
+        })
+        .unwrap();
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    type_enter(&f, cx, "people-picker-input", "bob");
+    click(&f, cx, "encryption-group-submit");
+    wait(cx, "the group", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| !c.read().e2ee.groups.is_empty())
+    });
+    let group = app(&f, cx, |w| w.e2ee.groups.keys().next().unwrap().clone());
+    assert_eq!(
+        app(&f, cx, |w| ircord_client::store::sidebar_order::section_of(
+            w.conversation(&group).unwrap()
+        )),
+        ircord_client::store::sidebar_order::Section::Channels
+    );
+    wait(cx, "the group opened", |cx| {
+        f.session.read(cx).conversation.as_deref() == Some(group.as_str())
+    });
+    assert!(
+        !present(&f, cx, "encryption-group-submit"),
+        "the dialog closed"
+    );
+    // On its network's list, whichever network was showing.
+    let network = app(&f, cx, |w| {
+        w.conversation(&group).unwrap().network_id.clone()
+    });
+    assert_eq!(
+        cx.update(|cx| f.session.read(cx).network.clone()),
+        Some(network)
+    );
+    draw(&f, cx);
+    assert!(shown(&f, cx, &format!("conversation-{group}")));
+    assert_eq!(
+        label(&f, cx, &format!("conversation-{group}")),
+        app(&f, cx, |w| ircord_client::store::parties::title(
+            w,
+            w.conversation(&group).unwrap()
+        ))
+    );
+}

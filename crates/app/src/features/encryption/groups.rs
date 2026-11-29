@@ -180,6 +180,11 @@ pub struct Picker {
     /// is being updated, so it cannot be read through the picker then.
     search: Option<Entity<InputState>>,
     chosen: Rc<RefCell<Vec<Chosen>>>,
+    /// While the group is being started: the group started before it (see
+    /// [`outcome`]). The dialog stays open until the group opens.
+    starting: Option<Option<String>>,
+    /// Why starting the group failed, shown in the dialog.
+    failed: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -252,15 +257,28 @@ impl Picker {
                 p
             })
         });
-        let subscriptions = vec![cx.subscribe_in(
-            &title,
-            window,
-            |this: &mut Self, _, e: &InputEvent, w, cx| {
-                if let InputEvent::PressEnter { .. } = e {
-                    this.submit(w, cx);
-                }
-            },
-        )];
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &title,
+                window,
+                |this: &mut Self, _, e: &InputEvent, w, cx| {
+                    if let InputEvent::PressEnter { .. } = e {
+                        this.submit(w, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &session,
+                window,
+                |this: &mut Self, _, e: &SessionEvent, window, cx| {
+                    if let SessionEvent::Changed(changes) = e
+                        && changes.touches(ircord_client::store::e2ee::TOPIC)
+                    {
+                        this.check(window, cx);
+                    }
+                },
+            ),
+        ];
         Self {
             session,
             add_to,
@@ -268,6 +286,8 @@ impl Picker {
             search: people.as_ref().map(|p| p.read(cx).input.clone()),
             people,
             chosen,
+            starting: None,
+            failed: None,
             _subscriptions: subscriptions,
         }
     }
@@ -325,20 +345,47 @@ impl Picker {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let people = self.invitees();
-        if people.is_empty() {
+        if people.is_empty() || self.starting.is_some() {
             return;
         }
         let Some(engine) = engine(&self.session, cx) else {
             return;
         };
         match &self.add_to {
-            Some(conversation) => engine.add_people_inviting(conversation, people),
+            Some(conversation) => {
+                engine.add_people_inviting(conversation, people);
+                ui::dialog::close(window, cx);
+            }
+            // Finding out who has keys can take a while (their server is
+            // asked over IRC): the dialog waits, as the web client's does,
+            // and closes once the group opens.
             None => {
                 let title = self.title.read(cx).value().to_string();
+                self.starting = Some(open_when_created(&self.session, cx));
+                self.failed = None;
                 engine.create_group_inviting(&title, people);
+                cx.notify();
             }
         }
-        ui::dialog::close(window, cx);
+    }
+
+    /// The group being started opened, or starting it failed.
+    fn check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(before) = &self.starting else {
+            return;
+        };
+        match outcome(&self.session, before.as_deref(), cx) {
+            Some(Outcome::Opened(_)) => {
+                self.starting = None;
+                ui::dialog::close(window, cx);
+            }
+            Some(Outcome::Failed(error)) => {
+                self.starting = None;
+                self.failed = Some(error);
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
     fn actions(&self, cx: &mut Context<Self>) -> Div {
@@ -363,8 +410,88 @@ impl Picker {
                         t!("encryption-group-create")
                     })
                     .disabled(!can)
+                    .loading(self.starting.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
+    }
+}
+
+/// What became of the group started after `before` (the group this device
+/// started last, see `e2ee.created`): its channel is listed, or starting it
+/// failed. `None` while it is still being started.
+enum Outcome {
+    Opened(String),
+    Failed(String),
+}
+
+fn outcome(session: &Entity<Session>, before: Option<&str>, cx: &App) -> Option<Outcome> {
+    with(session, cx, |w| {
+        let made = w.e2ee.created.clone().filter(|id| {
+            Some(id.as_str()) != before
+                && w.e2ee.groups.contains_key(id)
+                && w.conversation(id).is_some()
+        });
+        if let Some(id) = made {
+            return Some(Outcome::Opened(id));
+        }
+        if w.e2ee.group_busy.contains("new") {
+            return None;
+        }
+        w.e2ee.group_errors.get("new").cloned().map(Outcome::Failed)
+    })
+    .flatten()
+}
+
+/// The group being started, waited for so it opens once its channel is
+/// listed, as the web client opens it: on its network's list among the
+/// channels, selected. It outlives the dialog, which may be closed first.
+struct Starting {
+    session: Entity<Session>,
+    before: Option<String>,
+    _subscription: Subscription,
+}
+
+/// Holds the one [`Starting`] alive while it waits.
+struct StartingGroup {
+    _starting: Option<Entity<Starting>>,
+}
+
+impl Global for StartingGroup {}
+
+/// Wait for the group about to be started; returns the group started
+/// before it.
+fn open_when_created(session: &Entity<Session>, cx: &mut App) -> Option<String> {
+    let before = with(session, cx, |w| w.e2ee.created.clone()).flatten();
+    let starting = cx.new(|cx| Starting {
+        session: session.clone(),
+        before: before.clone(),
+        _subscription: cx.subscribe(
+            session,
+            |this: &mut Starting, _, event: &SessionEvent, cx| {
+                if let SessionEvent::Changed(changes) = event
+                    && changes.touches(ircord_client::store::e2ee::TOPIC)
+                {
+                    this.check(cx);
+                }
+            },
+        ),
+    });
+    cx.set_global(StartingGroup {
+        _starting: Some(starting),
+    });
+    before
+}
+
+impl Starting {
+    fn check(&mut self, cx: &mut Context<Self>) {
+        match outcome(&self.session, self.before.as_deref(), cx) {
+            Some(Outcome::Opened(id)) => self
+                .session
+                .update(cx, |s, cx| s.select_conversation(&id, cx)),
+            Some(Outcome::Failed(_)) => {}
+            None => return,
+        }
+        cx.set_global(StartingGroup { _starting: None });
     }
 }
 
@@ -519,6 +646,31 @@ impl Render for Picker {
                     .text_sm()
                     .text_color(theme.muted)
                     .child(t!("encryption-group-pending-note")),
+            );
+        }
+        if self.starting.is_some() {
+            body = body.child(
+                div()
+                    .id("encryption-group-starting")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(t!("encryption-group-starting"))
+                    .text_sm()
+                    .text_color(theme.muted)
+                    .child(t!("encryption-group-starting")),
+            );
+        }
+        if let Some(error) = &self.failed {
+            let text = error_text(error);
+            body = body.child(
+                div()
+                    .id("encryption-group-failed")
+                    .test_support()
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(text.clone()))
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(text),
             );
         }
         if let Some(people) = &self.people {

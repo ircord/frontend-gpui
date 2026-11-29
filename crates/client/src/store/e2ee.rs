@@ -298,6 +298,9 @@ pub struct State {
     /// The last error of a group action, by chat name (or "new" while
     /// creating one).
     pub group_errors: HashMap<String, String>,
+    /// The channel conversation of the group this device started last, so
+    /// the view that started it can open it once it is listed.
+    pub created: Option<String>,
 }
 
 impl State {

@@ -80,6 +80,7 @@ encryption-group-pending-note = Someone you chose has no encryption set up yet. 
 encryption-group-no-keys = No encryption set up yet: gets an invitation message and is added once they set it up.
 encryption-group-pending-chip = { $name }, gets an invitation once they set up encryption
 encryption-group-create = Create group
+encryption-group-starting = Starting the group. Finding out who has encryption set up can take up to half a minute when their IRCord server is asked.
 encryption-group-add = Add
 encryption-group-caveat = An encrypted group is only as safe as every device in it. Anyone who controls a device of any member can read it. Each member's keys reach you through that member's IRCord server, so verify the people who matter to you.
 encryption-group-needs-people = Pick at least one other person.
