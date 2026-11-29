@@ -373,7 +373,11 @@ fn a_second_device_is_approved_by_code_and_reads_what_comes_after() {
             }
         }
     }
-    assert!(laptop.client.read().e2ee.device.ready());
+    assert_eq!(
+        laptop.client.read().e2ee.device,
+        DeviceState::Ready { approver: true },
+        "the approval handed the identity key over"
+    );
     assert!(
         laptop.client.read().e2ee.is_on("dm-bob"),
         "the approval carried the conversation"
@@ -1363,4 +1367,218 @@ fn chats_started_over_irc_reach_the_accounts_other_devices() {
         });
     }
     assert!(backend.plaintext().is_empty(), "{:?}", backend.plaintext());
+}
+
+/// What the web client does when the person turns a passkey on there: seal
+/// the identity key under the passkey's secret with a device that holds it.
+/// Here the phone's stored state does it, so this test needs no browser.
+fn seal_wrap(dir: &std::path::Path, key: &VaultKey, credential: &[u8], prf: &[u8; 32]) -> Vec<u8> {
+    let storage = super::vault::Vault::device_storage_in(dir, key.clone());
+    let device = super::core::Device::open(storage).unwrap();
+    device.seal_passkey_wrap(credential, prf).unwrap()
+}
+
+/// What the browser page returns to the app after the passkey prompt: the
+/// secret, sealed to the app's one-time key, opened by the core.
+fn hand_off(credential: &[u8], prf: &[u8; 32]) -> super::core::PasskeyUnlock {
+    let key = super::core::HandoffKey::generate().unwrap();
+    let sealed = super::core::seal_handoff(&key.public_key(), credential, prf).unwrap();
+    key.open(&sealed).unwrap()
+}
+
+#[test]
+fn a_passkey_adds_a_device_while_no_other_device_runs() {
+    use crate::store::e2ee::{AddedWith, UnlockFailure, Unlocking, WrappedPasskey};
+    super::passkey::set_let_in_grace(Duration::ZERO);
+    let rt = runtime().unwrap();
+    let backend = E2eeBackend::new();
+    let (da, db, da2) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (phone_key, laptop_key) = (VaultKey::random(), VaultKey::random());
+    let phone = person(
+        &rt,
+        &backend,
+        "alice",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        da.path(),
+        &phone_key,
+    );
+    let bob = person(
+        &rt,
+        &backend,
+        "bob",
+        "dm-alice",
+        "m-alice",
+        "alice",
+        db.path(),
+        &VaultKey::random(),
+    );
+    ready(&phone);
+    ready(&bob);
+    phone.engine.start_chat("dm-bob");
+    wait_until(&bob.client, WAIT, "bob's side on", |w| {
+        w.e2ee.is_on("dm-alice")
+    });
+
+    // Alice turns her passkey on in the web client: a wrap is stored. The
+    // phone sees that a passkey can add devices and writes the account
+    // record, which carries the encrypted conversation.
+    let (credential, prf) = (b"yubikey-credential".as_slice(), [42u8; 32]);
+    backend.add_passkey("alice", "pk1", "YubiKey", credential);
+    let wrap = seal_wrap(da.path(), &phone_key, credential, &prf);
+    backend.put_wrap("alice", "pk1", &wrap);
+    for _ in 0..200 {
+        if backend.record_counter("alice").is_some() {
+            break;
+        }
+        phone.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        backend.record_counter("alice").is_some(),
+        "the phone wrote the account record"
+    );
+    let phone_device = backend.devices("alice")[0].0.clone();
+    // The phone is gone: nobody of Alice's is there to approve.
+    drop(phone);
+
+    let server = CannedServer::start(&rt);
+    backend.serve_device(&server, "alice");
+    let snapshot = e2ee_snapshot("alice", "dm-bob", "m-bob", "bob");
+    let laptop = device(&rt, server, &snapshot, da2.path(), &laptop_key, "dm-bob");
+    wait_until(&laptop.client, WAIT, "the laptop to wait", |w| {
+        matches!(&w.e2ee.device, DeviceState::Waiting { .. })
+    });
+    wait_until(&laptop.client, WAIT, "the passkey offered", |w| {
+        w.e2ee.passkeys
+            == Some(vec![WrappedPasskey {
+                id: "pk1".into(),
+                name: "YubiKey".into(),
+            }])
+    });
+
+    // Another account's passkey (or a forged hand-off) opens nothing.
+    laptop
+        .engine
+        .add_with_handoff(hand_off(b"someone-else", &prf));
+    wait_until(&laptop.client, WAIT, "the refusal", |w| {
+        w.e2ee.unlocking == Unlocking::Failed(UnlockFailure::WrongAccount)
+    });
+    // The right credential with a wrong secret does not open the wrap.
+    laptop
+        .engine
+        .add_with_handoff(hand_off(credential, &[1u8; 32]));
+    wait_until(&laptop.client, WAIT, "the wrong secret", |w| {
+        w.e2ee.unlocking == Unlocking::Failed(UnlockFailure::WrongAccount)
+    });
+    assert!(!laptop.client.read().e2ee.device.ready());
+
+    laptop.engine.add_with_handoff(hand_off(credential, &prf));
+    wait_until(&laptop.client, WAIT, "the laptop added", |w| {
+        w.e2ee.device == DeviceState::Ready { approver: true } && w.e2ee.added_with_passkey
+    });
+    let w = laptop.client.read();
+    assert!(
+        w.e2ee.is_on("dm-bob"),
+        "the record carried the conversation"
+    );
+    assert!(
+        w.e2ee.let_in.contains_key("dm-bob"),
+        "it waits to be let in"
+    );
+    drop(w);
+    // It signed a device list that names both devices, from the phone's.
+    let laptop_device = backend
+        .devices("alice")
+        .into_iter()
+        .map(|d| d.0)
+        .find(|d| *d != phone_device)
+        .unwrap();
+    let (list, _) = backend.device_list("alice").expect("a device list");
+    let list = crate::api::e2ee::bytes(&list).unwrap();
+    let list = super::core::DeviceList::from_bytes(&list).unwrap();
+    let named: Vec<String> = list.devices.iter().map(|d| d.to_hex()).collect();
+    assert!(named.contains(&phone_device) && named.contains(&laptop_device));
+
+    // Bob's client lets the laptop into the direct chat (the account's own
+    // devices are away), and the laptop reads what Bob sends next.
+    for _ in 0..400 {
+        bob.engine.poke();
+        laptop.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        if !laptop.client.read().e2ee.let_in.contains_key("dm-bob") {
+            break;
+        }
+    }
+    assert!(
+        !laptop.client.read().e2ee.let_in.contains_key("dm-bob"),
+        "bob let the laptop in"
+    );
+    bob.engine.send("dm-alice", "after the passkey", None);
+    for (seq, m) in (0..200)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            let h = backend.history("alice");
+            h.iter().any(|m| m.text == PLACEHOLDER).then_some(h)
+        })
+        .unwrap()
+        .into_iter()
+        .enumerate()
+    {
+        laptop
+            .server
+            .push(frame(seq as i64 + 1, "message.created", &m));
+    }
+    wait_until(&laptop.client, WAIT, "the laptop reads it", |w| {
+        has_text(w, "dm-bob", "after the passkey")
+    });
+
+    // The record says how the laptop was added; the phone, back, shows a
+    // notice for a device it did not add, with the passkey's name.
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "alice", "dm-bob", "m-bob", "bob");
+    let phone = device(&rt, server, &snapshot, da.path(), &phone_key, "dm-bob");
+    ready(&phone);
+    for _ in 0..200 {
+        phone.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        if !phone.client.read().e2ee.notices.is_empty()
+            && phone.client.read().e2ee.notices[0].passkey.is_some()
+        {
+            break;
+        }
+    }
+    let w = phone.client.read();
+    let notice = w.e2ee.notices.first().expect("a notice for the laptop");
+    assert_eq!(notice.device, laptop_device);
+    assert_eq!(notice.added, Some(AddedWith::Passkey));
+    assert_eq!(notice.passkey.as_deref(), Some("YubiKey"));
+    let entry = w
+        .e2ee
+        .devices
+        .iter()
+        .find(|d| d.id == laptop_device)
+        .unwrap();
+    assert_eq!(entry.passkey.as_deref(), Some("YubiKey"));
+    drop(w);
+    phone.engine.dismiss_notice(&laptop_device);
+    wait_until(&phone.client, WAIT, "the notice gone", |w| {
+        w.e2ee.notices.is_empty()
+    });
+
+    // The operator's password reset removes every passkey: said once.
+    backend.reset_passkeys("alice");
+    for _ in 0..200 {
+        phone.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        if phone.client.read().e2ee.passkeys_vanished {
+            break;
+        }
+    }
+    assert!(phone.client.read().e2ee.passkeys_vanished);
 }

@@ -132,6 +132,12 @@ struct State {
     /// Accounts whose directory answers only after this long, as when
     /// their IRCord server is asked over IRC.
     slow: HashMap<String, std::time::Duration>,
+    /// account → its passkeys: (ID, name, credential ID in base64).
+    passkeys: HashMap<String, Vec<(String, String, String)>>,
+    /// (account, passkey ID) → (generation, wrap in base64).
+    wraps: BTreeMap<(String, String), (i64, String)>,
+    /// account → (generation, counter, record in base64).
+    records: HashMap<String, (i64, i64, String)>,
 }
 
 /// See the module docs.
@@ -443,6 +449,12 @@ impl E2eeBackend {
         route("GET", "/api/v1/e2ee/devices/*/approvals", list_approvals);
         route("DELETE", "/api/v1/e2ee/approvals/*", delete_approval);
         route("PUT", "/api/v1/e2ee/device-list", put_device_list);
+        route("GET", "/api/v1/e2ee/passkey-wraps", list_wraps);
+        route("GET", "/api/v1/e2ee/passkey-wraps/*", get_wrap);
+        route("DELETE", "/api/v1/e2ee/passkey-wraps/*", delete_wrap);
+        route("GET", "/api/v1/e2ee/record", get_record);
+        route("PUT", "/api/v1/e2ee/record", put_record);
+        route("GET", "/api/v1/auth/passkeys", list_passkeys);
         route("GET", "/api/v1/e2ee/chats", list_chats);
         route("POST", "/api/v1/e2ee/chats", create_chat);
         route("POST", "/api/v1/e2ee/chats/*/join", join_chat);
@@ -508,6 +520,47 @@ impl E2eeBackend {
 
     /// The relay's messages for one device (or mailbox) of an account: the
     /// sending device and the payload, base64.
+    /// Give `account` a passkey (as signing up one in the browser would).
+    pub fn add_passkey(&self, account: &str, id: &str, name: &str, credential: &[u8]) {
+        use base64::Engine as _;
+        let credential = base64::engine::general_purpose::STANDARD.encode(credential);
+        self.state
+            .lock()
+            .unwrap()
+            .passkeys
+            .entry(account.to_string())
+            .or_default()
+            .push((id.into(), name.into(), credential));
+    }
+
+    /// Store a wrap of `account`'s identity key for one of its passkeys, as
+    /// the web client does when the person turns the passkey on there.
+    pub fn put_wrap(&self, account: &str, passkey: &str, wrap: &[u8]) {
+        use base64::Engine as _;
+        let mut s = self.state.lock().unwrap();
+        let generation = s.identities.get(account).map_or(1, |(_, g)| *g);
+        s.wraps.insert(
+            (account.to_string(), passkey.to_string()),
+            (
+                generation,
+                base64::engine::general_purpose::STANDARD.encode(wrap),
+            ),
+        );
+    }
+
+    /// Remove every passkey of `account`, and so every wrap, as the
+    /// operator's password reset does.
+    pub fn reset_passkeys(&self, account: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.passkeys.remove(account);
+        s.wraps.retain(|(a, _), _| a != account);
+    }
+
+    /// The account record's counter, if one is stored.
+    pub fn record_counter(&self, account: &str) -> Option<i64> {
+        self.state.lock().unwrap().records.get(account).map(|r| r.1)
+    }
+
     pub fn approvals_to(&self, account: &str, device: &str) -> Vec<(String, String)> {
         self.state
             .lock()
@@ -555,6 +608,9 @@ fn publish_identity(s: &mut State, me: &str, r: &Recorded) -> Reply {
             s.devices.remove(me);
             s.welcomes.retain(|w| w.1 != me);
             s.approvals.retain(|a| a.1 != me);
+            s.device_lists.remove(me);
+            s.wraps.retain(|(a, _), _| a != me);
+            s.records.remove(me);
             g + 1
         }
         None => 1,
@@ -1030,6 +1086,77 @@ fn put_device_list(s: &mut State, me: &str, r: &Recorded) -> Reply {
     s.device_lists
         .insert(me.to_string(), (list.clone(), counter));
     ok(json!({"list": list, "counter": counter}))
+}
+
+fn list_wraps(s: &mut State, me: &str, _: &Recorded) -> Reply {
+    let passkeys: Vec<Value> = s
+        .passkeys
+        .get(me)
+        .into_iter()
+        .flatten()
+        .filter(|(id, _, _)| s.wraps.contains_key(&(me.to_string(), id.clone())))
+        .map(|(id, name, credential)| {
+            json!({"passkeyId": id, "name": name, "credentialId": credential,
+                "createdAt": "2026-11-29T10:00:00Z"})
+        })
+        .collect();
+    ok(json!({"rpId": "localhost", "passkeys": passkeys}))
+}
+
+fn get_wrap(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let id = segment(r, 4);
+    match s.wraps.get(&(me.to_string(), id.clone())) {
+        Some((generation, wrap)) => ok(json!({"passkeyId": id, "generation": generation,
+            "wrap": wrap, "createdAt": "2026-11-29T10:00:00Z"})),
+        None => not_found(),
+    }
+}
+
+fn delete_wrap(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    match s.wraps.remove(&(me.to_string(), segment(r, 4))) {
+        Some(_) => Reply::empty(),
+        None => not_found(),
+    }
+}
+
+fn record_json(r: &(i64, i64, String)) -> Value {
+    json!({"generation": r.0, "counter": r.1, "record": r.2, "updatedAt": "2026-11-29T10:00:00Z"})
+}
+
+fn get_record(s: &mut State, me: &str, _: &Recorded) -> Reply {
+    match s.records.get(me) {
+        Some(r) => ok(record_json(r)),
+        None => not_found(),
+    }
+}
+
+fn put_record(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let body = r.json();
+    let generation = body["generation"].as_i64().unwrap_or(0);
+    let counter = body["counter"].as_i64().unwrap_or(0);
+    let record = body["record"].as_str().unwrap_or_default().to_string();
+    if s.identities.get(me).map(|(_, g)| *g) != Some(generation)
+        || s.records.get(me).is_some_and(|(_, c, _)| *c >= counter)
+    {
+        return Reply::problem(409, "a record with this counter or higher is stored");
+    }
+    let stored = (generation, counter, record);
+    s.records.insert(me.to_string(), stored.clone());
+    ok(record_json(&stored))
+}
+
+fn list_passkeys(s: &mut State, me: &str, _: &Recorded) -> Reply {
+    let passkeys: Vec<Value> = s
+        .passkeys
+        .get(me)
+        .into_iter()
+        .flatten()
+        .map(|(id, name, _)| {
+            json!({"id": id, "name": name, "createdAt": "2026-11-29T10:00:00Z", "synced": true,
+                "encryption": s.wraps.contains_key(&(me.to_string(), id.clone()))})
+        })
+        .collect();
+    ok(json!({"passkeys": passkeys}))
 }
 
 /// Tell `account`'s clients that their encryption state changed.

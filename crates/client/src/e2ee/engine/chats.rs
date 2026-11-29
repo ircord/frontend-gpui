@@ -629,7 +629,7 @@ impl Engine {
             == Some(inner.account.as_str())
     }
 
-    fn is_admin(inner: &Inner, g: &GroupIdBytes) -> bool {
+    pub(super) fn is_admin(inner: &Inner, g: &GroupIdBytes) -> bool {
         inner.device.as_ref().is_some_and(|d| {
             d.admins(g)
                 .unwrap_or_default()
@@ -1416,6 +1416,7 @@ impl Engine {
                 log::warn!("e2ee: verify {account}: {e}");
                 return;
             }
+            engine.note_mark(&inner, &account);
             let records: Vec<Conversation> = inner
                 .vault
                 .as_ref()

@@ -2145,7 +2145,7 @@ pub struct E2EEIdentityInputBody {
     /// The identity public key.
     #[serde(rename = "identityKey")]
     pub identity_key: String,
-    /// Start fresh: replace a different existing identity key. This removes every device, key package, waiting Welcome and approval message of the old identity.
+    /// Start fresh: replace a different existing identity key. This removes every device, key package, waiting Welcome, approval message, device list, passkey wrap and the account record of the old identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset: Option<bool>,
 }
@@ -2169,6 +2169,28 @@ pub struct E2EEOwnDirectory {
     /// Absent until the account's first device publishes an identity key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<E2EEIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EEPasskeyWrap {
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    /// The identity generation the wrap was made under.
+    pub generation: i64,
+    #[serde(rename = "passkeyId")]
+    pub passkey_id: String,
+    /// The identity key's seed, sealed under the passkey's secret. Clients check it; the server does not.
+    pub wrap: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EEPasskeyWrapInputBody {
+    /// The identity generation the wrap was made under. A wrap made under any generation other than the current one is refused.
+    pub generation: i64,
+    /// The sealed wrap, 1 to 2,048 bytes.
+    pub wrap: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -2218,6 +2240,30 @@ pub struct E2EEPosition {
     pub at: String,
     /// The IRC server's message ID on the commit's last line. Within one time, positions sort by it.
     pub msgid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EERecord {
+    /// Goes up with every new record.
+    pub counter: i64,
+    /// The identity generation the record was made under.
+    pub generation: i64,
+    /// The sealed account record. Clients check it; the server does not.
+    pub record: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EERecordInputBody {
+    /// Must be above the stored record's counter, and at most 2^53 - 1.
+    pub counter: i64,
+    /// The identity generation the record was made under. A record made under any generation other than the current one is refused.
+    pub generation: i64,
+    /// The sealed record, 1 to 67,584 bytes.
+    pub record: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -2273,6 +2319,30 @@ pub struct E2EEWelcomeInput {
     #[serde(rename = "deviceId")]
     pub device_id: String,
     pub welcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EEWrappedPasskey {
+    /// When the wrap was stored.
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    /// The passkey's WebAuthn credential ID, for allowCredentials when asking this passkey for its secret.
+    #[serde(rename = "credentialId")]
+    pub credential_id: String,
+    pub name: String,
+    #[serde(rename = "passkeyId")]
+    pub passkey_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct E2EEWrappedPasskeys {
+    /// Your passkeys that can add a device, oldest first.
+    pub passkeys: Vec<E2EEWrappedPasskey>,
+    /// The relying-party ID the passkeys belong to. Absent while passkeys are turned off on this server; the wraps can't be used then.
+    #[serde(rename = "rpId", skip_serializing_if = "Option::is_none")]
+    pub rp_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -4499,6 +4569,8 @@ pub struct PartyUpdatedEvent {
 pub struct Passkey {
     #[serde(rename = "createdAt")]
     pub created_at: String,
+    /// Whether the passkey can add devices to your encrypted chats: one of your devices stored an encryption key sealed under it. Removing the passkey removes that too.
+    pub encryption: bool,
     pub id: String,
     /// When the passkey last signed in or confirmed; absent if it never has.
     #[serde(rename = "lastUsedAt", skip_serializing_if = "Option::is_none")]

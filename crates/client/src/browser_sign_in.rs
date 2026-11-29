@@ -20,6 +20,16 @@
 //! document (an `<img>` on some page guessing the port) does not count. It
 //! gives up after [`WAIT`]. Only the app knows the verifier, so a code that
 //! reached the port from anywhere else is useless without it.
+//!
+//! **Encrypted chats.** The app also sends `unlock`, the public half of a
+//! one-time key pair (the core's `HandoffKey`). When one of the account's
+//! passkeys can add devices, the page offers to add the app to the encrypted
+//! chats with it, and returns the passkey's secret sealed to that key as
+//! `unlock` beside the code (the core's `docs/wire.md` 12.5; the web client's
+//! `docs/desktop-sign-in.md`). The key pair opens one result and is gone; the
+//! result waits in [`crate::e2ee::passkey::hold`] for the encryption engine,
+//! which uses it only to open a wrap the server stores. An app that is
+//! signed in already opens [`UNLOCK_PAGE`] instead ([`BrowserUnlock`]).
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -32,9 +42,12 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::ServerAddress;
 use crate::api::{Api, ApiError};
+use crate::e2ee::core::{HandoffKey, PasskeyUnlock};
 
 /// Where the browser page lives on the server.
 pub const PAGE: &str = "/desktop/sign-in";
+/// The page that asks a passkey for its secret for an app signed in already.
+pub const UNLOCK_PAGE: &str = "/desktop/unlock";
 /// Where the page sends the browser back to, on the loopback port.
 pub const CALLBACK: &str = "/callback";
 /// How long the app waits for the browser.
@@ -59,6 +72,9 @@ pub enum BrowserSignInError {
     Store(String),
     #[error(transparent)]
     Api(#[from] ApiError),
+    /// The page's sealed answer does not open with this app's key.
+    #[error("The browser's answer could not be opened.")]
+    Unlock(String),
 }
 
 /// The text of the page the browser shows once it has handed over, given
@@ -74,27 +90,57 @@ pub struct BrowserSignIn {
     listener: TcpListener,
     verifier: String,
     page: url::Url,
+    /// The one-time key a passkey's secret comes back sealed to.
+    unlock: Option<HandoffKey>,
+}
+
+async fn listen() -> Result<(TcpListener, u16), BrowserSignInError> {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .map_err(|e| BrowserSignInError::Listen(e.to_string()))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| BrowserSignInError::Listen(e.to_string()))?
+        .port();
+    Ok((listener, port))
+}
+
+fn handoff_key() -> Result<HandoffKey, BrowserSignInError> {
+    HandoffKey::generate().map_err(|e| BrowserSignInError::Unlock(e.to_string()))
 }
 
 impl BrowserSignIn {
     /// Make the secret and start listening. Runs on the tokio runtime.
     pub async fn start(server: &ServerAddress) -> Result<Self, BrowserSignInError> {
-        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .await
-            .map_err(|e| BrowserSignInError::Listen(e.to_string()))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| BrowserSignInError::Listen(e.to_string()))?
-            .port();
+        Self::start_inner(server, false).await
+    }
+
+    /// [`start`](Self::start), and let the page add this app to the
+    /// encrypted chats with a passkey (see the module docs).
+    pub async fn start_with_unlock(server: &ServerAddress) -> Result<Self, BrowserSignInError> {
+        Self::start_inner(server, true).await
+    }
+
+    async fn start_inner(server: &ServerAddress, unlock: bool) -> Result<Self, BrowserSignInError> {
+        let (listener, port) = listen().await?;
         let verifier = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        // Without a key the sign-in still works; only the passkey offer goes.
+        let key = unlock
+            .then(handoff_key)
+            .and_then(|k| k.map_err(|e| log::warn!("browser sign-in: {e}")).ok());
         let mut page = server.join(PAGE);
         page.query_pairs_mut()
             .append_pair("challenge", &challenge(&verifier))
             .append_pair("port", &port.to_string());
+        if let Some(key) = &key {
+            page.query_pairs_mut()
+                .append_pair("unlock", &URL_SAFE_NO_PAD.encode(key.public_key()));
+        }
         Ok(Self {
             listener,
             verifier,
             page,
+            unlock: key,
         })
     }
 
@@ -122,38 +168,136 @@ impl BrowserSignIn {
         api: &Api,
         done: &ReturnPage,
     ) -> Result<String, BrowserSignInError> {
-        let answer = tokio::time::timeout(wait, self.callback(done))
+        let answer = tokio::time::timeout(wait, callback(&self.listener, Want::Code, done))
             .await
             .map_err(|_| BrowserSignInError::TimedOut)??;
         match answer {
-            Callback::Code(code) => Ok(api.exchange_handoff(&code, &self.verifier).await?),
-            Callback::Cancelled => Err(BrowserSignInError::Cancelled),
+            Callback::Code { code, unlock } => {
+                let cookie = api.exchange_handoff(&code, &self.verifier).await?;
+                // The key opens one answer, and goes with it.
+                if let (Some(key), Some(sealed)) = (self.unlock, unlock) {
+                    match open_unlock(key, &sealed) {
+                        Ok(unlock) => crate::e2ee::passkey::hold(&api.server().origin(), unlock),
+                        Err(e) => log::warn!("browser sign-in: the passkey's answer: {e}"),
+                    }
+                }
+                Ok(cookie)
+            }
+            Callback::Unlock(_) | Callback::Cancelled => Err(BrowserSignInError::Cancelled),
         }
     }
+}
 
-    /// Take connections until one is `GET /callback` with a code or an error.
-    /// Connections are served side by side, so a slow one holds up no other.
-    async fn callback(&self, done: &ReturnPage) -> Result<Callback, BrowserSignInError> {
-        use futures::StreamExt as _;
-        let host = format!("127.0.0.1:{}", self.port());
-        let mut serving = futures::stream::FuturesUnordered::new();
-        let mut failures = 0;
-        loop {
-            tokio::select! {
-                accepted = self.listener.accept() => match accepted {
-                    Ok((stream, _)) => serving.push(serve(stream, &host, done)),
-                    Err(e) => {
-                        failures += 1;
-                        if failures > 8 {
-                            return Err(BrowserSignInError::Listen(e.to_string()));
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+/// Asking a passkey for its secret in the browser, for an app that is
+/// signed in already (`/desktop/unlock`): the page needs no session and
+/// sends nothing from the prompt to the server; it returns the secret sealed
+/// to this app's one-time key.
+pub struct BrowserUnlock {
+    listener: TcpListener,
+    page: url::Url,
+    key: HandoffKey,
+}
+
+impl BrowserUnlock {
+    /// Make the one-time key and start listening. `rp` is the passkeys'
+    /// relying-party ID when it is not the server's host name.
+    pub async fn start(
+        server: &ServerAddress,
+        rp: Option<&str>,
+    ) -> Result<Self, BrowserSignInError> {
+        let (listener, port) = listen().await?;
+        let key = handoff_key()?;
+        let mut page = server.join(UNLOCK_PAGE);
+        page.query_pairs_mut()
+            .append_pair("port", &port.to_string())
+            .append_pair("unlock", &URL_SAFE_NO_PAD.encode(key.public_key()));
+        if let Some(rp) = rp.filter(|rp| Some(*rp) != server.url().host_str()) {
+            page.query_pairs_mut().append_pair("rp", rp);
+        }
+        Ok(Self {
+            listener,
+            page,
+            key,
+        })
+    }
+
+    /// The page to open in the browser.
+    pub fn page(&self) -> &str {
+        self.page.as_str()
+    }
+
+    /// The loopback port the browser comes back to.
+    pub fn port(&self) -> u16 {
+        self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
+    /// Wait for the browser and open what it returned, giving up after
+    /// [`WAIT`]: the core's [`PasskeyUnlock`], which keeps the secret inside.
+    pub async fn finish(self, done: &ReturnPage) -> Result<PasskeyUnlock, BrowserSignInError> {
+        self.finish_within(WAIT, done).await
+    }
+
+    /// [`finish`](Self::finish), giving up after `wait`.
+    pub async fn finish_within(
+        self,
+        wait: Duration,
+        done: &ReturnPage,
+    ) -> Result<PasskeyUnlock, BrowserSignInError> {
+        let answer = tokio::time::timeout(wait, callback(&self.listener, Want::Unlock, done))
+            .await
+            .map_err(|_| BrowserSignInError::TimedOut)??;
+        match answer {
+            Callback::Unlock(sealed) => open_unlock(self.key, &sealed),
+            Callback::Code { .. } | Callback::Cancelled => Err(BrowserSignInError::Cancelled),
+        }
+    }
+}
+
+fn open_unlock(key: HandoffKey, sealed: &str) -> Result<PasskeyUnlock, BrowserSignInError> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(sealed.trim_end_matches('='))
+        .map_err(|e| BrowserSignInError::Unlock(e.to_string()))?;
+    key.open(&bytes)
+        .map_err(|e| BrowserSignInError::Unlock(e.to_string()))
+}
+
+/// Which answer a listener waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Want {
+    /// A sign-in's code (perhaps with a passkey's secret beside it).
+    Code,
+    /// A passkey's secret alone.
+    Unlock,
+}
+
+/// Take connections until one is `GET /callback` with what `want` asks for,
+/// or an error. Connections are served side by side, so a slow one holds up
+/// no other.
+async fn callback(
+    listener: &TcpListener,
+    want: Want,
+    done: &ReturnPage,
+) -> Result<Callback, BrowserSignInError> {
+    use futures::StreamExt as _;
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let host = format!("127.0.0.1:{port}");
+    let mut serving = futures::stream::FuturesUnordered::new();
+    let mut failures = 0;
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => serving.push(serve(stream, &host, want, done)),
+                Err(e) => {
+                    failures += 1;
+                    if failures > 8 {
+                        return Err(BrowserSignInError::Listen(e.to_string()));
                     }
-                },
-                Some(answer) = serving.next(), if !serving.is_empty() => {
-                    if let Some(answer) = answer {
-                        return Ok(answer);
-                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            Some(answer) = serving.next(), if !serving.is_empty() => {
+                if let Some(answer) = answer {
+                    return Ok(answer);
                 }
             }
         }
@@ -168,12 +312,19 @@ pub fn challenge(verifier: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Callback {
-    Code(String),
+    /// A sign-in's code, and a passkey's sealed secret when the page asked.
+    Code {
+        code: String,
+        unlock: Option<String>,
+    },
+    /// A passkey's sealed secret, from the unlock page.
+    Unlock(String),
     Cancelled,
 }
 
-/// What a request's target asks of the app, if it is the callback.
-fn parse_target(target: &str) -> Option<Callback> {
+/// What a request's target asks of the app, if it is the callback for
+/// `want`.
+fn parse_target(target: &str, want: Want) -> Option<Callback> {
     let url = url::Url::parse(&format!("http://127.0.0.1{target}")).ok()?;
     if url.path() != CALLBACK {
         return None;
@@ -184,15 +335,17 @@ fn parse_target(target: &str) -> Option<Callback> {
             .map(|(_, v)| v.into_owned())
             .filter(|v| !v.is_empty())
     };
-    if let Some(code) = param("code") {
-        return Some(Callback::Code(code));
+    match (want, param("code"), param("unlock")) {
+        (Want::Code, Some(code), unlock) => return Some(Callback::Code { code, unlock }),
+        (Want::Unlock, None, Some(unlock)) => return Some(Callback::Unlock(unlock)),
+        _ => {}
     }
     param("error").map(|_| Callback::Cancelled)
 }
 
 /// What a request head asks of the app: the callback only when it is the
 /// browser's navigation to `host`.
-fn parse_head(head: &str, host: &str) -> Option<Callback> {
+fn parse_head(head: &str, host: &str, want: Want) -> Option<Callback> {
     let mut lines = head.split("\r\n");
     let mut parts = lines.next()?.split(' ');
     let target = match (parts.next(), parts.next()) {
@@ -213,16 +366,21 @@ fn parse_head(head: &str, host: &str) -> Option<Callback> {
     if header("sec-fetch-dest").is_some_and(|d| !d.eq_ignore_ascii_case("document")) {
         return None;
     }
-    parse_target(target)
+    parse_target(target, want)
 }
 
 /// Read one request and answer it; `Some` when it was the callback.
-async fn serve(mut stream: TcpStream, host: &str, done: &ReturnPage) -> Option<Callback> {
+async fn serve(
+    mut stream: TcpStream,
+    host: &str,
+    want: Want,
+    done: &ReturnPage,
+) -> Option<Callback> {
     let head = tokio::time::timeout(READ_TIMEOUT, read_head(&mut stream))
         .await
         .ok()
         .flatten();
-    let answer = head.as_deref().and_then(|h| parse_head(h, host));
+    let answer = head.as_deref().and_then(|h| parse_head(h, host, want));
     let response = match answer {
         Some(_) => {
             let body = return_page(done);
@@ -304,46 +462,82 @@ mod tests {
 
     #[test]
     fn only_get_callback_with_a_code_or_an_error_counts() {
+        let code = |c: &str| Callback::Code {
+            code: c.into(),
+            unlock: None,
+        };
         assert_eq!(
-            parse_target("/callback?code=abc"),
-            Some(Callback::Code("abc".into()))
+            parse_target("/callback?code=abc", Want::Code),
+            Some(code("abc"))
         );
         assert_eq!(
-            parse_target("/callback?error=cancelled"),
+            parse_target("/callback?error=cancelled", Want::Code),
             Some(Callback::Cancelled)
         );
-        assert_eq!(parse_target("/callback?code="), None);
-        assert_eq!(parse_target("/callback"), None);
-        assert_eq!(parse_target("/favicon.ico"), None);
-        assert_eq!(parse_target("/callbackx?code=abc"), None);
+        assert_eq!(parse_target("/callback?code=", Want::Code), None);
+        assert_eq!(parse_target("/callback", Want::Code), None);
+        assert_eq!(parse_target("/favicon.ico", Want::Code), None);
+        assert_eq!(parse_target("/callbackx?code=abc", Want::Code), None);
+        // A passkey's secret comes beside the code, or alone from the
+        // unlock page; each listener takes only its own.
+        assert_eq!(
+            parse_target("/callback?code=abc&unlock=s3al", Want::Code),
+            Some(Callback::Code {
+                code: "abc".into(),
+                unlock: Some("s3al".into())
+            })
+        );
+        assert_eq!(parse_target("/callback?unlock=s3al", Want::Code), None);
+        assert_eq!(
+            parse_target("/callback?unlock=s3al", Want::Unlock),
+            Some(Callback::Unlock("s3al".into()))
+        );
+        assert_eq!(parse_target("/callback?code=abc", Want::Unlock), None);
+        assert_eq!(
+            parse_target("/callback?error=cancelled", Want::Unlock),
+            Some(Callback::Cancelled)
+        );
+    }
+
+    fn parse_head_code(head: &str, host: &str) -> Option<Callback> {
+        parse_head(head, host, Want::Code)
     }
 
     #[test]
     fn only_the_browsers_own_navigation_to_this_port_counts() {
         let host = "127.0.0.1:4000";
         let get = |headers: &str| format!("GET /callback?code=c HTTP/1.1\r\n{headers}\r\n");
-        let code = Some(Callback::Code("c".into()));
-        assert_eq!(parse_head(&get("Host: 127.0.0.1:4000\r\n"), host), code);
+        let code = Some(Callback::Code {
+            code: "c".into(),
+            unlock: None,
+        });
         assert_eq!(
-            parse_head(
+            parse_head_code(&get("Host: 127.0.0.1:4000\r\n"), host),
+            code
+        );
+        assert_eq!(
+            parse_head_code(
                 &get("host: 127.0.0.1:4000\r\nSec-Fetch-Dest: document\r\n"),
                 host
             ),
             code
         );
         // Another name for the port (DNS rebinding), or none.
-        assert_eq!(parse_head(&get("Host: evil.example:4000\r\n"), host), None);
-        assert_eq!(parse_head(&get(""), host), None);
+        assert_eq!(
+            parse_head_code(&get("Host: evil.example:4000\r\n"), host),
+            None
+        );
+        assert_eq!(parse_head_code(&get(""), host), None);
         // An image or script some page points at the port.
         assert_eq!(
-            parse_head(
+            parse_head_code(
                 &get("Host: 127.0.0.1:4000\r\nSec-Fetch-Dest: image\r\n"),
                 host
             ),
             None
         );
         assert_eq!(
-            parse_head(
+            parse_head_code(
                 "POST /callback?code=c HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n",
                 host
             ),
@@ -456,6 +650,96 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// What the page seals for the app: a passkey's credential ID and
+    /// secret, to the `unlock` key in the address.
+    fn sealed_for(page: &str, credential: &[u8], prf: &[u8; 32]) -> String {
+        let url = url::Url::parse(page).unwrap();
+        let key = url
+            .query_pairs()
+            .find(|(k, _)| k == "unlock")
+            .map(|(_, v)| v.into_owned())
+            .expect("the page address carries the app's key");
+        let key: [u8; 32] = URL_SAFE_NO_PAD.decode(key).unwrap().try_into().unwrap();
+        URL_SAFE_NO_PAD.encode(crate::e2ee::core::seal_handoff(&key, credential, prf).unwrap())
+    }
+
+    #[test]
+    fn a_passkeys_secret_comes_back_beside_the_code_for_the_engine() {
+        let rt = runtime().unwrap();
+        let server = CannedServer::start(&rt);
+        server.route_reply(
+            "POST",
+            "/api/v1/auth/handoff/exchange",
+            Reply::json(200, json!({"account": {"id": "a1", "username": "me"}}))
+                .with_header("Set-Cookie", "ircord_session=s; Path=/"),
+        );
+        let plain = rt
+            .block_on(BrowserSignIn::start(&server.address()))
+            .unwrap();
+        assert!(!plain.page().contains("unlock="), "{}", plain.page());
+        let handoff = rt
+            .block_on(BrowserSignIn::start_with_unlock(&server.address()))
+            .unwrap();
+        let page = handoff.page().to_string();
+        let port = handoff.port();
+        let api = Api::new(server.address());
+        let origin = api.server().origin();
+        let done = return_text();
+        let waiting = rt.spawn(async move { handoff.finish(&api, &done).await });
+        let sealed = sealed_for(&page, b"credential-1", &[7u8; 32]);
+        let target = format!("/callback?code=c&unlock={sealed}");
+        assert_eq!(rt.block_on(visit(port, &target)).0, 200);
+        assert_eq!(rt.block_on(waiting).unwrap().unwrap(), "ircord_session=s");
+        let held = crate::e2ee::passkey::take(&origin).expect("the engine finds it");
+        assert_eq!(held.credential_id, b"credential-1");
+        assert!(
+            crate::e2ee::passkey::take(&origin).is_none(),
+            "it is used once"
+        );
+    }
+
+    #[test]
+    fn the_unlock_page_returns_the_secret_and_a_forged_one_does_not_open() {
+        let rt = runtime().unwrap();
+        let server = CannedServer::start(&rt);
+        let unlock = rt
+            .block_on(BrowserUnlock::start(&server.address(), Some("example.org")))
+            .unwrap();
+        let page = url::Url::parse(unlock.page()).unwrap();
+        assert_eq!(page.path(), UNLOCK_PAGE);
+        let query: std::collections::HashMap<_, _> = page.query_pairs().into_owned().collect();
+        assert_eq!(query["port"], unlock.port().to_string());
+        assert_eq!(query["rp"], "example.org");
+        assert_eq!(URL_SAFE_NO_PAD.decode(&query["unlock"]).unwrap().len(), 32);
+        let sealed = sealed_for(unlock.page(), b"credential-2", &[9u8; 32]);
+        let port = unlock.port();
+        let done = return_text();
+        let waiting = rt.spawn(async move { unlock.finish(&done).await });
+        // A sign-in's code is not what this page returns.
+        assert_eq!(rt.block_on(visit(port, "/callback?code=c")).0, 404);
+        assert_eq!(
+            rt.block_on(visit(port, &format!("/callback?unlock={sealed}")))
+                .0,
+            200
+        );
+        let opened = rt.block_on(waiting).unwrap().unwrap();
+        assert_eq!(opened.credential_id, b"credential-2");
+
+        // Sealed to some other key: nothing opens.
+        let other = rt
+            .block_on(BrowserUnlock::start(&server.address(), None))
+            .unwrap();
+        assert!(!other.page().contains("rp="));
+        let port = other.port();
+        let done = return_text();
+        let waiting = rt.spawn(async move { other.finish(&done).await });
+        rt.block_on(visit(port, &format!("/callback?unlock={sealed}")));
+        assert!(matches!(
+            rt.block_on(waiting).unwrap(),
+            Err(BrowserSignInError::Unlock(_))
+        ));
     }
 
     #[test]

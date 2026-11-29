@@ -30,6 +30,7 @@ struct Peer {
     engine: Engine,
     _server: CannedServer,
     _dir: tempfile_dir::Dir,
+    key: VaultKey,
     _updates: futures::channel::mpsc::UnboundedReceiver<Update>,
 }
 
@@ -69,11 +70,12 @@ fn start_peer(
     server.snapshot(snapshot);
     let (client, updates) = Client::start(rt.clone(), server.api());
     let dir = tempfile_dir::new();
+    let key = VaultKey::random();
     let engine = Engine::start(
         client.handle().clone(),
         rt.handle().clone(),
         dir.0.clone(),
-        VaultKey::random(),
+        key.clone(),
         "Bob's laptop".into(),
         texts(),
     );
@@ -84,6 +86,7 @@ fn start_peer(
         engine,
         _server: server,
         _dir: dir,
+        key,
         _updates: updates,
     }
 }
@@ -1058,4 +1061,302 @@ fn a_group_still_starting_is_the_one_that_opens(cx: &mut TestAppContext) {
     draw(&f, cx);
     assert!(shown(&f, cx, &format!("conversation-{group}")));
     assert!(!present(&f, cx, "encryption-group-submit"));
+}
+
+/// The phone turns a passkey on the way the web client does (a wrap sealed
+/// from its stored state), and writes the account record once it sees it.
+fn passkey_on(backend: &E2eeBackend, phone: &Peer, credential: &[u8], prf: &[u8; 32]) {
+    use ircord_client::e2ee::core::Device;
+    use ircord_client::e2ee::vault::Vault;
+    backend.add_passkey("me", "pk1", "YubiKey", credential);
+    let storage = Vault::device_storage_in(&phone._dir.0, phone.key.clone());
+    let wrap = Device::open(storage)
+        .unwrap()
+        .seal_passkey_wrap(credential, prf)
+        .unwrap();
+    backend.put_wrap("me", "pk1", &wrap);
+    for _ in 0..400 {
+        if backend.record_counter("me").is_some() {
+            return;
+        }
+        phone.engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("the phone wrote no account record");
+}
+
+/// What the browser page hands back after the passkey prompt.
+fn hand_off(credential: &[u8], prf: &[u8; 32]) -> ircord_client::e2ee::core::PasskeyUnlock {
+    use ircord_client::e2ee::core::{HandoffKey, seal_handoff};
+    let key = HandoffKey::generate().unwrap();
+    let sealed = seal_handoff(&key.public_key(), credential, prf).unwrap();
+    key.open(&sealed).unwrap()
+}
+
+fn this_device(f: &Fixture, cx: &mut TestAppContext) -> DeviceState {
+    cx.update(|cx| {
+        f.session
+            .read(cx)
+            .client()
+            .map(|c| c.read().e2ee.device.clone())
+            .unwrap_or_default()
+    })
+}
+
+#[gpui_kit::test]
+fn a_new_device_uses_a_passkey_and_notices_a_device_added_later(cx: &mut TestAppContext) {
+    let toasts = crate::notifications::record_toasts(cx);
+    let backend = E2eeBackend::new();
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "me", "d-bob", "m-bob", "bob");
+    let phone = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("me", "d-bob", "m-bob", "bob"),
+        "d-bob",
+    );
+    wait_until(&phone.client, WAIT, "the phone set up", |w| {
+        w.e2ee.device.ready()
+    });
+    let (credential, prf) = (b"yubikey".as_slice(), [5u8; 32]);
+    passkey_on(&backend, &phone, credential, &prf);
+    drop(phone);
+
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve_device(server, "me");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    wait(cx, "the passkey offered", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            matches!(w.e2ee.device, DeviceState::Waiting { .. })
+                && w.e2ee.passkeys.as_ref().is_some_and(|p| p.len() == 1)
+        })
+    });
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    draw(&f, cx);
+    // "Use a passkey" beside the code, which stays.
+    assert!(shown(&f, cx, "encryption-use-passkey-button"));
+    assert!(present(&f, cx, "encryption-settings-code"));
+    audit(&f, cx, "settings offering a passkey");
+
+    // The browser page came back with another passkey's secret.
+    let engine = cx
+        .update(|cx| ircord_app::features::encryption::engine(&session, cx))
+        .unwrap();
+    engine.add_with_handoff(hand_off(b"not-mine", &prf));
+    wait(cx, "the refusal", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            matches!(
+                c.read().e2ee.unlocking,
+                ircord_client::store::e2ee::Unlocking::Failed(_)
+            )
+        })
+    });
+    draw(&f, cx);
+    assert_eq!(
+        label(&f, cx, "encryption-use-passkey-outcome"),
+        "That passkey does not belong to this account's encryption keys."
+    );
+
+    engine.add_with_handoff(hand_off(credential, &prf));
+    wait(cx, "added with the passkey", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.added_with_passkey && w.e2ee.device == DeviceState::Ready { approver: true }
+        })
+    });
+    wait(cx, "both devices listed", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.devices.len() == 2)
+    });
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    draw(&f, cx);
+    assert!(!shown(&f, cx, "encryption-settings-qr"));
+    assert!(
+        label(&f, cx, "encryption-passkey-note")
+            .starts_with("This device was added. Your encrypted chats will open here"),
+    );
+    // The passkeys that can add devices, and where to turn one on.
+    assert!(present(&f, cx, "encryption-passkey-pk1"));
+    assert_eq!(
+        label(&f, cx, "encryption-passkey-pk1"),
+        "“YubiKey” can add devices"
+    );
+    assert!(present(&f, cx, "encryption-passkey-where"));
+    let own = app(&f, cx, |w| {
+        w.e2ee.devices.iter().find(|d| d.this).unwrap().id.clone()
+    });
+    assert!(
+        label(&f, cx, &format!("encryption-device-{own}"))
+            .ends_with("This device · Added with the passkey “YubiKey”"),
+        "{}",
+        label(&f, cx, &format!("encryption-device-{own}"))
+    );
+    audit(&f, cx, "settings after a passkey added this device");
+    assert!(present(&f, cx, "encryption-passkey-note-ok"));
+    engine.dismiss_passkey_notes();
+    wait(cx, "the note dismissed", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| !c.read().e2ee.added_with_passkey)
+    });
+
+    // A tablet is approved by code from this device: no notice, since this
+    // device added it. One the phone (back) adds is another matter.
+    let server = CannedServer::start(&rt);
+    backend.serve_device(&server, "me");
+    let tablet = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("me", "d-bob", "m-bob", "bob"),
+        "d-bob",
+    );
+    wait_until(&tablet.client, WAIT, "the tablet to wait", |w| {
+        matches!(w.e2ee.device, DeviceState::Waiting { .. })
+    });
+    let DeviceState::Waiting { code, .. } = tablet.client.read().e2ee.device.clone() else {
+        unreachable!()
+    };
+    let server = CannedServer::start(&rt);
+    backend.serve_device(&server, "me");
+    let other = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("me", "d-bob", "m-bob", "bob"),
+        "d-bob",
+    );
+    wait_until(&other.client, WAIT, "the other device to wait", |w| {
+        matches!(w.e2ee.device, DeviceState::Waiting { .. })
+    });
+    for _ in 0..200 {
+        if app(&f, cx, |w| w.e2ee.waiting_approvals >= 1) {
+            break;
+        }
+        engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+    engine.approve(&code);
+    wait(cx, "the tablet approved here", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.approving == ircord_client::store::e2ee::Approving::Done)
+    });
+    for _ in 0..200 {
+        tablet.engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+        if tablet.client.read().e2ee.device.ready() {
+            break;
+        }
+    }
+    // The tablet now holds the identity key too, and approves the other one.
+    let DeviceState::Waiting { code, .. } = other.client.read().e2ee.device.clone() else {
+        unreachable!()
+    };
+    for _ in 0..200 {
+        tablet.engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+        if tablet.client.read().e2ee.waiting_approvals >= 1 {
+            break;
+        }
+    }
+    tablet.engine.approve(&code);
+    wait_until(&tablet.client, WAIT, "the other device approved", |w| {
+        w.e2ee.approving == ircord_client::store::e2ee::Approving::Done
+    });
+    for _ in 0..200 {
+        other.engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+        if other.client.read().e2ee.device.ready() {
+            break;
+        }
+    }
+    assert_eq!(
+        other.client.read().e2ee.device,
+        DeviceState::Ready { approver: true },
+        "a device approved by a code-approved one holds the identity key"
+    );
+    for _ in 0..400 {
+        if app(&f, cx, |w| !w.e2ee.notices.is_empty()) {
+            break;
+        }
+        engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+        cx.run_until_parked();
+    }
+    let notices = app(&f, cx, |w| w.e2ee.notices.clone());
+    assert_eq!(notices.len(), 1, "only the device another one added");
+    cx.update(|cx| {
+        session.update(cx, |s, cx| {
+            s.navigate(ircord_app::route::Route::Conversation("d-bob".into()), cx)
+        })
+    });
+    draw(&f, cx);
+    assert!(shown(&f, cx, "encryption-banner-device"));
+    assert!(
+        label(&f, cx, "encryption-banner-device")
+            .contains("A new device was added to your encrypted chats"),
+    );
+    assert!(
+        toasts
+            .borrow()
+            .iter()
+            .any(|t| t.title == "A new device was added to your encrypted chats"),
+        "a system notification"
+    );
+    audit(&f, cx, "a conversation with a device notice");
+    click(&f, cx, "encryption-banner-device-dismiss");
+    wait(cx, "the notice dismissed", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.notices.is_empty())
+    });
+    draw(&f, cx);
+    assert!(!present(&f, cx, "encryption-banner-device"));
+}
+
+#[gpui_kit::test]
+fn a_passkey_the_sign_in_page_asked_adds_this_device(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "me", "d-bob", "m-bob", "bob");
+    let phone = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("me", "d-bob", "m-bob", "bob"),
+        "d-bob",
+    );
+    wait_until(&phone.client, WAIT, "the phone set up", |w| {
+        w.e2ee.device.ready()
+    });
+    let (credential, prf) = (b"phone-passkey".as_slice(), [8u8; 32]);
+    passkey_on(&backend, &phone, credential, &prf);
+
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve_device(server, "me");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+        // The sign-in page asked the passkey and returned its secret.
+        ircord_client::e2ee::passkey::hold(
+            &server.api().server().origin(),
+            hand_off(credential, &prf),
+        );
+    });
+    wait(cx, "added with the passkey, no code shown", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.added_with_passkey && w.e2ee.device.ready()
+        })
+    });
+    assert_eq!(this_device(&f, cx), DeviceState::Ready { approver: true });
 }

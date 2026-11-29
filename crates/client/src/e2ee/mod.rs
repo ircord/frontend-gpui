@@ -2,8 +2,10 @@
 //!
 //! The design was agreed on that issue: MLS through the shared core
 //! (`ircord/e2ee`, here through its native crate), keys only on devices, no
-//! recovery key, no server backup and no history archive. A new device is
-//! approved by one already set up, or the account starts fresh.
+//! recovery key and no history archive. A new device is approved by one
+//! already set up, added with a passkey the person turned on in the web
+//! client (the identity key sealed under the passkey's secret, which the
+//! server cannot open), or the account starts fresh.
 //!
 //! - [`core`]: the shared core, pinned by commit in `Cargo.toml`.
 //! - [`vault`]: this device's sealed store: the core's state, every
@@ -11,6 +13,8 @@
 //! - [`approval`]: the device approval handshake (an approval code, typed or
 //!   scanned), the web client's.
 //! - [`files`]: files encrypted before upload, and QR codes.
+//! - [`passkey`]: adding a device with a passkey (ircord/issues#236): the
+//!   account record, the device list and letting devices in, as rules.
 //! - [`state`]: how turning encryption on and off follows the control
 //!   events a device reads, in any order.
 //! - [`engine`]: what the app drives: set-up, starting and turning off,
@@ -24,6 +28,7 @@
 pub mod approval;
 pub mod engine;
 pub mod files;
+pub mod passkey;
 pub mod state;
 pub mod vault;
 

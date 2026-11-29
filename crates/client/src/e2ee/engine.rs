@@ -23,6 +23,7 @@
 //!   (`e2ee.changed`), and every half minute.
 
 mod chats;
+mod passkey;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -37,6 +38,7 @@ use super::approval::{self, ConversationRecord, Handover};
 use super::core::{
     Body, ControlOp, Device, Envelope, Error as CoreError, GroupIdBytes, Kind, Payload, Received,
 };
+use super::passkey as passkey_rules;
 use super::vault::{
     Conversation, Outcome, Plain, Record, SealedState, Unreadable, Vault, VaultKey,
 };
@@ -147,6 +149,9 @@ struct Shared {
     waking: AtomicBool,
     /// Text to send, in the order it was typed.
     queue: tokio::sync::mpsc::UnboundedSender<Outgoing>,
+    /// Marks or encrypted conversations changed: the account record is
+    /// written on the next sync.
+    record_dirty: AtomicBool,
 }
 
 /// Text waiting to be encrypted and sent.
@@ -173,6 +178,8 @@ struct Inner {
     bound: BTreeSet<(String, String)>,
     /// Chats carried over IRC.
     chats: chats::Chats,
+    /// Passkey wraps, the account record and letting devices in.
+    passkeys: passkey::Passkeys,
 }
 
 /// A new device's approval request.
@@ -396,6 +403,7 @@ impl Engine {
                 poked: Mutex::default(),
                 waking: AtomicBool::new(false),
                 queue,
+                record_dirty: AtomicBool::new(false),
             }),
         };
         let weak = Arc::downgrade(&engine.shared);
@@ -1052,6 +1060,7 @@ impl Engine {
 
     /// Show a conversation's state in the workspace.
     fn publish_conversation(&self, inner: &Inner, record: &Conversation) {
+        self.shared.record_dirty.store(true, Ordering::SeqCst);
         let verified = inner
             .device
             .as_ref()
@@ -1187,6 +1196,9 @@ impl Engine {
                 if !listed {
                     self.publish_device(inner).await?;
                 }
+                // Approved by a device that did not hand the identity key
+                // over: a passkey the sign-in page asked can give it.
+                self.use_held_handoff(inner).await;
                 self.ready(inner).await;
             }
             (Some(device), None) if device.holds_identity() => {
@@ -1205,6 +1217,8 @@ impl Engine {
             (Some(device), _) if device.certificate().is_none() => {
                 inner.device = Some(device);
                 self.wait_for_approval(inner).await?;
+                self.refresh_wraps(inner).await;
+                self.use_held_handoff(inner).await;
             }
             (Some(device), _) => {
                 // Someone started fresh on another device: this one is no
@@ -1224,16 +1238,24 @@ impl Engine {
                     .map_err(api_err)?;
                 inner.generation = published.generation;
                 inner.device = Some(device);
+                Self::note_added(inner, passkey_rules::AddedWith::First, None);
                 self.publish_device(inner).await?;
                 self.ready(inner).await;
             }
             (None, Some((_, generation))) => {
                 inner.generation = generation;
-                let vault = inner.vault.as_ref().unwrap();
-                let device =
-                    Device::create_device(vault.device_storage(), &account).map_err(core_err)?;
-                inner.device = Some(device);
-                self.wait_for_approval(inner).await?;
+                // A passkey the sign-in page asked adds this device itself.
+                if passkey_rules::held(&self.api().server().origin()) {
+                    self.use_held_handoff(inner).await;
+                }
+                if inner.device.is_none() {
+                    let vault = inner.vault.as_ref().unwrap();
+                    let device = Device::create_device(vault.device_storage(), &account)
+                        .map_err(core_err)?;
+                    inner.device = Some(device);
+                    self.wait_for_approval(inner).await?;
+                    self.refresh_wraps(inner).await;
+                }
             }
         }
         inner.started = true;
@@ -1272,8 +1294,13 @@ impl Engine {
 
     /// Set up and approved: top up, catch up, show it.
     async fn ready(&self, inner: &mut Inner) {
+        self.refresh_wraps(inner).await;
+        if inner.device.as_ref().is_some_and(|d| d.holds_identity()) {
+            self.read_record(inner).await;
+        }
         self.refresh_directory(inner).await;
         self.sync_groups(inner).await;
+        self.publish_let_in(inner);
         let approver = inner.device.as_ref().is_some_and(|d| d.holds_identity());
         let fingerprint = inner.device.as_ref().and_then(|d| {
             let key = d.identity_key()?;
@@ -1297,6 +1324,14 @@ impl Engine {
         };
         let me = device.device_id().to_hex();
         let identity = device.identity_key();
+        // How each was added, as the account record says.
+        let entries = inner
+            .passkeys
+            .record
+            .as_ref()
+            .map(passkey_rules::record_devices)
+            .unwrap_or_default();
+        let entry = |id: &str| entries.iter().find(|e| e.device_id == id);
         let devices: Vec<OwnDevice> = directory
             .devices
             .iter()
@@ -1309,38 +1344,10 @@ impl Engine {
                     .and_then(|c| super::core::DeviceCertificate::from_bytes(&c).ok())
                     .is_some_and(|c| Some(c.identity_key) == identity),
                 key_packages: d.key_packages,
+                added: entry(&d.device_id).map(|e| e.added),
+                passkey: entry(&d.device_id).and_then(|e| e.passkey.clone()),
             })
             .collect();
-        if device.holds_identity() {
-            // The identity's signed list of the account's current devices
-            // (`docs/wire.md` 3.3), so nobody takes a signed-out one for current.
-            let published = directory
-                .device_list
-                .as_ref()
-                .and_then(|l| bytes(&l.list).ok());
-            let seen = published
-                .as_deref()
-                .and_then(|b| device.check_device_list(b).ok());
-            let mut ids: Vec<super::core::DeviceId> = devices
-                .iter()
-                .filter(|d| d.approved)
-                .filter_map(|d| super::core::DeviceId::from_hex(&d.id).ok())
-                .collect();
-            ids.sort();
-            ids.dedup();
-            if !ids.is_empty() && seen.as_ref().map(|l| &l.devices) != Some(&ids) {
-                match device.sign_device_list(&ids) {
-                    Ok(list) => {
-                        let counter = super::core::DeviceList::from_bytes(&list)
-                            .map_or(1, |l| l.counter as i64);
-                        if let Err(e) = self.api().e2ee_put_device_list(&list, counter).await {
-                            log::info!("e2ee: publish the device list: {e}");
-                        }
-                    }
-                    Err(e) => log::warn!("e2ee: sign the device list: {e}"),
-                }
-            }
-        }
         let stock = directory
             .devices
             .iter()
@@ -1363,6 +1370,11 @@ impl Engine {
             w.e2ee.devices = devices;
             Changes::topic(view::TOPIC)
         });
+        // The identity's signed list of the account's current devices
+        // (`docs/wire.md` 3.3), so nobody takes a signed-out one for current.
+        self.publish_device_list(inner).await;
+        self.note_new_devices(inner, &directory.devices);
+        self.publish_added(inner);
     }
 
     /// Process Welcomes for this device and commits for its groups.
@@ -1593,6 +1605,16 @@ impl Engine {
         }
         let device = inner.device.as_mut().ok_or("no device")?;
         device.install_certificate(&cert).map_err(core_err)?;
+        // From version 3 every approved device holds the identity key
+        // (`docs/wire.md` 3.2.1). One that does not open, or is not the key
+        // that signed the certificate, is refused, and this device goes on
+        // without it.
+        if let Some(sealed) = handover.identity.as_deref().and_then(|s| bytes(s).ok())
+            && let Err(e) = device.install_identity(&sealed)
+        {
+            log::warn!("e2ee: the approval's identity key was refused: {e}");
+        }
+        let device = inner.device.as_mut().ok_or("no device")?;
         for v in &handover.verified {
             if v.account == inner.account {
                 continue;
@@ -1616,6 +1638,13 @@ impl Engine {
             }
         }
         inner.waiting = None;
+        Self::note_added(inner, passkey_rules::AddedWith::Code, None);
+        if let Ok(d) = self.api().e2ee_directory().await {
+            // The devices there now are the account's: no notice for them.
+            Self::with_notes(inner, |n| {
+                n.known = Some(d.devices.iter().map(|d| d.device_id.clone()).collect());
+            });
+        }
         self.publish_device(inner).await?;
         self.ready(inner).await;
         let records: Vec<Conversation> = inner
@@ -1648,7 +1677,8 @@ impl Engine {
                 Changes::topic(view::TOPIC)
             });
             engine.count_waiting(&inner).await;
-            engine.add_approved(&mut inner).await;
+            engine.publish_device_list(&mut inner).await;
+            engine.let_in_listed(&mut inner).await;
         });
     }
 
@@ -1661,7 +1691,7 @@ impl Engine {
             .ok_or_else(|| other("no device".into()))?;
         if !device.holds_identity() {
             return Err(other(
-                "only the device that set up encryption first can approve others".into(),
+                "this device does not hold the account's identity key: approve with another".into(),
             ));
         }
         let messages = self
@@ -1694,8 +1724,14 @@ impl Engine {
             .as_ref()
             .map(|v| v.conversations().map(conversation_for_web).collect())
             .unwrap_or_default();
+        // The identity key goes too, sealed to the new device's own key
+        // (`docs/wire.md` 3.2.1).
+        let identity = device
+            .seal_identity_for(&request)
+            .map_err(|e| other(core_err(e)))?;
         let handover = Handover {
             certificate: encode(&cert.to_bytes()),
+            identity: Some(encode(&identity)),
             verified,
             conversations,
         };
@@ -1706,6 +1742,10 @@ impl Engine {
             .await
             .map_err(|e| other(api_err(e)))?;
         let _ = self.api().e2ee_delete_approval(id).await;
+        // This device vouches for it: the next list it signs names it.
+        Self::note_approved(inner, &new);
+        self.write_record(inner, vec![Self::code_entry(&new)], false)
+            .await;
         inner.to_add.insert(new);
         Ok(())
     }
@@ -1724,72 +1764,6 @@ impl Engine {
                 w.e2ee.waiting_approvals = n;
                 Changes::topic(view::TOPIC)
             });
-        }
-    }
-
-    /// Add devices this one approved to its groups, once they published keys.
-    async fn add_approved(&self, inner: &mut Inner) {
-        if inner.to_add.is_empty() {
-            return;
-        }
-        let Ok(claim) = self.api().e2ee_claim(&inner.account).await else {
-            return;
-        };
-        let account = inner.account.clone();
-        let Some(device) = inner.device.as_mut() else {
-            return;
-        };
-        for item in claim.items {
-            if !inner.to_add.contains(&item.device_id) {
-                continue;
-            }
-            let Ok(package) = bytes(&item.key_package) else {
-                continue;
-            };
-            let mut all = true;
-            let phase1: Vec<GroupIdBytes> = device
-                .groups()
-                .into_iter()
-                .map(|(g, _)| g)
-                .filter(|g| !inner.chats.list.contains_key(&g.0))
-                .collect();
-            for group in phase1 {
-                let added = device.add_devices(&group, std::slice::from_ref(&package));
-                let commit = match added {
-                    Ok(commit) => commit,
-                    Err(e) => {
-                        log::warn!("e2ee: add a device: {e}");
-                        all = false;
-                        continue;
-                    }
-                };
-                let body = c::E2EECommitInputBody {
-                    epoch: commit.epoch as i64,
-                    commit: encode(&commit.commit),
-                    group_info: commit.group_info.as_deref().map(encode),
-                    welcomes: commit.welcome.as_deref().map(|w| {
-                        vec![c::E2EEWelcomeInput {
-                            account: account.clone(),
-                            device_id: item.device_id.clone(),
-                            welcome: encode(w),
-                        }]
-                    }),
-                };
-                let name = server_name(inner.vault.as_ref(), &group);
-                match self.api().e2ee_commit(&name, &body).await {
-                    Ok(_) => {
-                        let _ = device.confirm_commit(&group);
-                    }
-                    Err(e) => {
-                        let _ = device.discard_commit(&group);
-                        log::info!("e2ee: commit lost a race, trying again later: {e}");
-                        all = false;
-                    }
-                }
-            }
-            if all {
-                inner.to_add.remove(&item.device_id);
-            }
         }
     }
 
@@ -2355,6 +2329,11 @@ impl Engine {
             }
             // A group this device is not in (it left, or was removed).
             None if record.peer.is_empty() => return Err("not-in-group".into()),
+            // A passkey added this device: it waits for a member to let it
+            // in rather than replacing the group (`docs/wire.md` 7.4.5).
+            None if Self::waiting_to_be_let_in(inner, conversation) => {
+                return Err("waiting-let-in".into());
+            }
             // Someone started fresh: a new group replaces the old one.
             None => group_of(&self.new_group(inner, conversation, &record.peer).await?)?,
         };
@@ -2518,6 +2497,7 @@ impl Engine {
                 engine.error(&conversation, Some(e.to_string()));
                 return;
             }
+            engine.note_mark(&inner, &record.peer);
             // Every conversation with that person shows it.
             let all: Vec<Conversation> = inner
                 .vault
@@ -2563,6 +2543,8 @@ impl Engine {
                 engine.error(&conversation, Some(e.to_string()));
                 return;
             }
+            // A new identity is not verified: the record's mark goes.
+            engine.note_mark(&inner, &peer);
             engine.change(|w| {
                 for c in w.e2ee.conversations.values_mut().filter(|c| c.peer == peer) {
                     c.attention = None;
@@ -2619,6 +2601,9 @@ impl Engine {
         inner.waiting = None;
         inner.generation = published.generation;
         inner.device = Some(device);
+        // The backend dropped the old identity's passkey wraps and record.
+        inner.passkeys = passkey::Passkeys::default();
+        Self::note_added(inner, passkey_rules::AddedWith::First, None);
         self.publish_device(inner).await?;
         let records: Vec<Conversation> = inner
             .vault
@@ -2641,6 +2626,7 @@ impl Engine {
         let id = id.to_string();
         self.spawn(move |engine| async move {
             let mut inner = engine.shared.inner.lock().await;
+            Self::forget_approval(&inner, &id);
             if let Err(e) = engine.api().e2ee_delete_device(&id).await {
                 log::warn!("e2ee: remove a device: {e}");
             }
@@ -2791,6 +2777,9 @@ impl Engine {
             return WAITING_EVERY;
         }
         self.relay(&mut inner).await;
+        if inner.waiting.is_some() {
+            self.use_held_handoff(&mut inner).await;
+        }
         if let Some(waiting) = &inner.waiting {
             // The same request, so the code shown stays good.
             if waiting.posted.is_none_or(|at| at.elapsed() > REQUEST_AGAIN) {
@@ -2804,10 +2793,17 @@ impl Engine {
             .is_some_and(|d| d.certificate().is_some())
         {
             self.sync_groups(&mut inner).await;
-            self.add_approved(&mut inner).await;
             self.refresh_directory(&mut inner).await;
+            self.let_in_listed(&mut inner).await;
             self.add_pending(&mut inner, None).await;
             self.count_waiting(&inner).await;
+            if inner.device.as_ref().is_some_and(|d| d.holds_identity()) {
+                // Another device may have let a passkey add devices: the
+                // record then follows changes here.
+                self.refresh_wraps(&mut inner).await;
+                self.write_record_if_changed(&mut inner).await;
+            }
+            self.publish_let_in(&inner);
         }
         if inner.to_add.is_empty() {
             SYNC_EVERY
@@ -2964,7 +2960,7 @@ async fn run(weak: Weak<Shared>) {
 
 #[cfg(test)]
 mod tests {
-    /// `test-vectors/group-ids.json` of ircord/e2ee at 1c01f98 (the pinned core).
+    /// `test-vectors/group-ids.json` of ircord/e2ee at 37af0c4 (the pinned core).
     const GROUP_IDS: &str = include_str!("testdata/group-ids.json");
 
     #[test]

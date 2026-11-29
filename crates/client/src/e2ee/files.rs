@@ -96,7 +96,7 @@ mod tests {
             .collect()
     }
 
-    /// `test-vectors/files.json` of ircord/e2ee at 1c01f98 (the pinned core).
+    /// `test-vectors/files.json` of ircord/e2ee at 37af0c4 (the pinned core).
     const VECTORS: &str = include_str!("testdata/files.json");
 
     #[test]

@@ -16,7 +16,9 @@
 //!    certificate, its verified identities and its encrypted conversations
 //!    ([`Handover`]), sealed with AES-256-GCM under a key from the code.
 //! 3. The new device installs only a certificate that arrives sealed under
-//!    its code, so it never takes an identity key from the server.
+//!    its code, so it never takes an identity key from the server. From
+//!    version 3 of the core the answer also carries the identity key, sealed
+//!    to the new device's own key ([`Handover::identity`]).
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -142,6 +144,12 @@ pub struct ConversationRecord {
 pub struct Handover {
     /// The device certificate, standard base64.
     pub certificate: String,
+    /// The account's identity key, sealed to the new device's own key
+    /// (`docs/wire.md` 3.2.1, from version 3), standard base64: any approved
+    /// device can then approve another, sign the device list and let a
+    /// passkey add devices. Approvers of version 2 leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     /// Identities the approver verified.
     #[serde(default)]
     pub verified: Vec<Verified>,
@@ -185,6 +193,7 @@ mod tests {
     fn handover() -> Handover {
         Handover {
             certificate: "Y2VydA==".into(),
+            identity: None,
             verified: vec![Verified {
                 account: "bob".into(),
                 identity_key: "a2V5".into(),

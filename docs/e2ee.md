@@ -6,11 +6,12 @@ pinned by commit in `crates/client/Cargo.toml`; its
 [wire specification](https://github.com/ircord/e2ee/blob/main/docs/wire.md) is
 the reference for keys, certificates, MLS and the `+ircord/e2ee` tag.
 
-Version 1 of that specification leaves two things to clients: how a new
-device is approved, and how files are encrypted. This page writes down what
-the GPUI client does, so the web client can do the same and the two can
-approve each other's devices and open each other's files. Both belong in the
-core's specification once they have settled.
+Version 3 of that specification covers what earlier versions left to
+clients: how a new device is approved with a code (3.2.1), how files are
+encrypted (6.4), and how a passkey adds a device (section 12). This page
+writes down how the GPUI client does each, and what the specification still
+leaves to it, so the web client and this one approve each other's devices and
+open each other's files.
 
 Nothing here has had an outside review.
 
@@ -84,6 +85,13 @@ Each signed-in account has a folder under the app's settings folder,
   or sent, as plaintext records, and the encrypted conversations.
 - `pending.sealed`, once this account invited someone without keys to a
   group: who, by group (see "People without keys").
+- `notes.sealed`: what this device noted about the account's devices (see
+  "Adding a device with a passkey"): whether it checked a device list and
+  was named in it, devices it approved that no list names yet, how it was
+  added, the devices it knows of and the notices not dismissed, verification
+  marks the account record does not carry yet, and conversations it waits to
+  be let into. Notes of another device (from before starting fresh) are
+  ignored.
 
 Every frame of both files is XChaCha20-Poly1305 with a random nonce, under a
 32-byte key kept in the operating system's credential store (entry
@@ -122,14 +130,19 @@ person carries to the approving device by scanning or typing.
                        "peer": "bob", "on": true, "by": "alice", "at": 1795841882000}]}
    ```
 
-   and removes the request from `pending`.
+   and removes the request from `pending`. From version 3 the JSON also
+   carries `"identity"`: the account's identity key, sealed with HPKE to the
+   new device's own key (the core's `seal_identity_for`), so recording the
+   exchange and guessing the code later yields nothing.
 3. The new device opens only an answer sealed under its own code, installs
    the certificate only if it is signed by the identity key the directory
-   publishes for the account, pins the verified identities, keeps the
-   encrypted conversations (so the server cannot make one look unencrypted on
-   it), and publishes itself in the directory. The approver then adds it to
-   each of its groups with an ordinary commit and Welcome through the group
-   log (version 1 of the core refuses external commits).
+   publishes for the account, installs the identity key only if it opens
+   with its own key and is the key that signed the certificate, pins the
+   verified identities, keeps the encrypted conversations (so the server
+   cannot make one look unencrypted on it), and publishes itself in the
+   directory. It signs a device list that adds itself, and the account's
+   devices let it into each conversation (see "Letting devices in"); the
+   core refuses external commits.
 
 Both keys come from the code's ASCII digits:
 `k = HKDF-SHA256(salt = 32 zero bytes, ikm = code, info)`, 32 bytes, with info
@@ -140,9 +153,133 @@ cannot scan, so it takes the code typed; a known-answer test
 (`approval::tests::the_web_clients_messages_open`) pins it to bytes the web
 client's own code produced.
 
-In version 1 of the core only the device that holds the account's identity
-key can certify another, which is the device where encryption was first set
-up. Handing the identity key to approved devices needs a core change.
+Every approved device holds the identity key from version 3 of the core, so
+any of them can approve another, sign the device list and let a passkey add
+devices. A device approved by an older version does not hold it: it cannot
+approve, and a passkey the sign-in page asked can give it the key (the core's
+`unlock_with_handoff`). Any one compromised device can certify devices that
+everyone accepts; signing a device out does not take the key back.
+
+## Adding a device with a passkey
+
+A passkey the person turned on in the web client (Settings → Encryption
+there) can add a device with no other device at hand: the server keeps the
+identity key's seed sealed under that passkey's WebAuthn PRF output (a
+passkey wrap, wire section 12.2), which it cannot open. This app never seals
+a wrap: it reaches a passkey only through a page in the system browser, and
+a secret handed over from a page is not authenticated as to its sender
+(12.5), so a forged one would seal the identity key under a secret its
+sender knows. Settings → Encryption here lists the passkeys that can add
+devices (`GET /api/v1/e2ee/passkey-wraps`), turns one off
+(`DELETE /api/v1/e2ee/passkey-wraps/{id}`), and says to turn one on in the
+web client.
+
+A new device gets the passkey's secret from the browser, sealed to a
+one-time key of this app (the core's `HandoffKey`; the web client's
+`docs/desktop-sign-in.md`):
+
+- **Signing in.** Sign in with your browser sends `unlock`, the key's public
+  half, with the challenge. When one of the account's passkeys can add
+  devices the page offers to add the app too, and returns the sealed secret
+  beside the code. The app opens it once (`crate::browser_sign_in`) and holds
+  it in memory for at most 5 minutes (`e2ee::passkey::hold`), until the
+  engine starts and finds this device without the identity key.
+- **Signed in already.** A device waiting for approval shows **Use a
+  passkey** beside the code. It opens `/desktop/unlock?port=&unlock=` (and
+  `rp=` when the passkeys' relying-party ID is not the server's host), which
+  needs no session and returns only the sealed secret.
+
+The engine then (`engine/passkey.rs`):
+
+1. finds the credential the secret names among the passkeys that have a
+   wrap, and reads that passkey's wrap; a secret of another credential, a
+   forged one, or a wrap that does not open is refused with "That passkey
+   does not belong to this account's encryption keys" and installs nothing;
+2. opens the wrap with the core (`create_from_handoff`, or
+   `unlock_with_handoff` on the device waiting for a code), which checks the
+   wrap's account and that its key is the one the device pinned or, without
+   a pin, the one the directory publishes, and certifies the device;
+3. publishes the device, signs a device list that adds it, reads the
+   account record (`GET /api/v1/e2ee/record`), pins and marks the verified
+   identities in it and keeps its encrypted conversations, each waiting for
+   a member to let this device in, and notes in the record that a passkey
+   added it.
+
+Settings then says: "This device was added. Your encrypted chats will open
+here as your other devices, or the people you chat with, come online." A
+conversation it waits for shows "Waiting to be let in"; sending there does
+not start a new group for a week, and after ten minutes a direct chat offers
+**Start a new encrypted chat** instead (the other person's client may predate
+the rule).
+
+### The account record
+
+What a code approval hands over, for a device that has no approver (wire
+12.4): sealed under a key from the identity seed, so only devices holding the
+identity key read or write it, with a counter the core keeps and never
+lowers. A device that holds the identity key writes it once a passkey can add
+devices, whenever its verification marks or encrypted conversations changed
+(on the next sync) and when it approves a device. It merges its changes into
+the server's record and keeps fields it does not know; a 409 means another
+device wrote first, and it reads, merges and writes again. The merge is the
+web client's (`shared/e2ee/passkey.ts` there; `e2ee::passkey::merge_record`
+here):
+
+- `verified` per account takes the newest of the record's mark, the
+  record's removal and this device's change; a removed mark stays as a dated
+  removal in `unverified`, which older readers ignore, so another device's
+  older "verified" does not bring it back. Only the marks this device
+  changed count, kept in `notes.sealed` until a write carries them.
+- `conversations` are the code handover's entries, merged by `at`; one
+  turned off more than 30 days ago is dropped.
+- `devices` notes how each device of the account was added (`first`, `code`
+  or `passkey`, with the passkey's name), only for devices the directory
+  still has. Settings → Encryption shows it beside each device, on the
+  account's own devices only: the method is in no certificate, and other
+  people see only that a device was added.
+
+When the record no longer fits the core's 65,536 bytes, Settings says so.
+
+### The device list
+
+Several devices sign the account's device list now (wire 3.3). Signing
+records nothing: a device records a list only by checking the one the server
+kept, and after a 409 it reads the newest list, checks it, and signs the
+next counter on top. The list it signs follows the newest list it checked,
+never the server's directory alone (`e2ee::passkey::next_device_list`): a
+signed-out device keeps a valid certificate, so a server that lists it in
+the directory again must not get it signed back in. From the checked list it
+drops what the directory no longer has, and adds only itself when no list
+named it yet and devices it approved with a code in the last day. It signs
+nothing when it saw a list before and the server shows none (withheld), or
+when a list named it and the newest does not (it was signed out). A device
+from before these notes counts as having seen a list when its core recorded
+one.
+
+### Letting devices in
+
+When an account's newest checked list names a device a conversation lacks
+(wire 7.4.5), the account's own devices add it at once; the other person in
+a direct chat, or an admin in a group, after a minute. Another account's list
+is read again at most once a minute. A device that could not be added (no key
+package, a commit that lost) is tried again after ten minutes. This also adds
+devices approved with a code to chats carried over IRC, which earlier
+versions left out.
+
+### Devices this one did not add
+
+A device that finds a device of its account it did not add (after its first
+look, which only learns the devices there are) shows a notice on every page
+and in Settings → Encryption until dismissed, and raises one system
+notification: "A new device was added to your encrypted chats with the
+passkey “YubiKey”: …, …. Not you? Remove the device and the passkey, then
+start fresh." The passkey's name and the method come from the account record;
+the notice itself does not need it.
+
+When every wrap is gone and the account has no passkey left (the operator's
+password reset removes them all), Settings says once that the passkeys were
+removed, and to start fresh if someone else may have used them. Starting
+fresh removes the wraps and the record with the old identity on the server.
 
 ## Files
 
@@ -212,10 +349,10 @@ IRC network, and groups of up to 32 accounts. The engine's side of it is
   account and the directory says `elsewhere`, the device sets nothing up and
   Settings → Encryption says that encryption is set up on another IRCord
   server.
-- **Device list.** The device holding the identity key signs the list of
-  the account's approved devices (`PUT /api/v1/e2ee/device-list`) whenever
-  it changes; a device claimed for a chat but missing from its account's
-  newest list is left out.
+- **Device list.** A device holding the identity key signs the list of the
+  account's devices (`PUT /api/v1/e2ee/device-list`) whenever it changes
+  (see "The device list" above); a device claimed for a chat but missing
+  from its account's newest list is left out.
 - **This account's other devices.** Starting a direct chat or a group
   carried over IRC claims a key package for each of this account's other
   devices too (those its newest signed list names); the backend hands them the new chat's Welcome itself (its
@@ -223,11 +360,9 @@ IRC network, and groups of up to 32 accounts. The engine's side of it is
   account as sender, which a device accepts only for the person this
   account's chat lists). The device that started the
   chat gets one as well and drops it, since it is in the group already.
-- **Not yet.** A device approved later is added to the account's direct
-  chats on this server, not yet to chats carried over IRC. Rejoining after
-  losing step, letting someone who started fresh back into a group, and the
-  group's history lines in the timeline (they are in the group's panel) are
-  not done yet.
+- **Not yet.** Rejoining after losing step, letting someone who started
+  fresh back into a group, and the group's history lines in the timeline
+  (they are in the group's panel) are not done yet.
 
 ## People without keys: pending invitees
 
@@ -259,7 +394,9 @@ The web client keeps the same behaviour and wording.
 ## Testing
 
 - `cargo test -p ircord-client e2ee`: two and three devices against the
-  fake backend in `crates/client/src/testing/e2ee.rs`.
+  fake backend in `crates/client/src/testing/e2ee.rs`, including a second
+  device added with a passkey while the first one is stopped, and the rules
+  of `e2ee::passkey` on their own.
 - `cargo test -p ircord-app --test ui encryption`: the views, with a peer.
 - `IRCORD_IT_E2EE=1 cargo xtask integration`: two accounts against the real
   backend with encryption on and Ergo as its associated server, and two
@@ -267,6 +404,9 @@ The web client keeps the same behaviour and wording.
   direct chats across the servers from either side, a group with members on
   both, a member removed, and no plaintext on either server; and one
   account on two devices, whose second device reads and sends in a direct
-  chat across the servers and a group that the first one started.
+  chat across the servers and a group that the first one started; and a
+  passkey (registered with a software authenticator) that adds a device
+  while the account's first device is stopped, which the other person on the
+  other server lets in.
 - `CAPTURE_ONLY=e2ee cargo xtask capture`: screenshots of set-up, starting,
   the lock and panel, and approving a second device.
