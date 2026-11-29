@@ -6,7 +6,8 @@
 //! a confirmation that says what follows. There is no recovery key: the page
 //! says so.
 //!
-//! A passkey the person turned on in the web client can add a device here
+//! A passkey the person turned on (here or in the web client) can add a
+//! device here
 //! instead of a code (ircord/issues#236): a new device offers **Use a
 //! passkey**, which opens the server's `/desktop/unlock` page in the browser
 //! for the prompt. A device that holds the identity key lists every passkey
@@ -76,7 +77,8 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
         return div().into_any_element();
     };
     if let Some(engine) = engine(&ctx.session, cx) {
-        engine.poke();
+        // Also syncs: the passkeys below are read while they show.
+        engine.want_passkeys();
     }
     let w = client.read();
     let offered = w.capabilities.encryption.is_some();
@@ -899,20 +901,26 @@ fn end_wait(key: EntityId, ticket: u64, cx: &mut App) {
 }
 
 /// Stop the browser wait of `session`; its loopback listener goes with it.
-fn stop_wait(session: &Entity<Session>, cx: &mut App) {
-    if let Some((_, wait)) = cx
+/// Whether there was one still waiting.
+fn stop_wait(session: &Entity<Session>, cx: &mut App) -> bool {
+    match cx
         .default_global::<UnlockWaits>()
         .0
         .remove(&session.entity_id())
     {
-        wait.abort();
+        Some((_, wait)) => {
+            let waiting = !wait.is_finished();
+            wait.abort();
+            waiting
+        }
+        None => false,
     }
 }
 
 /// Stop waiting for the browser: the person closed the page, or changed
 /// their mind. The loopback listener goes with the wait.
 fn cancel_passkey(session: &Entity<Session>, cx: &mut App) {
-    stop_wait(session, cx);
+    let _ = stop_wait(session, cx);
     if let Some(engine) = engine(session, cx) {
         engine.unlock_failed(None);
     }
@@ -934,7 +942,10 @@ fn passkeys_block(
         .flex()
         .flex_col()
         .gap_1();
-    let busy = matches!(passkeys.turning_on, TurningOn::Busy { .. });
+    let busy = matches!(
+        passkeys.turning_on,
+        TurningOn::Busy { .. } | TurningOn::Storing { .. }
+    );
     for p in &passkeys.rows {
         let label = t!("encryption-passkey-switch", name = p.name.clone());
         let status = if p.on {
@@ -988,7 +999,18 @@ fn passkeys_block(
                 .child(t!("encryption-passkey-trade")),
         )
         .child(list)
-        .when(passkeys.rows.is_empty(), |d| {
+        .when(!passkeys.usable, |d| {
+            d.child(
+                div()
+                    .id("encryption-passkey-off-here")
+                    .test_support()
+                    .role(Role::Note)
+                    .text_sm()
+                    .text_color(theme.muted)
+                    .child(t!("encryption-passkey-off-here")),
+            )
+        })
+        .when(passkeys.none_yet(), |d| {
             d.child(
                 div()
                     .id("encryption-passkey-none")
@@ -1011,7 +1033,7 @@ fn passkeys_block(
                 ),
             )
         })
-        .when(!passkeys.rows.is_empty(), |d| {
+        .when(passkeys.usable && !passkeys.rows.is_empty(), |d| {
             d.child(
                 div()
                     .id("encryption-passkey-browser")
@@ -1039,6 +1061,9 @@ fn passkeys_block(
 /// The account's passkeys as the switches show them.
 struct PasskeyRows {
     rows: Vec<PasskeyRow>,
+    /// The account's passkeys were read (not only those that can add
+    /// devices).
+    read: bool,
     /// The server has passkeys turned on (a relying-party ID).
     usable: bool,
     turning_on: TurningOn,
@@ -1081,9 +1106,15 @@ impl PasskeyRows {
         }
         Self {
             rows,
+            read: all.is_some(),
             usable,
             turning_on,
         }
+    }
+
+    /// The account has no passkey, as read, on a server that has passkeys.
+    fn none_yet(&self) -> bool {
+        self.read && self.usable && self.rows.is_empty()
     }
 
     fn name(&self, id: &str) -> String {
@@ -1109,6 +1140,12 @@ fn turn_on_outcome(
             Role::Status,
             true,
         ),
+        TurningOn::Storing { passkey } => (
+            t!("encryption-passkey-storing", name = passkeys.name(passkey)),
+            theme.muted,
+            Role::Status,
+            false,
+        ),
         TurningOn::Done { passkey } => (
             t!(
                 "encryption-passkey-turned-on",
@@ -1121,6 +1158,7 @@ fn turn_on_outcome(
         TurningOn::Failed { failure, .. } => (
             match failure {
                 TurnOnFailure::NeedsKey => t!("encryption-passkey-needs-key").to_string(),
+                TurnOnFailure::Gone => t!("encryption-passkey-gone").to_string(),
                 TurnOnFailure::NotFromPage => t!("encryption-passkey-not-from-page").to_string(),
                 TurnOnFailure::WhichPasskey => t!("encryption-passkey-which").to_string(),
                 TurnOnFailure::CheckFailed => t!("encryption-passkey-check-failed").to_string(),
@@ -1133,7 +1171,8 @@ fn turn_on_outcome(
             false,
         ),
     };
-    let session = session.clone();
+    let storing = matches!(passkeys.turning_on, TurningOn::Storing { .. });
+    let (session, cancel) = (session.clone(), session.clone());
     Some(
         div()
             .flex()
@@ -1150,20 +1189,25 @@ fn turn_on_outcome(
                     .text_color(color)
                     .child(text),
             )
-            .child(if busy {
-                Button::new("encryption-passkey-turn-on-cancel")
-                    .small()
-                    .label(t!("encryption-passkey-cancel"))
-                    .on_click(move |_, _, cx| cancel_turn_on(&session, cx))
-            } else {
-                Button::new("encryption-passkey-turn-on-ok")
-                    .small()
-                    .label(t!("encryption-passkey-ok"))
-                    .on_click(move |_, _, cx| {
-                        if let Some(engine) = engine(&session, cx) {
-                            engine.dismiss_turn_on();
-                        }
-                    })
+            .when(busy, |row| {
+                row.child(
+                    Button::new("encryption-passkey-turn-on-cancel")
+                        .small()
+                        .label(t!("encryption-passkey-cancel"))
+                        .on_click(move |_, _, cx| cancel_turn_on(&cancel, cx)),
+                )
+            })
+            .when(!busy && !storing, |row| {
+                row.child(
+                    Button::new("encryption-passkey-turn-on-ok")
+                        .small()
+                        .label(t!("encryption-passkey-ok"))
+                        .on_click(move |_, _, cx| {
+                            if let Some(engine) = engine(&session, cx) {
+                                engine.dismiss_turn_on();
+                            }
+                        }),
+                )
             }),
     )
 }
@@ -1258,11 +1302,9 @@ fn turn_on(session: &Entity<Session>, passkey: &str, cx: &mut App) {
             Ok(Err(BrowserSignInError::Unlock(_))) => {
                 engine.turn_on_failed(&passkey, Some(TurnOnFailure::NotFromPage))
             }
-            Ok(Err(BrowserSignInError::Api(ApiError::Http { status: 404, .. }))) => engine
-                .turn_on_failed(
-                    &passkey,
-                    Some(TurnOnFailure::Other(t!("encryption-passkey-gone").into())),
-                ),
+            Ok(Err(BrowserSignInError::Api(ApiError::Http { status: 404, .. }))) => {
+                engine.turn_on_failed(&passkey, Some(TurnOnFailure::Gone))
+            }
             Ok(Err(e)) => {
                 engine.turn_on_failed(&passkey, Some(TurnOnFailure::Other(e.to_string())))
             }
@@ -1273,7 +1315,9 @@ fn turn_on(session: &Entity<Session>, passkey: &str, cx: &mut App) {
     .detach();
 }
 
-/// Stop waiting for the browser to turn a passkey on.
+/// Stop waiting for the browser to turn a passkey on. Once the browser has
+/// come back there is no wait left to stop, and nothing changes: the wrap is
+/// being stored.
 fn cancel_turn_on(session: &Entity<Session>, cx: &mut App) {
     let passkey = session
         .read(cx)
@@ -1282,7 +1326,9 @@ fn cancel_turn_on(session: &Entity<Session>, cx: &mut App) {
             TurningOn::Busy { passkey } => Some(passkey.clone()),
             _ => None,
         });
-    stop_wait(session, cx);
+    if !stop_wait(session, cx) {
+        return;
+    }
     if let (Some(engine), Some(passkey)) = (engine(session, cx), passkey) {
         engine.turn_on_failed(&passkey, None);
     }

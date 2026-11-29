@@ -200,13 +200,16 @@ hand-off that carries a secret from the server (12.5.1; the web client's
    or of another passkey is refused ("did not come from the page IRCord
    opened").
 5. The engine (`Engine::turn_on_passkey`) checks that this device holds the
-   identity key, seals the wrap (`seal_passkey_wrap_from_handoff`), stores it
+   account's current identity key, seals the wrap (`seal_passkey_wrap_from_handoff`), stores it
    for the current identity generation
    (`PUT /api/v1/e2ee/passkey-wraps/{id}`), and reads the wraps list back:
    when the server names another credential for that passkey, the wrap
    could never be opened by its prompt, so it is removed again ("could not
    tell which passkey you used"), as the web client does. Then it writes the
-   account record.
+   account record, and again on a later sync when that write fails: a
+   device that joins with the passkey learns the chats from it. A device
+   whose identity is no longer the account's (someone started fresh
+   elsewhere) seals nothing.
 
 A passkey that gives no PRF output, or a browser signed in to another
 account, stops on the page; the app waits until Cancel or 5 minutes. What

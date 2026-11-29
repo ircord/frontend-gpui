@@ -54,7 +54,13 @@ pub(super) struct Passkeys {
     pub fresh: BTreeSet<String>,
     /// When the passkeys that can add devices were last read.
     pub wraps_read: Option<Instant>,
+    /// When all the account's passkeys were last read.
+    pub all_read: Option<Instant>,
 }
+
+/// How often a device holding the identity key reads all the account's
+/// passkeys while Settings does not ask for them.
+const ALL_PASSKEYS_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -176,13 +182,27 @@ impl Engine {
         };
         let mut vanished = false;
         // A device holding the identity key can turn any of the account's
-        // passkeys on, so it reads them all.
+        // passkeys on, so it reads them all: when Settings shows them, when
+        // the passkeys that can add devices changed, and now and then.
         let holds = inner.device.as_ref().is_some_and(|d| d.holds_identity());
-        let all = if holds {
+        let ids = |l: &c::E2EEWrappedPasskeys| -> Vec<String> {
+            l.passkeys.iter().map(|p| p.passkey_id.clone()).collect()
+        };
+        let changed = inner.passkeys.wraps.as_ref().map(ids) != Some(ids(&list));
+        let since = inner.passkeys.all_read.map(|at| at.elapsed());
+        // Settings asks on every frame it draws: once in a few seconds is
+        // enough.
+        let wanted = self.shared.passkeys_wanted.swap(false, Ordering::SeqCst)
+            && since.is_none_or(|s| s >= std::time::Duration::from_secs(2));
+        let due = since.is_none_or(|s| s >= ALL_PASSKEYS_EVERY);
+        let all = if holds && (wanted || changed || due) {
+            inner.passkeys.all_read = Some(Instant::now());
             match self.api().passkeys().await {
                 Ok(p) => Some(p.passkeys),
                 Err(e) => {
                     log::debug!("e2ee: list passkeys: {e}");
+                    // Tried again on the next sync.
+                    inner.passkeys.all_read = None;
                     None
                 }
             }
@@ -279,6 +299,13 @@ impl Engine {
 
     // ---- Turning a passkey on from this device ----
 
+    /// Settings is showing the account's passkeys: read them again on the
+    /// next sync, which this asks for.
+    pub fn want_passkeys(&self) {
+        self.shared.passkeys_wanted.store(true, Ordering::SeqCst);
+        self.poke();
+    }
+
     /// The browser page for turning `passkey` on is open.
     pub fn turn_on_started(&self, passkey: &str) {
         let passkey = passkey.to_string();
@@ -308,7 +335,13 @@ impl Engine {
     /// not, as the web client does), then write the account record.
     pub fn turn_on_passkey(&self, result: TurnOnResult) {
         let passkey = result.passkey.clone();
-        self.turn_on_started(&passkey);
+        {
+            let passkey = passkey.clone();
+            self.change(|w| {
+                w.e2ee.turning_on = TurningOn::Storing { passkey };
+                Changes::topic(view::TOPIC)
+            });
+        }
         self.spawn(move |engine| async move {
             let mut inner = engine.shared.inner.lock().await;
             let outcome = engine.turn_on_now(&mut inner, &result).await;
@@ -332,15 +365,24 @@ impl Engine {
         result: &TurnOnResult,
     ) -> Result<(), TurnOnFailure> {
         let other = |e: String| TurnOnFailure::Other(e);
-        let Some(device) = inner.device.as_ref().filter(|d| d.holds_identity()) else {
+        let Some((device, key)) = inner
+            .device
+            .as_ref()
+            .filter(|d| d.holds_identity())
+            .and_then(|d| Some((d, d.identity_key()?)))
+        else {
             return Err(TurnOnFailure::NeedsKey);
         };
+        // The identity this device holds must be the account's current one:
+        // after a fresh start elsewhere, a wrap of the old one would open for
+        // no new device.
         let generation = self
             .api()
             .e2ee_directory()
             .await
             .map_err(|e| other(api_err(e)))?
             .identity
+            .filter(|i| key32(&i.identity_key).is_ok_and(|k| k == key))
             .map(|i| i.generation)
             .ok_or(TurnOnFailure::NeedsKey)?;
         let wrap = device
@@ -375,8 +417,11 @@ impl Engine {
             return Err(TurnOnFailure::WhichPasskey);
         }
         self.refresh_wraps(inner).await;
-        self.shared.record_dirty.store(false, Ordering::SeqCst);
-        self.write_record(inner, Vec::new()).await;
+        // A device that joins with this passkey learns the chats from the
+        // record: one that could not be written now is tried on a later sync.
+        if !self.write_record(inner, Vec::new()).await {
+            self.shared.record_dirty.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -612,7 +657,9 @@ impl Engine {
         for r in &records {
             self.publish_conversation(inner, r);
         }
-        self.write_record(inner, Vec::new()).await;
+        if !self.write_record(inner, Vec::new()).await {
+            self.shared.record_dirty.store(true, Ordering::SeqCst);
+        }
         Self::with_notes(inner, |n| n.unlock_pending = false);
         Ok(())
     }
@@ -801,23 +848,40 @@ impl Engine {
     /// devices: merge this device's changes into the server's record and
     /// write it with the next counter; when another device wrote first, read,
     /// merge and write again. `devices` are entries to add.
-    pub(super) async fn write_record(&self, inner: &mut Inner, devices: Vec<RecordDevice>) {
-        if !inner.device.as_ref().is_some_and(|d| d.holds_identity()) {
-            return;
-        }
+    ///
+    /// Returns `false` when the write failed in a way a later try can fix
+    /// (the server did not answer, or others kept writing first), so the
+    /// caller tries again on a later sync; `true` when the record is written,
+    /// unchanged, or not this device's to write.
+    pub(super) async fn write_record(&self, inner: &mut Inner, devices: Vec<RecordDevice>) -> bool {
+        let Some(key) = inner
+            .device
+            .as_ref()
+            .filter(|d| d.holds_identity())
+            .and_then(|d| d.identity_key())
+        else {
+            return true;
+        };
         let has_wraps = inner
             .passkeys
             .wraps
             .as_ref()
             .is_some_and(|w| !w.passkeys.is_empty());
         if !has_wraps {
-            return;
+            return true;
         }
         let Ok(directory) = self.api().e2ee_directory().await else {
-            return;
+            return false;
         };
-        let Some(generation) = directory.identity.as_ref().map(|i| i.generation) else {
-            return;
+        // Someone started fresh elsewhere: this device's identity is not the
+        // account's any more, and a record it sealed would open for nobody.
+        let Some(generation) = directory
+            .identity
+            .as_ref()
+            .filter(|i| key32(&i.identity_key).is_ok_and(|k| k == key))
+            .map(|i| i.generation)
+        else {
+            return true;
         };
         let current: Vec<String> = directory
             .devices
@@ -827,8 +891,11 @@ impl Engine {
         let notes = Self::notes(inner);
         let marks = notes.marks.clone();
         for _ in 0..3 {
-            let Some(server) = self.read_record(inner).await else {
-                return;
+            let server = match self.fetch_record(inner).await {
+                RecordRead::Opened(record) => record,
+                // One that does not open stays; another device rewrites it.
+                RecordRead::Refused => return true,
+                RecordRead::Failed => return false,
             };
             let fresh = server.is_empty();
             let mut extra = devices.clone();
@@ -868,7 +935,7 @@ impl Engine {
             );
             if !fresh && merged == server {
                 self.clear_marks(inner, &marks);
-                return;
+                return true;
             }
             let json = Value::Object(merged).to_string();
             let too_large = json.len() > rules::RECORD_MAX_BYTES;
@@ -881,20 +948,20 @@ impl Engine {
             });
             if too_large {
                 log::warn!("e2ee: the account record is too large to write");
-                return;
+                return true;
             }
             let Some(device) = inner.device.as_ref() else {
-                return;
+                return true;
             };
             let sealed = match device.seal_account_record(&json) {
                 Ok(s) => s,
                 Err(e) => {
                     log::warn!("e2ee: seal the account record: {e}");
-                    return;
+                    return true;
                 }
             };
             let Some(counter) = rules::encoded_counter(&sealed) else {
-                return;
+                return true;
             };
             match self
                 .api()
@@ -911,15 +978,16 @@ impl Engine {
                     }
                     self.clear_marks(inner, &marks);
                     self.publish_added(inner);
-                    return;
+                    return true;
                 }
                 Err(ApiError::Http { status: 409, .. }) => continue,
                 Err(e) => {
                     log::info!("e2ee: write the account record: {e}");
-                    return;
+                    return false;
                 }
             }
         }
+        false
     }
 
     /// All of this device's verification marks, for a record that does not
@@ -1006,8 +1074,12 @@ impl Engine {
             .wraps
             .as_ref()
             .is_some_and(|w| !w.passkeys.is_empty());
-        if has_wraps && self.shared.record_dirty.swap(false, Ordering::SeqCst) {
-            self.write_record(inner, Vec::new()).await;
+        if has_wraps
+            && self.shared.record_dirty.swap(false, Ordering::SeqCst)
+            && !self.write_record(inner, Vec::new()).await
+        {
+            // Tried again on the next sync.
+            self.shared.record_dirty.store(true, Ordering::SeqCst);
         }
     }
 

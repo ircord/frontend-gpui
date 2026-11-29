@@ -46,6 +46,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ServerAddress;
 use crate::api::{Api, ApiError};
 use crate::e2ee::core::{AuthenticatedUnlock, HandoffKey, PasskeyUnlock};
+use zeroize::Zeroizing;
 
 /// Where the browser page lives on the server.
 pub const PAGE: &str = "/desktop/sign-in";
@@ -270,7 +271,8 @@ pub struct BrowserTurnOn {
     page: url::Url,
     key: HandoffKey,
     passkey: String,
-    secret: Vec<u8>,
+    /// Wiped when this goes.
+    secret: Zeroizing<Vec<u8>>,
     credential: Vec<u8>,
 }
 
@@ -287,8 +289,17 @@ impl BrowserTurnOn {
     /// Ask the server for a hand-off for `passkey`, make the one-time key
     /// and start listening.
     pub async fn start(api: &Api, passkey: &str) -> Result<Self, BrowserSignInError> {
-        let handoff = api.e2ee_passkey_handoff(passkey).await?;
-        let secret = crate::api::e2ee::bytes(&handoff.secret)?;
+        let mut handoff = api.e2ee_passkey_handoff(passkey).await?;
+        let encoded = Zeroizing::new(std::mem::take(&mut handoff.secret));
+        let secret = Zeroizing::new(crate::api::e2ee::bytes(&encoded)?);
+        drop(encoded);
+        // The switch the person used names the passkey: a hand-off for
+        // another one would turn that one on instead.
+        if handoff.passkey_id != passkey {
+            return Err(
+                ApiError::Decode("the server's hand-off is for another passkey".into()).into(),
+            );
+        }
         // base64url, as `allowCredentials` lists it.
         let credential = crate::e2ee::from_b64url(handoff.credential_id.trim_end_matches('='))
             .map_err(ApiError::Decode)?;
@@ -299,12 +310,12 @@ impl BrowserTurnOn {
             .append_pair("port", &port.to_string())
             .append_pair("unlock", &URL_SAFE_NO_PAD.encode(key.public_key()))
             .append_pair("handoff", &handoff.id)
-            .append_pair("passkey", &handoff.passkey_id);
+            .append_pair("passkey", passkey);
         Ok(Self {
             listener,
             page,
             key,
-            passkey: handoff.passkey_id,
+            passkey: passkey.to_string(),
             secret,
             credential,
         })
@@ -843,6 +854,28 @@ mod tests {
             rt.block_on(waiting).unwrap(),
             Err(BrowserSignInError::Unlock(_))
         ));
+    }
+
+    #[test]
+    fn a_hand_off_for_another_passkey_than_the_one_chosen_is_refused() {
+        let rt = runtime().unwrap();
+        let server = CannedServer::start(&rt);
+        server.route_reply(
+            "POST",
+            "/api/v1/e2ee/passkey-handoffs",
+            Reply::json(
+                200,
+                json!({"id": "h".repeat(22), "passkeyId": "pk2", "secret": crate::api::e2ee::encode(&[1; 32]),
+                    "credentialId": crate::e2ee::b64url(b"other"), "expiresAt": "2026-11-29T10:05:00Z"}),
+            ),
+        );
+        let api = Api::new(server.address());
+        let result = rt.block_on(BrowserTurnOn::start(&api, "pk1"));
+        assert!(
+            matches!(result, Err(BrowserSignInError::Api(ApiError::Decode(_)))),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[test]

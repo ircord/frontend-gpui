@@ -1281,7 +1281,8 @@ fn a_passkey_turned_on_in_this_app_adds_a_device() {
             std::time::Instant::now() < deadline,
             "the app lists the passkey"
         );
-        app.engine.poke();
+        // As Settings asks while it shows the passkeys.
+        app.engine.want_passkeys();
         std::thread::sleep(Duration::from_millis(300));
     }
 

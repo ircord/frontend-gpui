@@ -1819,7 +1819,8 @@ fn a_passkey_turned_on_here_adds_a_device_while_no_other_device_runs() {
         {
             break;
         }
-        phone.engine.poke();
+        // As Settings asks while it shows them.
+        phone.engine.want_passkeys();
         std::thread::sleep(Duration::from_millis(50));
     }
     {
@@ -2002,6 +2003,88 @@ fn a_passkey_turned_on_here_adds_a_device_while_no_other_device_runs() {
         "bob let the laptop in"
     );
     assert!(backend.plaintext().is_empty(), "{:?}", backend.plaintext());
+}
+
+/// What a turn-on page returned, opened with its secret: the hand-off
+/// itself is the browser test's business.
+fn turn_on_result(
+    passkey: &str,
+    credential: &[u8],
+    prf: &[u8; 32],
+) -> crate::browser_sign_in::TurnOnResult {
+    let key = super::core::HandoffKey::generate().unwrap();
+    let secret = [8u8; 32];
+    let sealed =
+        super::core::seal_handoff_with_secret(&key.public_key(), credential, prf, &secret).unwrap();
+    crate::browser_sign_in::TurnOnResult {
+        passkey: passkey.into(),
+        unlock: key.open_with_secret(&sealed, &secret, credential).unwrap(),
+    }
+}
+
+/// The record cannot be written right after a passkey is turned on (the
+/// server does not answer a read): it is written on a later sync, so a
+/// device that joins with the passkey still learns the chats.
+#[test]
+fn a_record_that_fails_right_after_turning_a_passkey_on_is_written_later() {
+    use crate::store::e2ee::TurningOn;
+    let rt = runtime().unwrap();
+    let backend = E2eeBackend::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let phone = person(
+        &rt,
+        &backend,
+        "alice",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        da.path(),
+        &VaultKey::random(),
+    );
+    let bob = person(
+        &rt,
+        &backend,
+        "bob",
+        "dm-alice",
+        "m-alice",
+        "alice",
+        db.path(),
+        &VaultKey::random(),
+    );
+    ready(&phone);
+    ready(&bob);
+    phone.engine.start_chat("dm-bob");
+    wait_until(&bob.client, WAIT, "bob's side on", |w| {
+        w.e2ee.is_on("dm-alice")
+    });
+    let credential = b"yubikey-credential".as_slice();
+    backend.add_passkey("alice", "pk1", "YubiKey", credential);
+    backend.fail_record_reads("alice", 1);
+    phone
+        .engine
+        .turn_on_passkey(turn_on_result("pk1", credential, &[42; 32]));
+    wait_until(&phone.client, WAIT, "the passkey turned on", |w| {
+        w.e2ee.turning_on
+            == TurningOn::Done {
+                passkey: "pk1".into(),
+            }
+    });
+    assert!(backend.wrap("alice", "pk1").is_some());
+    assert!(
+        backend.record_counter("alice").is_none(),
+        "the first write failed"
+    );
+    for _ in 0..200 {
+        if backend.record_counter("alice").is_some() {
+            break;
+        }
+        phone.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        backend.record_counter("alice").is_some(),
+        "the record is written on a later sync"
+    );
 }
 
 /// A hostile server labels a signed-out device's key package, and then

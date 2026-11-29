@@ -153,6 +153,9 @@ struct Shared {
     /// Marks or encrypted conversations changed: the account record is
     /// written on the next sync.
     record_dirty: AtomicBool,
+    /// Settings shows the account's passkeys: read them on the next sync
+    /// ([`Engine::want_passkeys`]).
+    passkeys_wanted: AtomicBool,
     /// Milliseconds the clock the core is told runs ahead: zero, but a test
     /// engine moves it on ([`Engine::hurry_let_in`]).
     skew_ms: std::sync::atomic::AtomicU64,
@@ -491,6 +494,7 @@ impl Engine {
                 waking: AtomicBool::new(false),
                 queue,
                 record_dirty: AtomicBool::new(false),
+                passkeys_wanted: AtomicBool::new(false),
                 skew_ms: std::sync::atomic::AtomicU64::new(0),
                 hurry: AtomicBool::new(false),
             }),
@@ -1866,7 +1870,10 @@ impl Engine {
         let _ = self.api().e2ee_delete_approval(id).await;
         // No notice for a device this one approved.
         Self::note_known(inner, &new);
-        self.write_record(inner, vec![Self::code_entry(&new)]).await;
+        if !self.write_record(inner, vec![Self::code_entry(&new)]).await {
+            // Tried again on a later sync; this device's own entry goes with it.
+            self.shared.record_dirty.store(true, Ordering::SeqCst);
+        }
         inner.to_add.insert(new);
         Ok(())
     }
@@ -2854,7 +2861,7 @@ impl Engine {
         self.relay(&mut inner).await;
         if inner.waiting.is_some() {
             self.use_held_handoff(&mut inner).await;
-            // A passkey turned on in the web client meanwhile is offered here.
+            // A passkey turned on on another device meanwhile is offered here.
             if inner
                 .passkeys
                 .wraps_read

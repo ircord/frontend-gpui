@@ -99,9 +99,11 @@ pub struct AccountPasskey {
 pub enum TurningOn {
     #[default]
     Idle,
-    /// The browser page is open for this passkey, or its wrap is being
-    /// stored.
+    /// The browser page is open for this passkey.
     Busy { passkey: String },
+    /// The browser came back: the wrap is being sealed and stored. Too late
+    /// to cancel.
+    Storing { passkey: String },
     /// It can add devices now.
     Done { passkey: String },
     Failed {
@@ -113,8 +115,11 @@ pub enum TurningOn {
 /// Why a passkey could not be turned on here.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnOnFailure {
-    /// This device does not hold the identity key.
+    /// This device does not hold the account's current identity key.
     NeedsKey,
+    /// The server has no hand-off for that passkey: it was removed, or the
+    /// server cannot turn passkeys on from an app.
+    Gone,
     /// The browser's answer did not carry this hand-off's secret for that
     /// passkey: not from the page this app opened.
     NotFromPage,

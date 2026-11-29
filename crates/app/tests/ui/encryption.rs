@@ -1137,7 +1137,6 @@ fn turning_on(f: &Fixture, cx: &mut TestAppContext) -> ircord_client::store::e2e
 fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
     use ircord_client::store::e2ee::TurningOn;
     let backend = E2eeBackend::new();
-    backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
     let shared = backend.clone();
     let f = open_with(cx, true, move |server| {
         shared.serve(server, "me", "d-bob", "m-bob", "bob");
@@ -1147,16 +1146,25 @@ fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
         f.session.read(cx).client().is_some_and(|c| {
             let w = c.read();
             w.e2ee.device == DeviceState::Ready { approver: true }
-                && w.e2ee
-                    .account_passkeys
-                    .as_ref()
-                    .is_some_and(|p| p.len() == 1)
+                && w.e2ee.account_passkeys.is_some()
                 && w.e2ee.passkey_rp.is_some()
         })
     });
     let session = f.session.clone();
     cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
     draw(&f, cx);
+    // No passkey yet: where to add one.
+    assert!(present(&f, cx, "encryption-passkey-none"));
+    assert!(!present(&f, cx, "encryption-passkey-browser"));
+    // One added in the browser shows while Settings is open.
+    backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
+    for _ in 0..200 {
+        draw(&f, cx);
+        if present(&f, cx, "encryption-passkey-pk1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(label(&f, cx, "encryption-passkey-pk1"), "“YubiKey”");
     assert!(present(&f, cx, "encryption-passkey-switch-pk1"));
     assert!(present(&f, cx, "encryption-passkey-browser"));
@@ -1196,7 +1204,9 @@ fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
     assert!(!listening, "the app still listens for the browser");
 
     // Again, and the page comes back with the passkey's output and the
-    // secret the server gave it for an assertion of that passkey.
+    // secret the server gave it for an assertion of that passkey. While the
+    // wrap is stored it is too late to cancel.
+    backend.slow_wrap_puts("me", Duration::from_millis(1500));
     click(&f, cx, "encryption-passkey-switch-pk1");
     click(&f, cx, "ok");
     let page = opened_page(cx, "/desktop/unlock?", Some(&first));
@@ -1207,6 +1217,19 @@ fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
         .join()
         .unwrap();
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    wait(cx, "the wrap being stored", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| matches!(c.read().e2ee.turning_on, TurningOn::Storing { .. }))
+    });
+    draw(&f, cx);
+    assert_eq!(
+        label(&f, cx, "encryption-passkey-turn-on-outcome"),
+        "Turning on “YubiKey”…"
+    );
+    assert!(!present(&f, cx, "encryption-passkey-turn-on-cancel"));
+    assert!(!present(&f, cx, "encryption-passkey-turn-on-ok"));
     wait(cx, "the passkey turned on", |cx| {
         f.session.read(cx).client().is_some_and(|c| {
             let w = c.read();
