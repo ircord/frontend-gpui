@@ -129,6 +129,9 @@ struct State {
     candidates: HashMap<String, Vec<(i64, String, String, i64)>>,
     /// group chat name → (its channel's conversation ID, accounts in it).
     channels: HashMap<String, (String, BTreeSet<String>)>,
+    /// Accounts whose directory answers only after this long, as when
+    /// their IRCord server is asked over IRC.
+    slow: HashMap<String, std::time::Duration>,
 }
 
 /// See the module docs.
@@ -200,6 +203,16 @@ fn segment(r: &Recorded, i: usize) -> String {
 impl E2eeBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// From now on looking up `account`'s keys takes `delay`, as asking
+    /// their IRCord server over IRC does.
+    pub fn slow_directory(&self, account: &str, delay: std::time::Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .slow
+            .insert(account.to_string(), delay);
     }
 
     /// From now on `account`'s keys are "on another IRCord server": its
@@ -404,7 +417,18 @@ impl E2eeBackend {
         route("PUT", "/api/v1/e2ee/devices/*", put_device);
         route("DELETE", "/api/v1/e2ee/devices/*", delete_device);
         route("POST", "/api/v1/e2ee/devices/*/key-packages", add_packages);
-        route("GET", "/api/v1/e2ee/accounts/*", peer_directory);
+        {
+            // The delay is waited out without holding the state.
+            let state = self.state.clone();
+            let me = me.clone();
+            server.route_fn("GET", "/api/v1/e2ee/accounts/*", move |r| {
+                let delay = state.lock().unwrap().slow.get(&segment(r, 4)).copied();
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                }
+                peer_directory(&mut state.lock().unwrap(), &me, r)
+            });
+        }
         route("POST", "/api/v1/e2ee/accounts/*/key-packages/claim", claim);
         route("POST", "/api/v1/e2ee/groups", create_group);
         route("GET", "/api/v1/e2ee/groups/*", get_group);

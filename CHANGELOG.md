@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Experimental: New encrypted group now waits until the group has started, which can take half a minute while other IRCord servers are asked who has encryption set up, then opens it, selected among its server's channels in the sidebar, as the web client does. Before, the dialog closed at once and the group appeared later without being opened, out of sight when another server was showing; a group that could not start says why in the dialog.
+- Experimental: New encrypted group now waits until the group has started, which can take a while when other IRCord servers are asked who has encryption set up, then opens it, selected among its server's channels in the sidebar, as the web client does. Before, the dialog closed at once and the group appeared later without being opened, out of sight when another server was showing; a group that could not start says why in the dialog.
 
 ## v0.10.1 — 2026-11-28
 

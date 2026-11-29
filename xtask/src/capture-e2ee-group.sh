@@ -89,11 +89,16 @@ sleep 1
 xdotool key Return
 sleep 3
 win_shot "$WIN" e2ee-group-8-chosen
-# Asking other servers for nobodyyet's keys takes about half a minute; the
-# dialog waits, then closes as the group opens.
+# Asking other servers for nobodyyet's keys takes half a minute or more;
+# the dialog waits, then closes as the group opens (the app logs it).
 click "$WIN" "${E2EE_CREATE_X:-790}" "${E2EE_CREATE_Y:-572}" 3
 win_shot "$WIN" e2ee-group-9-starting
-sleep 45
+i=0
+until grep -q "opened the group just started" "$XDG_CONFIG_HOME/com.ircord.gpui/ircord.log"; do
+  i=$((i + 1)); [ "$i" -lt 600 ] || { echo "the new group never opened; e2ee-group-10-created shows why"; break; }
+  sleep 0.2
+done
+sleep 2
 win_shot "$WIN" e2ee-group-10-created
 
 kill "$ALEX_PID" "$SAM_PID" 2>/dev/null || true

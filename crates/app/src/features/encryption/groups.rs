@@ -123,6 +123,7 @@ pub fn error_text(error: &str) -> String {
         "needs-update" => t!("encryption-group-needs-update", name = account),
         "group-needs-people" => t!("encryption-group-needs-people").into(),
         "group-nobody-ready" => t!("encryption-group-nobody-ready").into(),
+        "group-no-channel" => t!("encryption-group-no-channel").into(),
         "group-raced" => t!("encryption-group-raced").into(),
         "not-admin" => t!("encryption-group-not-admin").into(),
         "not-in-group" => t!("encryption-group-not-in").into(),
@@ -168,6 +169,16 @@ struct Chosen {
     nick: String,
 }
 
+/// Where starting a new group from the dialog is.
+#[derive(Clone, PartialEq)]
+enum Phase {
+    Idle,
+    /// Under way; `before` is the group started before it (see [`outcome`]).
+    Starting {
+        before: Option<String>,
+    },
+}
+
 pub struct Picker {
     session: Entity<Session>,
     add_to: Option<String>,
@@ -180,9 +191,9 @@ pub struct Picker {
     /// is being updated, so it cannot be read through the picker then.
     search: Option<Entity<InputState>>,
     chosen: Rc<RefCell<Vec<Chosen>>>,
-    /// While the group is being started: the group started before it (see
-    /// [`outcome`]). The dialog stays open until the group opens.
-    starting: Option<Option<String>>,
+    /// Whether a new group is being started. The dialog stays open until
+    /// it opens.
+    phase: Phase,
     /// Why starting the group failed, shown in the dialog.
     failed: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -279,6 +290,15 @@ impl Picker {
                 },
             ),
         ];
+        // One group starts at a time: opened while one is under way, the
+        // dialog shows that one and closes when it opens.
+        let phase = match (&add_to, under_way(cx)) {
+            (None, Some(before)) => Phase::Starting { before },
+            _ => Phase::Idle,
+        };
+        if add_to.is_none() {
+            cx.set_global(NewGroupDialog(cx.entity().downgrade()));
+        }
         Self {
             session,
             add_to,
@@ -286,7 +306,7 @@ impl Picker {
             search: people.as_ref().map(|p| p.read(cx).input.clone()),
             people,
             chosen,
-            starting: None,
+            phase,
             failed: None,
             _subscriptions: subscriptions,
         }
@@ -345,7 +365,7 @@ impl Picker {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let people = self.invitees();
-        if people.is_empty() || self.starting.is_some() {
+        if people.is_empty() || self.phase != Phase::Idle {
             return;
         }
         let Some(engine) = engine(&self.session, cx) else {
@@ -360,10 +380,16 @@ impl Picker {
             // asked over IRC): the dialog waits, as the web client's does,
             // and closes once the group opens.
             None => {
-                let title = self.title.read(cx).value().to_string();
-                self.starting = Some(open_when_created(&self.session, cx));
                 self.failed = None;
-                engine.create_group_inviting(&title, people);
+                if let Some(before) = under_way(cx) {
+                    // Another dialog's start is still under way.
+                    self.phase = Phase::Starting { before };
+                } else {
+                    let title = self.title.read(cx).value().to_string();
+                    let before = open_when_created(&self.session, cx);
+                    self.phase = Phase::Starting { before };
+                    engine.create_group_inviting(&title, people);
+                }
                 cx.notify();
             }
         }
@@ -371,16 +397,16 @@ impl Picker {
 
     /// The group being started opened, or starting it failed.
     fn check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(before) = &self.starting else {
+        let Phase::Starting { before } = &self.phase else {
             return;
         };
         match outcome(&self.session, before.as_deref(), cx) {
             Some(Outcome::Opened(_)) => {
-                self.starting = None;
+                self.phase = Phase::Idle;
                 ui::dialog::close(window, cx);
             }
             Some(Outcome::Failed(error)) => {
-                self.starting = None;
+                self.phase = Phase::Idle;
                 self.failed = Some(error);
                 cx.notify();
             }
@@ -410,7 +436,7 @@ impl Picker {
                         t!("encryption-group-create")
                     })
                     .disabled(!can)
-                    .loading(self.starting.is_some())
+                    .loading(self.phase != Phase::Idle)
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
     }
@@ -418,7 +444,8 @@ impl Picker {
 
 /// What became of the group started after `before` (the group this device
 /// started last, see `e2ee.created`): its channel is listed, or starting it
-/// failed. `None` while it is still being started.
+/// failed. `None` while it is still being started, or started and its
+/// channel not listed yet.
 enum Outcome {
     Opened(String),
     Failed(String),
@@ -437,7 +464,12 @@ fn outcome(session: &Entity<Session>, before: Option<&str>, cx: &App) -> Option<
         if w.e2ee.group_busy.contains("new") {
             return None;
         }
-        w.e2ee.group_errors.get("new").cloned().map(Outcome::Failed)
+        if let Some(error) = w.e2ee.group_errors.get("new") {
+            return Some(Outcome::Failed(error.clone()));
+        }
+        // Finished without an error: started, unless the server named no
+        // channel for it, which would leave nothing to wait for.
+        (w.e2ee.created.as_deref() == before).then(|| Outcome::Failed("group-no-channel".into()))
     })
     .flatten()
 }
@@ -453,10 +485,30 @@ struct Starting {
 
 /// Holds the one [`Starting`] alive while it waits.
 struct StartingGroup {
-    _starting: Option<Entity<Starting>>,
+    starting: Option<Entity<Starting>>,
 }
 
 impl Global for StartingGroup {}
+
+/// While a new group is being started: the group started before it.
+fn under_way(cx: &App) -> Option<Option<String>> {
+    cx.try_global::<StartingGroup>()
+        .and_then(|g| g.starting.as_ref())
+        .map(|s| s.read(cx).before.clone())
+}
+
+/// The New encrypted group dialog last opened, while it is open.
+struct NewGroupDialog(WeakEntity<Picker>);
+
+impl Global for NewGroupDialog {}
+
+/// Whether the New encrypted group dialog shows why starting failed, so
+/// the banner leaves it to the dialog.
+fn dialog_shows_failure(cx: &App) -> bool {
+    cx.try_global::<NewGroupDialog>()
+        .and_then(|d| d.0.upgrade())
+        .is_some_and(|p| p.read(cx).failed.is_some())
+}
 
 /// Wait for the group about to be started; returns the group started
 /// before it.
@@ -477,7 +529,7 @@ fn open_when_created(session: &Entity<Session>, cx: &mut App) -> Option<String> 
         ),
     });
     cx.set_global(StartingGroup {
-        _starting: Some(starting),
+        starting: Some(starting),
     });
     before
 }
@@ -485,13 +537,15 @@ fn open_when_created(session: &Entity<Session>, cx: &mut App) -> Option<String> 
 impl Starting {
     fn check(&mut self, cx: &mut Context<Self>) {
         match outcome(&self.session, self.before.as_deref(), cx) {
-            Some(Outcome::Opened(id)) => self
-                .session
-                .update(cx, |s, cx| s.select_conversation(&id, cx)),
+            Some(Outcome::Opened(id)) => {
+                log::info!("e2ee: opened the group just started");
+                self.session
+                    .update(cx, |s, cx| s.select_conversation(&id, cx));
+            }
             Some(Outcome::Failed(_)) => {}
             None => return,
         }
-        cx.set_global(StartingGroup { _starting: None });
+        cx.set_global(StartingGroup { starting: None });
     }
 }
 
@@ -648,7 +702,7 @@ impl Render for Picker {
                     .child(t!("encryption-group-pending-note")),
             );
         }
-        if self.starting.is_some() {
+        if self.phase != Phase::Idle {
             body = body.child(
                 div()
                     .id("encryption-group-starting")
@@ -718,6 +772,8 @@ fn invitations(ctx: &BannerCtx, _window: &mut Window, cx: &mut App) -> Option<An
             w.e2ee.group_errors.get("new").cloned(),
         )
     })?;
+    // The dialog that started the group says it itself while it is open.
+    let error = error.filter(|_| !dialog_shows_failure(cx));
     if list.is_empty() && error.is_none() {
         return None;
     }
