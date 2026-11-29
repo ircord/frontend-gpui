@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use ircord_client::api::Api;
 use ircord_client::api::auth::{self, PasswordProblem};
+use ircord_client::browser_sign_in::{BrowserSignIn, BrowserSignInError, ReturnPage};
 use ircord_client::contract::{RegistrationPolicy, SignupCredentials, UsernameCheck};
 
 use crate::session::{Phase, Session, SessionEvent};
@@ -23,6 +24,13 @@ use crate::ui::field::field;
 
 /// How long typing pauses before the username is checked.
 const CHECK_DELAY: Duration = Duration::from_millis(350);
+
+/// A sign-in through the system browser in progress: the page it opened
+/// (to open again) and the wait on the session's runtime (to stop it).
+struct BrowserWait {
+    page: Option<String>,
+    abort: tokio::task::AbortHandle,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -57,6 +65,9 @@ pub struct SignInView {
     _check: Option<Task<()>>,
     /// Why the sign-up form was not sent, under the field it is about.
     problem: Option<(&'static str, SharedString)>,
+    /// A sign-in through the browser waiting for the browser to come back.
+    browser: Option<BrowserWait>,
+    browser_ticket: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -125,6 +136,7 @@ impl SignInView {
                 window,
                 |this, _, event: &SessionEvent, window, cx| {
                     if let SessionEvent::Phase = event {
+                        this.cancel_browser(cx);
                         this.mode = Mode::SignIn;
                         this.focus_first(window, cx);
                         cx.notify();
@@ -147,6 +159,8 @@ impl SignInView {
             ticket: 0,
             _check: None,
             problem: None,
+            browser: None,
+            browser_ticket: 0,
             _subscriptions: subscriptions,
         };
         view.load_policy(cx);
@@ -214,6 +228,123 @@ impl SignInView {
         .detach();
     }
 
+    /// Whether the server lets people sign in with passkeys, which happens
+    /// in the browser.
+    fn passkeys(&self) -> bool {
+        matches!(&self.policy, Some(Ok(p)) if p.passkeys)
+    }
+
+    /// Sign in through the system browser, where passkeys live: open the
+    /// server's page and wait on a loopback port for the code it hands back.
+    fn sign_in_with_browser(&mut self, cx: &mut Context<Self>) {
+        let Some(server) = self.session.read(cx).server().cloned() else {
+            return;
+        };
+        self.cancel_browser(cx);
+        let (runtime, store) = {
+            let s = self.session.read(cx);
+            (s.runtime.clone(), s.credentials.clone())
+        };
+        self.session.update(cx, |s, cx| {
+            s.error = None;
+            cx.notify();
+        });
+        let done = ReturnPage {
+            title: t!("core-signin-browser-return-title").into(),
+            body: t!("core-signin-browser-return-body").into(),
+        };
+        let (opened, page) = futures::channel::oneshot::channel();
+        let address = server.clone();
+        let task = runtime.spawn(async move {
+            let handoff = BrowserSignIn::start(&address).await?;
+            let _ = opened.send(handoff.page().to_string());
+            let api = Api::new(address);
+            let cookie = handoff.finish(&api, &done).await?;
+            store
+                .save(api.server(), &cookie)
+                .map_err(|e| BrowserSignInError::Store(e.to_string()))?;
+            Ok::<_, BrowserSignInError>(cookie)
+        });
+        self.browser_ticket += 1;
+        let ticket = self.browser_ticket;
+        self.browser = Some(BrowserWait {
+            page: None,
+            abort: task.abort_handle(),
+        });
+        let session = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(page) = page.await {
+                this.update(cx, |this, cx| {
+                    if let Some(wait) = this
+                        .browser
+                        .as_mut()
+                        .filter(|_| this.browser_ticket == ticket)
+                    {
+                        cx.open_url(&page);
+                        wait.page = Some(page);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            let result = task.await;
+            let current = this
+                .update(cx, |this, cx| {
+                    let current = this.browser_ticket == ticket && this.browser.is_some();
+                    if current {
+                        this.browser = None;
+                        cx.notify();
+                    }
+                    current
+                })
+                .unwrap_or(false);
+            if !current {
+                return;
+            }
+            session.update(cx, |s, cx| match result {
+                Ok(Ok(cookie)) => {
+                    cx.activate(true);
+                    s.start(server, cookie, cx);
+                }
+                // Stopped here or declined on the page: nothing to say.
+                Err(e) if e.is_cancelled() => {}
+                Ok(Err(BrowserSignInError::Cancelled)) => {}
+                Err(e) => {
+                    log::warn!("browser sign-in: {e}");
+                    s.error = Some(t!("core-signin-browser-failed").into());
+                    cx.notify();
+                }
+                Ok(Err(BrowserSignInError::TimedOut)) => {
+                    s.error = Some(t!("core-signin-browser-timed-out").into());
+                    cx.notify();
+                }
+                Ok(Err(BrowserSignInError::Api(e))) => {
+                    s.error = Some(error_text(&e));
+                    cx.notify();
+                }
+                Ok(Err(BrowserSignInError::Listen(e))) => {
+                    s.error = Some(t!("core-signin-browser-listen-failed", error = e));
+                    cx.notify();
+                }
+                // As a password sign-in shows it: the store's own words.
+                Ok(Err(BrowserSignInError::Store(e))) => {
+                    s.error = Some(e);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Stop waiting for the browser.
+    fn cancel_browser(&mut self, cx: &mut Context<Self>) {
+        if let Some(wait) = self.browser.take() {
+            wait.abort.abort();
+            cx.notify();
+        }
+    }
+
     fn key_required(&self) -> bool {
         matches!(&self.policy, Some(Ok(p)) if p.registration_key_required)
     }
@@ -258,6 +389,7 @@ impl SignInView {
 
     /// Show the sign-in or the sign-up form.
     pub fn go(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_browser(cx);
         self.mode = mode;
         self.problem = None;
         self.session.update(cx, |s, cx| {
@@ -388,6 +520,8 @@ impl SignInView {
         } else if self.mode == Mode::SignUp {
             self.sign_up(_window, cx);
         } else {
+            // One sign-in at a time: the password takes over from the browser.
+            self.cancel_browser(cx);
             let username = self.username.read(cx).value().to_string();
             let password = self.password.read(cx).value().to_string();
             self.session
@@ -477,6 +611,114 @@ impl SignInView {
             );
         }
         form
+    }
+}
+
+impl SignInView {
+    /// "Sign in with your browser" under the password form, or, while the
+    /// browser is out, what to do there and a way to stop.
+    fn browser_sign_in(
+        &self,
+        busy: bool,
+        theme: &theme::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(wait) = &self.browser else {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.faint)
+                        .child(div().flex_1().h(px(1.)).bg(theme.border))
+                        .child(t!("core-signin-or"))
+                        .child(div().flex_1().h(px(1.)).bg(theme.border)),
+                )
+                .child(
+                    Button::new("browser-sign-in")
+                        .outline()
+                        .label(t!("core-signin-browser"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.sign_in_with_browser(cx))),
+                )
+                .child(
+                    div()
+                        .id("browser-sign-in-note")
+                        .test_support()
+                        .role(Role::Note)
+                        .aria_label(t!("core-signin-browser-hint"))
+                        .text_center()
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child(t!("core-signin-browser-hint")),
+                )
+                .into_any_element();
+        };
+        let link = |id: &'static str, text: SharedString, theme: &theme::Theme| {
+            div()
+                .id(id)
+                .test_support()
+                .role(Role::Link)
+                .reachable(theme)
+                .aria_label(text.clone())
+                .text_color(theme.link)
+                .cursor_pointer()
+                .child(text)
+        };
+        let page = wait.page.clone();
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .child(
+                div()
+                    .id("browser-waiting")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(t!("core-signin-browser-waiting"))
+                    .text_center()
+                    .text_color(theme.muted)
+                    .child(t!("core-signin-browser-waiting")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .when_some(page, |d, page| {
+                        d.child(
+                            link(
+                                "browser-reopen",
+                                t!("core-signin-browser-reopen").into(),
+                                theme,
+                            )
+                            .on_click(move |_, _, cx| cx.open_url(&page)),
+                        )
+                    })
+                    .child(
+                        link(
+                            "browser-cancel",
+                            t!("core-signin-browser-cancel").into(),
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_browser(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Drop for SignInView {
+    fn drop(&mut self) {
+        if let Some(wait) = self.browser.take() {
+            wait.abort.abort();
+        }
     }
 }
 
@@ -637,6 +879,9 @@ impl Render for SignInView {
             .disabled(busy)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         form = form.child(primary);
+        if !choosing && !signing_up && self.passkeys() {
+            form = form.child(self.browser_sign_in(busy, &theme, cx));
+        }
         if !choosing {
             let link = |id: &'static str, text: SharedString, theme: &theme::Theme| {
                 div()

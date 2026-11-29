@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Sign in with your browser: on a server that offers passkeys, the sign-in screen offers Sign in with your browser, which opens the server's page, where you sign in with a passkey (or your password); the app is then signed in as a device of its own. It needs a server and web client updated for it.
+
 ### Fixed
 
 - Experimental: New encrypted group now waits until the group has started, which can take a while when other IRCord servers are asked who has encryption set up, then opens it, selected among its server's channels in the sidebar, as the web client does. Before, the dialog closed at once and the group appeared later without being opened, out of sight when another server was showing; a group that could not start says why in the dialog.
