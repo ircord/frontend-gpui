@@ -9,8 +9,10 @@
 //! A desktop app reaches a passkey only through a page in the system
 //! browser, which seals the passkey's secret to a one-time key of this app
 //! ([`crate::browser_sign_in`]); the core opens it and keeps the secret
-//! inside. This app never seals a wrap: a passkey is turned on where the
-//! browser prompts for it directly, in the web client.
+//! inside. Such a result only opens a wrap the server stores, except one
+//! that carries the hand-off secret this app got from its server for
+//! turning that passkey on (`docs/wire.md` 12.5.1): only that one seals a
+//! wrap ([`Engine::turn_on_passkey`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
@@ -28,8 +30,12 @@ use super::super::vault::{Conversation, DeviceNotice, Notes, Record};
 use super::{Engine, Inner, Result, api_err, key32, server_name};
 use crate::api::ApiError;
 use crate::api::e2ee::{bytes, encode};
+use crate::browser_sign_in::TurnOnResult;
 use crate::store::Changes;
-use crate::store::e2ee::{self as view, UnlockFailure, Unlocking, WrappedPasskey};
+use crate::store::e2ee::{
+    self as view, AccountPasskey, TurnOnFailure, TurningOn, UnlockFailure, Unlocking,
+    WrappedPasskey,
+};
 
 /// What the engine keeps in memory for this.
 #[derive(Default)]
@@ -169,6 +175,20 @@ impl Engine {
             }
         };
         let mut vanished = false;
+        // A device holding the identity key can turn any of the account's
+        // passkeys on, so it reads them all.
+        let holds = inner.device.as_ref().is_some_and(|d| d.holds_identity());
+        let all = if holds {
+            match self.api().passkeys().await {
+                Ok(p) => Some(p.passkeys),
+                Err(e) => {
+                    log::debug!("e2ee: list passkeys: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if inner.device.is_some() {
             let had = Self::notes(inner).had_wraps;
             let has = !list.passkeys.is_empty();
@@ -183,13 +203,24 @@ impl Engine {
             // The operator's password reset removes every passkey, and so
             // every wrap: said once, when no passkey is left at all.
             if had && !has {
-                vanished = self
-                    .api()
-                    .passkeys()
-                    .await
-                    .is_ok_and(|p| p.passkeys.is_empty());
+                vanished = match &all {
+                    Some(all) => all.is_empty(),
+                    None => self
+                        .api()
+                        .passkeys()
+                        .await
+                        .is_ok_and(|p| p.passkeys.is_empty()),
+                };
             }
         }
+        let all: Option<Vec<AccountPasskey>> = all.map(|all| {
+            all.into_iter()
+                .map(|p| AccountPasskey {
+                    id: p.id,
+                    name: p.name,
+                })
+                .collect()
+        });
         let shown: Vec<WrappedPasskey> = list
             .passkeys
             .iter()
@@ -201,11 +232,23 @@ impl Engine {
         inner.passkeys.wraps = Some(list.clone());
         let rp = list.rp_id.clone();
         self.change(|w| {
-            if w.e2ee.passkeys.as_ref() == Some(&shown) && w.e2ee.passkey_rp == rp && !vanished {
+            // What could not be read stays as it was; a device without the
+            // identity key shows none.
+            let all = match all {
+                Some(all) => Some(all),
+                None if holds => w.e2ee.account_passkeys.clone(),
+                None => None,
+            };
+            if w.e2ee.passkeys.as_ref() == Some(&shown)
+                && w.e2ee.passkey_rp == rp
+                && w.e2ee.account_passkeys == all
+                && !vanished
+            {
                 return Changes::default();
             }
             w.e2ee.passkeys = Some(shown);
             w.e2ee.passkey_rp = rp;
+            w.e2ee.account_passkeys = all;
             w.e2ee.passkeys_vanished |= vanished;
             Changes::topic(view::TOPIC)
         });
@@ -231,6 +274,117 @@ impl Engine {
                 Err(e) => engine.error("", Some(api_err(e))),
             }
             engine.refresh_wraps(&mut inner).await;
+        });
+    }
+
+    // ---- Turning a passkey on from this device ----
+
+    /// The browser page for turning `passkey` on is open.
+    pub fn turn_on_started(&self, passkey: &str) {
+        let passkey = passkey.to_string();
+        self.change(|w| {
+            w.e2ee.turning_on = TurningOn::Busy { passkey };
+            Changes::topic(view::TOPIC)
+        });
+    }
+
+    /// Turning `passkey` on ended before a wrap could be sealed: show why,
+    /// or nothing when the person cancelled.
+    pub fn turn_on_failed(&self, passkey: &str, failure: Option<TurnOnFailure>) {
+        let passkey = passkey.to_string();
+        self.change(|w| {
+            w.e2ee.turning_on = match failure {
+                Some(failure) => TurningOn::Failed { passkey, failure },
+                None => TurningOn::Idle,
+            };
+            Changes::topic(view::TOPIC)
+        });
+    }
+
+    /// Let a passkey add devices, with what the browser page returned for
+    /// it (`docs/wire.md` 12.5.1): seal the identity key under the passkey's
+    /// output, store it for that passkey, check that the server names that
+    /// passkey's credential for it (removing the wrap again when it does
+    /// not, as the web client does), then write the account record.
+    pub fn turn_on_passkey(&self, result: TurnOnResult) {
+        let passkey = result.passkey.clone();
+        self.turn_on_started(&passkey);
+        self.spawn(move |engine| async move {
+            let mut inner = engine.shared.inner.lock().await;
+            let outcome = engine.turn_on_now(&mut inner, &result).await;
+            drop(result);
+            if let Err(f) = &outcome {
+                log::info!("e2ee: a passkey was not turned on: {f:?}");
+            }
+            engine.change(|w| {
+                w.e2ee.turning_on = match outcome {
+                    Ok(()) => TurningOn::Done { passkey },
+                    Err(failure) => TurningOn::Failed { passkey, failure },
+                };
+                Changes::topic(view::TOPIC)
+            });
+        });
+    }
+
+    async fn turn_on_now(
+        &self,
+        inner: &mut Inner,
+        result: &TurnOnResult,
+    ) -> Result<(), TurnOnFailure> {
+        let other = |e: String| TurnOnFailure::Other(e);
+        let Some(device) = inner.device.as_ref().filter(|d| d.holds_identity()) else {
+            return Err(TurnOnFailure::NeedsKey);
+        };
+        let generation = self
+            .api()
+            .e2ee_directory()
+            .await
+            .map_err(|e| other(api_err(e)))?
+            .identity
+            .map(|i| i.generation)
+            .ok_or(TurnOnFailure::NeedsKey)?;
+        let wrap = device
+            .seal_passkey_wrap_from_handoff(&result.unlock)
+            .map_err(|e| other(e.to_string()))?;
+        self.api()
+            .e2ee_put_passkey_wrap(&result.passkey, generation, &wrap)
+            .await
+            .map_err(|e| other(api_err(e)))?;
+        // The server stores the wrap without reading it: a wrap stored under
+        // another passkey than its credential's could never be opened, and
+        // removing the passkey that made it would not remove it.
+        let list = match self.api().e2ee_passkey_wraps().await {
+            Ok(list) => list,
+            Err(e) => {
+                log::debug!("e2ee: check the stored wrap: {e}");
+                self.refresh_wraps(inner).await;
+                return Err(TurnOnFailure::CheckFailed);
+            }
+        };
+        let stored = list
+            .passkeys
+            .iter()
+            .find(|p| p.passkey_id == result.passkey);
+        if !stored.is_some_and(|p| {
+            bytes(&p.credential_id).is_ok_and(|id| id == result.unlock.credential_id)
+        }) {
+            if let Err(e) = self.api().e2ee_delete_passkey_wrap(&result.passkey).await {
+                log::warn!("e2ee: remove a wrap of another passkey: {e}");
+            }
+            self.refresh_wraps(inner).await;
+            return Err(TurnOnFailure::WhichPasskey);
+        }
+        self.refresh_wraps(inner).await;
+        self.shared.record_dirty.store(false, Ordering::SeqCst);
+        self.write_record(inner, Vec::new()).await;
+        Ok(())
+    }
+
+    /// The person read that a passkey was turned on, or why not.
+    pub fn dismiss_turn_on(&self) {
+        self.change(|w| {
+            w.e2ee.turning_on = TurningOn::Idle;
+            Changes::topic(view::TOPIC)
         });
     }
 

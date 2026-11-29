@@ -168,17 +168,53 @@ everyone accepts; signing a device out does not take the key back.
 
 ## Adding a device with a passkey
 
-A passkey the person turned on in the web client (Settings → Encryption
-there) can add a device with no other device at hand: the server keeps the
+A passkey the person turned on (Settings → Encryption, here or in the web
+client) can add a device with no other device at hand: the server keeps the
 identity key's seed sealed under that passkey's WebAuthn PRF output (a
-passkey wrap, wire section 12.2), which it cannot open. This app never seals
-a wrap: it reaches a passkey only through a page in the system browser, and
-a secret handed over from a page is not authenticated as to its sender
-(12.5), so a forged one would seal the identity key under a secret its
-sender knows. Settings → Encryption here lists the passkeys that can add
-devices (`GET /api/v1/e2ee/passkey-wraps`), turns one off
-(`DELETE /api/v1/e2ee/passkey-wraps/{id}`), and says to turn one on in the
-web client.
+passkey wrap, wire section 12.2), which it cannot open. Settings →
+Encryption here, on a device that holds the identity key, lists every
+passkey of the account (`GET /api/v1/auth/passkeys`) with a switch: on when
+it has a wrap (`GET /api/v1/e2ee/passkey-wraps`); turning it off removes the
+wrap (`DELETE /api/v1/e2ee/passkey-wraps/{id}`).
+
+### Turning a passkey on here
+
+This app reaches a passkey only through a page in the system browser, and a
+secret a page hands back is not authenticated as to its sender (12.5):
+anyone who read the page address could seal one, and a wrap sealed under it
+would give them the identity key. So the app turns a passkey on only from a
+hand-off that carries a secret from the server (12.5.1; the web client's
+`docs/desktop-sign-in.md`, "Turning a passkey on from the app"):
+
+1. The switch asks first, with the web client's trade-off and **Turn on**.
+2. `POST /api/v1/e2ee/passkey-handoffs` with the passkey's ID returns the
+   hand-off's ID, a 32-byte secret and the passkey's credential ID; the app
+   keeps the last two (`browser_sign_in::BrowserTurnOn`).
+3. It opens `/desktop/unlock?port=&unlock=&handoff=&passkey=`, never with
+   the secret. The page, signed in to the account, prompts for that passkey
+   alone; the server gives it the secret only for a valid assertion of it,
+   once; the page seals the passkey's output, its credential ID and the
+   secret to the app's one-time key, as a version 2 hand-off.
+4. The core opens it with the secret and the credential ID
+   (`HandoffKey::open_with_secret`): one without the secret, with another,
+   or of another passkey is refused ("did not come from the page IRCord
+   opened").
+5. The engine (`Engine::turn_on_passkey`) checks that this device holds the
+   identity key, seals the wrap (`seal_passkey_wrap_from_handoff`), stores it
+   for the current identity generation
+   (`PUT /api/v1/e2ee/passkey-wraps/{id}`), and reads the wraps list back:
+   when the server names another credential for that passkey, the wrap
+   could never be opened by its prompt, so it is removed again ("could not
+   tell which passkey you used"), as the web client does. Then it writes the
+   account record.
+
+A passkey that gives no PRF output, or a browser signed in to another
+account, stops on the page; the app waits until Cancel or 5 minutes. What
+the secret proves and what it does not (it does not authenticate the PRF
+output itself, nor anything against the server, which serves the page
+anyway) is in 12.5.1.
+
+### Adding a device
 
 A new device gets the passkey's secret from the browser, sealed to a
 one-time key of this app (the core's `HandoffKey`; the web client's
@@ -457,7 +493,10 @@ The web client keeps the same behaviour and wording.
 
 - `cargo test -p ircord-client e2ee`: two and three devices against the
   fake backend in `crates/client/src/testing/e2ee.rs`, including a second
-  device added with a passkey while the first one is stopped, and a hostile
+  device added with a passkey while the first one is stopped, a passkey
+  turned on from this app (refusing a forged answer, one with another
+  secret, a server that names another credential, and a device without the
+  identity key) that then adds a device on its own, and a hostile
   server: one that relabels a signed-out device's or another account's key
   package, serves another account's device list or withholds one, and shows
   a signed-out device again. The other person removes a device the list
@@ -473,6 +512,8 @@ The web client keeps the same behaviour and wording.
   chat across the servers and a group that the first one started; and a
   passkey (registered with a software authenticator) that adds a device
   while the account's first device is stopped, which the other person on the
-  other server lets in.
+  other server lets in; and the same with a passkey this app turned on
+  itself, the software authenticator's assertion releasing the hand-off's
+  secret, with no browser in the chats.
 - `CAPTURE_ONLY=e2ee cargo xtask capture`: screenshots of set-up, starting,
   the lock and panel, and approving a second device.

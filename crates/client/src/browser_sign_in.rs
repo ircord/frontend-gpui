@@ -30,6 +30,9 @@
 //! result waits in [`crate::e2ee::passkey::hold`] for the encryption engine,
 //! which uses it only to open a wrap the server stores. An app that is
 //! signed in already opens [`UNLOCK_PAGE`] instead ([`BrowserUnlock`]).
+//! The same page turns a passkey on from this app ([`BrowserTurnOn`]), with
+//! a hand-off secret from the server that a result must carry before this
+//! app seals the identity key under it.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -42,7 +45,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::ServerAddress;
 use crate::api::{Api, ApiError};
-use crate::e2ee::core::{HandoffKey, PasskeyUnlock};
+use crate::e2ee::core::{AuthenticatedUnlock, HandoffKey, PasskeyUnlock};
 
 /// Where the browser page lives on the server.
 pub const PAGE: &str = "/desktop/sign-in";
@@ -250,6 +253,106 @@ impl BrowserUnlock {
             Callback::Unlock(sealed) => open_unlock(self.key, &sealed),
             Callback::Code { .. } | Callback::Cancelled => Err(BrowserSignInError::Cancelled),
         }
+    }
+}
+
+/// Turning one of the account's passkeys on from this app (the core's
+/// `docs/wire.md` 12.5.1; the web client's `docs/desktop-sign-in.md`,
+/// "Turning a passkey on from the app"). The app asks its server for a
+/// hand-off for that passkey, and keeps its secret and the passkey's
+/// credential ID; the page gets only the hand-off's ID. The page, signed in
+/// to the same account, prompts for that passkey alone, and the server gives
+/// it the secret only for a valid assertion of it. The page seals the secret
+/// with the passkey's output, so a result this app opens came from that
+/// prompt, not from someone who read the public key in the address.
+pub struct BrowserTurnOn {
+    listener: TcpListener,
+    page: url::Url,
+    key: HandoffKey,
+    passkey: String,
+    secret: Vec<u8>,
+    credential: Vec<u8>,
+}
+
+/// What a turn-on page returned, opened with the hand-off's secret.
+#[derive(Debug)]
+pub struct TurnOnResult {
+    /// The backend's ID of the passkey being turned on.
+    pub passkey: String,
+    /// Keeps the passkey's output inside; only it may seal a wrap.
+    pub unlock: AuthenticatedUnlock,
+}
+
+impl BrowserTurnOn {
+    /// Ask the server for a hand-off for `passkey`, make the one-time key
+    /// and start listening.
+    pub async fn start(api: &Api, passkey: &str) -> Result<Self, BrowserSignInError> {
+        let handoff = api.e2ee_passkey_handoff(passkey).await?;
+        let secret = crate::api::e2ee::bytes(&handoff.secret)?;
+        // base64url, as `allowCredentials` lists it.
+        let credential = crate::e2ee::from_b64url(handoff.credential_id.trim_end_matches('='))
+            .map_err(ApiError::Decode)?;
+        let (listener, port) = listen().await?;
+        let key = handoff_key()?;
+        let mut page = api.server().join(UNLOCK_PAGE);
+        page.query_pairs_mut()
+            .append_pair("port", &port.to_string())
+            .append_pair("unlock", &URL_SAFE_NO_PAD.encode(key.public_key()))
+            .append_pair("handoff", &handoff.id)
+            .append_pair("passkey", &handoff.passkey_id);
+        Ok(Self {
+            listener,
+            page,
+            key,
+            passkey: handoff.passkey_id,
+            secret,
+            credential,
+        })
+    }
+
+    /// The page to open in the browser. It never carries the secret.
+    pub fn page(&self) -> &str {
+        self.page.as_str()
+    }
+
+    /// The loopback port the browser comes back to.
+    pub fn port(&self) -> u16 {
+        self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
+    /// Wait for the browser, giving up after [`WAIT`], and open what it
+    /// returned with the secret and the passkey's credential ID: a result
+    /// without that secret, or of another passkey, does not open.
+    pub async fn finish(self, done: &ReturnPage) -> Result<TurnOnResult, BrowserSignInError> {
+        self.finish_within(WAIT, done).await
+    }
+
+    /// [`finish`](Self::finish), giving up after `wait`.
+    pub async fn finish_within(
+        self,
+        wait: Duration,
+        done: &ReturnPage,
+    ) -> Result<TurnOnResult, BrowserSignInError> {
+        let answer = tokio::time::timeout(wait, callback(&self.listener, Want::Unlock, done))
+            .await
+            .map_err(|_| BrowserSignInError::TimedOut)??;
+        let sealed = match answer {
+            Callback::Unlock(sealed) => sealed,
+            Callback::Code { .. } | Callback::Cancelled => {
+                return Err(BrowserSignInError::Cancelled);
+            }
+        };
+        let bytes = URL_SAFE_NO_PAD
+            .decode(sealed.trim_end_matches('='))
+            .map_err(|e| BrowserSignInError::Unlock(e.to_string()))?;
+        let unlock = self
+            .key
+            .open_with_secret(&bytes, &self.secret, &self.credential)
+            .map_err(|e| BrowserSignInError::Unlock(e.to_string()))?;
+        Ok(TurnOnResult {
+            passkey: self.passkey,
+            unlock,
+        })
     }
 }
 

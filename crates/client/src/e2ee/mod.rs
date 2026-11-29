@@ -3,9 +3,10 @@
 //! The design was agreed on that issue: MLS through the shared core
 //! (`ircord/e2ee`, here through its native crate), keys only on devices, no
 //! recovery key and no history archive. A new device is approved by one
-//! already set up, added with a passkey the person turned on in the web
-//! client (the identity key sealed under the passkey's secret, which the
-//! server cannot open), or the account starts fresh.
+//! already set up, added with a passkey the person turned on (here, through
+//! the browser, or in the web client: the identity key sealed under the
+//! passkey's secret, which the server cannot open), or the account starts
+//! fresh.
 //!
 //! - [`core`]: the shared core, pinned by commit in `Cargo.toml`.
 //! - [`vault`]: this device's sealed store: the core's state, every
