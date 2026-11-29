@@ -140,6 +140,9 @@ struct State {
     records: HashMap<String, (i64, i64, String)>,
     /// account → how many of its next device publishes fail with a 503.
     failing_puts: HashMap<String, usize>,
+    /// (account, device label) → the key package (base64) a claim of that
+    /// account hands out under that label, as a hostile server would.
+    relabels: HashMap<(String, String), String>,
 }
 
 /// See the module docs.
@@ -558,6 +561,44 @@ impl E2eeBackend {
         s.wraps.retain(|(a, _), _| a != account);
     }
 
+    /// Take one of `device`'s key packages out of the directory (its last
+    /// resort when it has none left), as a server keeps them.
+    pub fn take_package(&self, account: &str, device: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        let mut s = self.state.lock().unwrap();
+        let d = s
+            .devices
+            .get_mut(account)
+            .and_then(|d| d.get_mut(device))
+            .expect("a device of the account");
+        let package = if d.packages.is_empty() {
+            d.last_resort.clone().expect("a last-resort package")
+        } else {
+            d.packages.remove(0)
+        };
+        base64::engine::general_purpose::STANDARD
+            .decode(package)
+            .unwrap()
+    }
+
+    /// Hand out `package` in place of `label`'s own whenever `account` is
+    /// claimed, keeping the label (`None` stops it): what a hostile server
+    /// does to get another device added.
+    pub fn relabel(&self, account: &str, label: &str, package: Option<&[u8]>) {
+        use base64::Engine as _;
+        let key = (account.to_string(), label.to_string());
+        let mut s = self.state.lock().unwrap();
+        match package {
+            Some(p) => {
+                s.relabels
+                    .insert(key, base64::engine::general_purpose::STANDARD.encode(p));
+            }
+            None => {
+                s.relabels.remove(&key);
+            }
+        }
+    }
+
     /// Fail `account`'s next `n` device publishes, as a backend that does
     /// not answer.
     pub fn fail_device_puts(&self, account: &str, n: usize) {
@@ -724,6 +765,11 @@ fn claim(s: &mut State, _me: &str, r: &Recorded) -> Reply {
         } else {
             (d.packages.remove(0), false)
         };
+        let package = s
+            .relabels
+            .get(&(account.clone(), id.clone()))
+            .cloned()
+            .unwrap_or(package);
         items.push(json!({"deviceId": id, "certificate": d.certificate,
             "keyPackage": package, "lastResort": last_resort}));
     }

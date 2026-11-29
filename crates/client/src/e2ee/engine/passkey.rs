@@ -68,8 +68,18 @@ impl Engine {
         }
     }
 
-    /// Let other accounts' devices in after `grace` instead of a minute, so
-    /// a test need not wait. This engine only.
+    /// How long this engine leaves a device it failed to add alone: ten
+    /// minutes, or the grace a test set.
+    fn backoff(&self) -> Duration {
+        match self.shared.grace_ms.load(Ordering::Relaxed) {
+            u64::MAX => rules::LET_IN_BACKOFF,
+            ms => Duration::from_millis(ms),
+        }
+    }
+
+    /// Let other accounts' devices in after `grace` instead of a minute (and
+    /// try a failed add again after as long), so a test need not wait. This
+    /// engine only.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_let_in_grace(&self, grace: Duration) {
         self.shared
@@ -1150,7 +1160,11 @@ impl Engine {
                     continue;
                 }
                 let ok = self.add_listed(inner, &group, &person, &due).await;
-                inner.passkeys.let_in.done(&scope, &due, ok, Instant::now());
+                let backoff = self.backoff();
+                inner
+                    .passkeys
+                    .let_in
+                    .done(&scope, &due, ok, Instant::now(), backoff);
             }
         }
     }
@@ -1167,18 +1181,19 @@ impl Engine {
         let Ok(claim) = self.api().e2ee_claim(account).await else {
             return false;
         };
-        let items: Vec<&c::E2EEClaimedPackage> = claim
-            .items
-            .iter()
-            .filter(|i| due.iter().any(|d| d.device == i.device_id.to_lowercase()))
-            .collect();
-        if items.is_empty() {
+        // Each package's own certificate says which device it is: only the
+        // due devices of this account that its checked list names go in,
+        // whatever the server labelled them (`docs/wire.md` 7.4.5).
+        let wanted: BTreeSet<String> = due.iter().map(|d| d.device.clone()).collect();
+        let Some(device) = inner.device.as_mut() else {
+            return false;
+        };
+        let vetted = super::vet_claim(device, account, &claim, None, Some(&wanted));
+        if vetted.is_empty() {
             return false;
         }
-        let packages: Vec<Vec<u8>> = items
-            .iter()
-            .filter_map(|i| bytes(&i.key_package).ok())
-            .collect();
+        let devices: Vec<String> = vetted.iter().map(|v| v.device.device_id.to_hex()).collect();
+        let (packages, expected) = super::split(vetted);
         if Self::chat(inner, group).is_some() {
             if self.settle(inner, group).await.is_err() {
                 return false;
@@ -1186,7 +1201,7 @@ impl Engine {
             let Some(device) = inner.device.as_mut() else {
                 return false;
             };
-            let commit = match device.add_devices(group, &packages) {
+            let commit = match device.add_devices(group, &packages, &expected) {
                 Ok(c) => c,
                 Err(e) => {
                     log::info!("e2ee: let a device in: {e}");
@@ -1207,7 +1222,7 @@ impl Engine {
         let Some(device) = inner.device.as_mut() else {
             return false;
         };
-        let commit = match device.add_devices(group, &packages) {
+        let commit = match device.add_devices(group, &packages, &expected) {
             Ok(c) => c,
             Err(e) => {
                 log::info!("e2ee: let a device in: {e}");
@@ -1215,11 +1230,11 @@ impl Engine {
             }
         };
         let welcomes = commit.welcome.as_deref().map(|w| {
-            items
+            devices
                 .iter()
-                .map(|i| c::E2EEWelcomeInput {
+                .map(|id| c::E2EEWelcomeInput {
                     account: account.to_string(),
-                    device_id: i.device_id.clone(),
+                    device_id: id.clone(),
                     welcome: encode(w),
                 })
                 .collect()

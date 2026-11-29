@@ -262,7 +262,14 @@ one.
 
 When an account's newest checked list names a device a conversation lacks
 (wire 7.4.5), the account's own devices add it at once; the other person in
-a direct chat, or an admin in a group, after a minute. Another account's list
+a direct chat, or an admin in a group, after a minute. Which device a key
+package is comes from the package's own certificate (the core's
+`key_package_device`), never from the server's label for it: a claimed
+package goes in only when that device is one of the account's checked list
+names and the one wanted, and the core refuses any other
+(`e2ee::engine::vet_claim`; the same check guards starting a chat or a group
+and adding people). So a server that labels a signed-out device's package,
+or another account's, as a listed device's gets nothing added. Another account's list
 is read again at most once a minute. A device that could not be added (no key
 package, a commit that lost) is tried again after ten minutes. This also adds
 devices approved with a code to chats carried over IRC, which earlier
@@ -353,8 +360,9 @@ IRC network, and groups of up to 32 accounts. The engine's side of it is
   server.
 - **Device list.** A device holding the identity key signs the list of the
   account's devices (`PUT /api/v1/e2ee/device-list`) whenever it changes
-  (see "The device list" above); a device claimed for a chat but missing
-  from its account's newest list is left out.
+  (see "The device list" above); a claimed key package whose own
+  certificate names a device its account's newest list does not is left
+  out, whatever the server labelled it.
 - **This account's other devices.** Starting a direct chat or a group
   carried over IRC claims a key package for each of this account's other
   devices too (those its newest signed list names); the backend hands them the new chat's Welcome itself (its
@@ -397,8 +405,9 @@ The web client keeps the same behaviour and wording.
 
 - `cargo test -p ircord-client e2ee`: two and three devices against the
   fake backend in `crates/client/src/testing/e2ee.rs`, including a second
-  device added with a passkey while the first one is stopped, and the rules
-  of `e2ee::passkey` on their own.
+  device added with a passkey while the first one is stopped, a server that
+  relabels a signed-out device's or another account's key package, and the
+  rules of `e2ee::passkey` on their own.
 - `cargo test -p ircord-app --test ui encryption`: the views, with a peer.
 - `IRCORD_IT_E2EE=1 cargo xtask integration`: two accounts against the real
   backend with encryption on and Ergo as its associated server, and two

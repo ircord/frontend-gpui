@@ -1619,3 +1619,159 @@ fn a_passkey_adds_a_device_while_no_other_device_runs() {
     }
     assert!(phone.client.read().e2ee.passkeys_vanished);
 }
+
+/// A hostile server labels a signed-out device's key package, and then
+/// another account's, as the key package of a device the account's list
+/// names (`docs/wire.md` 7.4.5): neither the account's own device nor the
+/// other person's client adds it, and the real device's package goes in once
+/// the server stops.
+#[test]
+fn a_key_package_the_server_relabels_is_refused() {
+    let rt = runtime().unwrap();
+    let backend = E2eeBackend::new();
+    let dirs: Vec<tempfile::TempDir> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let phone = person(
+        &rt,
+        &backend,
+        "alice",
+        "dm-bob",
+        "m-bob",
+        "bob",
+        dirs[0].path(),
+        &VaultKey::random(),
+    );
+    let bob = person(
+        &rt,
+        &backend,
+        "bob",
+        "dm-alice",
+        "m-alice",
+        "alice",
+        dirs[1].path(),
+        &VaultKey::random(),
+    );
+    let eve = person(
+        &rt,
+        &backend,
+        "eve",
+        "dm-zed",
+        "m-zed",
+        "zed",
+        dirs[2].path(),
+        &VaultKey::random(),
+    );
+    ready(&phone);
+    ready(&bob);
+    ready(&eve);
+    bob.engine.set_let_in_grace(Duration::ZERO);
+    phone.engine.start_chat("dm-bob");
+    wait_until(&bob.client, WAIT, "bob's side on", |w| {
+        w.e2ee.is_on("dm-alice")
+    });
+    let group = backend.binding("alice", "dm-bob").unwrap();
+    let snapshot = e2ee_snapshot("alice", "dm-bob", "m-bob", "bob");
+
+    // A tablet of Alice's, approved, then signed out: its certificate stays
+    // valid, and the server keeps one of its key packages.
+    let server = CannedServer::start(&rt);
+    backend.serve_device(&server, "alice");
+    let tablet = device(
+        &rt,
+        server,
+        &snapshot,
+        dirs[3].path(),
+        &VaultKey::random(),
+        "dm-bob",
+    );
+    approve(&phone, &tablet);
+    let tablet_id = tablet
+        .client
+        .read()
+        .e2ee
+        .devices
+        .iter()
+        .find(|d| d.this)
+        .unwrap()
+        .id
+        .clone();
+    let stolen = backend.take_package("alice", &tablet_id);
+    drop(tablet);
+    phone.engine.remove_device(&tablet_id);
+    let listed = |id: &str| {
+        backend.device_list("alice").is_some_and(|(l, _)| {
+            let l = crate::api::e2ee::bytes(&l).unwrap();
+            super::core::DeviceList::from_bytes(&l)
+                .unwrap()
+                .devices
+                .iter()
+                .any(|d| d.to_hex() == id)
+        })
+    };
+    for _ in 0..200 {
+        phone.engine.poke();
+        bob.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        if !listed(&tablet_id) && backend.devices("alice").len() == 1 {
+            break;
+        }
+    }
+    assert!(!listed(&tablet_id), "the tablet is signed out");
+    let eve_id = backend.devices("eve")[0].0.clone();
+    let foreign = backend.take_package("eve", &eve_id);
+
+    // A laptop waits for a code; the server hands out the tablet's package
+    // under the laptop's label once it is listed.
+    let server = CannedServer::start(&rt);
+    backend.serve_device(&server, "alice");
+    let laptop = device(
+        &rt,
+        server,
+        &snapshot,
+        dirs[4].path(),
+        &VaultKey::random(),
+        "dm-bob",
+    );
+    wait_until(&laptop.client, WAIT, "the laptop to wait", |w| {
+        matches!(&w.e2ee.device, DeviceState::Waiting { .. })
+    });
+    let laptop_id = backend.approvals_to("alice", approval::MAILBOX)[0]
+        .0
+        .clone();
+    backend.relabel("alice", &laptop_id, Some(&stolen));
+    approve(&phone, &laptop);
+    for _ in 0..200 {
+        phone.engine.poke();
+        laptop.engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+        if listed(&laptop_id) {
+            break;
+        }
+    }
+    assert!(listed(&laptop_id), "the laptop is listed");
+    let settled = backend.commits(&group);
+    let refused = |what: &str| {
+        for _ in 0..60 {
+            phone.engine.poke();
+            bob.engine.poke();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(backend.commits(&group), settled, "{what} was added");
+    };
+    refused("the signed-out tablet");
+    backend.relabel("alice", &laptop_id, Some(&foreign));
+    refused("eve's device");
+
+    // The server stops: the laptop's own package goes in.
+    backend.relabel("alice", &laptop_id, None);
+    for _ in 0..200 {
+        phone.engine.poke();
+        bob.engine.poke();
+        laptop.engine.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        if backend.commits(&group) > settled && backend.welcomes_waiting("alice") == 0 {
+            break;
+        }
+    }
+    assert!(backend.commits(&group) > settled, "the laptop let in");
+    drop(eve);
+}

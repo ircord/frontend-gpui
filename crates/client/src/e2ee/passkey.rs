@@ -419,7 +419,7 @@ impl LetIn {
     /// Which waiting devices this member adds now: the account's own devices
     /// at once; another account's member (a direct chat's other person, or a
     /// group admin) only after the device waited `grace`. A device this member
-    /// failed to add waits [`LET_IN_BACKOFF`].
+    /// failed to add waits `backoff` ([`LET_IN_BACKOFF`]).
     pub fn due(
         &mut self,
         waiting: Vec<Waiting>,
@@ -446,14 +446,21 @@ impl LetIn {
 
     /// Records the outcome of adding devices: done ones are forgotten,
     /// failed ones back off.
-    pub fn done(&mut self, scope: &str, devices: &[Waiting], ok: bool, now: Instant) {
+    pub fn done(
+        &mut self,
+        scope: &str,
+        devices: &[Waiting],
+        ok: bool,
+        now: Instant,
+        backoff: Duration,
+    ) {
         for d in devices {
             let key = let_in_key(scope, d);
             if ok {
                 self.since.remove(&key);
                 self.failed.remove(&key);
             } else {
-                self.failed.insert(key, now + LET_IN_BACKOFF);
+                self.failed.insert(key, now + backoff);
             }
         }
     }
@@ -697,7 +704,7 @@ mod tests {
                 .len(),
             1
         );
-        state.done("g", &waiting, false, t0 + grace);
+        state.done("g", &waiting, false, t0 + grace, LET_IN_BACKOFF);
         assert!(
             state
                 .due(waiting.clone(), true, "g", t0 + grace, grace)

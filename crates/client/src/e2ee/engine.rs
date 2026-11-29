@@ -36,7 +36,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::approval::{self, ConversationRecord, Handover};
 use super::core::{
-    Body, ControlOp, Device, Envelope, Error as CoreError, GroupIdBytes, Kind, Payload, Received,
+    Body, ControlOp, Device, DeviceRef, Envelope, Error as CoreError, GroupIdBytes, Kind, Payload,
+    Received,
 };
 use super::passkey as passkey_rules;
 use super::vault::{
@@ -208,24 +209,77 @@ fn core_err(e: CoreError) -> String {
     e.to_string()
 }
 
-/// This account's devices other than `me` in its own claim, less any its
-/// signed device list no longer names.
-fn other_devices<'a>(
+/// A claimed key package, and the device its own certificate names.
+pub(super) struct Vetted {
+    pub package: Vec<u8>,
+    pub device: DeviceRef,
+}
+
+/// The packages in `account`'s claim that are of its current devices, as
+/// each package's own certificate names the device (`docs/wire.md` 7.4.5):
+/// one the account's newest signed device list names, or, while the account
+/// has no list and this device never saw one, any device of the account.
+/// The claim's label for a package (`deviceId`) is the server's word and
+/// admits nothing: a signed-out device's package, or another account's,
+/// labelled as a listed device is left out. A list that does not check (an
+/// older one than this device saw), or one withheld after this device saw
+/// one, vouches for no device. `skip` is a device to leave out (this one);
+/// `only`, when given, the devices wanted.
+pub(super) fn vet_claim(
     device: &mut Device<SealedState>,
-    claim: &'a c::E2EEClaim,
-    me: &str,
-) -> impl Iterator<Item = &'a c::E2EEClaimedPackage> + use<'a> {
-    let listed = claim.device_list.as_ref().and_then(|l| {
-        let blob = bytes(&l.list).ok()?;
-        device.check_device_list(&blob).ok()
-    });
-    let me = me.to_string();
-    claim.items.iter().filter(move |i| {
-        i.device_id != me
-            && listed
-                .as_ref()
-                .is_none_or(|l| l.devices.iter().any(|d| d.to_hex() == i.device_id))
-    })
+    account: &str,
+    claim: &c::E2EEClaim,
+    skip: Option<&str>,
+    only: Option<&BTreeSet<String>>,
+) -> Vec<Vetted> {
+    let listed: Option<Vec<String>> = match claim.device_list.as_ref() {
+        Some(l) => match bytes(&l.list)
+            .ok()
+            .and_then(|b| device.check_device_list(&b).ok())
+        {
+            Some(checked) => Some(checked.devices.iter().map(|d| d.to_hex()).collect()),
+            None => return Vec::new(),
+        },
+        None if device.trust().device_list(account).is_some() => return Vec::new(),
+        None => None,
+    };
+    claim
+        .items
+        .iter()
+        .filter_map(|item| {
+            let package = bytes(&item.key_package).ok()?;
+            let named = match device.key_package_device(&package) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::info!("e2ee: a key package of {account} was refused: {e}");
+                    return None;
+                }
+            };
+            let id = named.device_id.to_hex();
+            let current = named.account.eq_ignore_ascii_case(account)
+                && listed.as_ref().is_none_or(|l| l.contains(&id));
+            if !current {
+                log::warn!(
+                    "e2ee: a key package labelled {} of {account} is of {} device {id}: left out",
+                    item.device_id,
+                    named.account
+                );
+                return None;
+            }
+            if skip == Some(id.as_str()) || only.is_some_and(|o| !o.contains(&id)) {
+                return None;
+            }
+            Some(Vetted {
+                package,
+                device: named,
+            })
+        })
+        .collect()
+}
+
+/// Packages and the devices they are of, for a call that adds them.
+pub(super) fn split(vetted: Vec<Vetted>) -> (Vec<Vec<u8>>, Vec<DeviceRef>) {
+    vetted.into_iter().map(|v| (v.package, v.device)).unzip()
 }
 
 /// A group id as text: 32 lowercase hex digits (`docs/wire.md` 7.6).
@@ -1930,37 +1984,36 @@ impl Engine {
             Err(e) => return Err(core_err(e)),
         }
         let me = device.device_id().to_hex();
-        // Their own signed list says which of their devices are current.
-        let listed = theirs.device_list.as_ref().and_then(|l| {
-            let blob = bytes(&l.list).ok()?;
-            device.check_device_list(&blob).ok()
-        });
-        let current = |id: &str| {
-            listed
-                .as_ref()
-                .is_none_or(|l| l.devices.iter().any(|d| d.to_hex() == id))
-        };
+        // Their own signed list says which of their devices are current, and
+        // each package's own certificate which device it is.
+        let theirs_network = theirs.source == c::E2EEClaimSource::Network;
+        let theirs = vet_claim(device, peer, &theirs, None, None);
+        if theirs.is_empty() {
+            return Err("peer-not-set-up".into());
+        }
+        let mine = vet_claim(device, &inner.account, &ours, Some(&me), None);
         let mut targets: Vec<(String, String)> = Vec::new();
         let mut packages = Vec::new();
-        for item in theirs.items.iter().filter(|i| current(&i.device_id)) {
-            packages.push(bytes(&item.key_package).map_err(api_err)?);
-            targets.push((peer.to_string(), item.device_id.clone()));
+        let mut expected = Vec::new();
+        for v in theirs {
+            targets.push((peer.to_string(), v.device.device_id.to_hex()));
+            packages.push(v.package);
+            expected.push(v.device);
         }
-        let mine: Vec<&c::E2EEClaimedPackage> = other_devices(device, &ours, &me).collect();
-        if theirs.source == c::E2EEClaimSource::Network {
+        if theirs_network {
             // Their keys are on another IRCord server: the chat is carried
             // over IRC. The backend hands the Welcome to this account's
             // other devices itself.
-            for item in &mine {
-                packages.push(bytes(&item.key_package).map_err(api_err)?);
-            }
-            let dms = device.groups();
+            let (p, e) = split(mine);
+            packages.extend(p);
+            expected.extend(e);
+            let dms = inner.device.as_ref().ok_or("not-ready")?.groups();
             let older: Option<String> = dms
                 .into_iter()
                 .filter(|(_, p)| p == peer)
                 .find_map(|(g, _)| Self::chat(inner, &g).map(|c| c.name.clone()));
             let group = self
-                .new_chat(inner, conversation, peer, &packages, older)
+                .new_chat(inner, conversation, peer, &packages, &expected, older)
                 .await?;
             let record = Conversation {
                 conversation: conversation.to_string(),
@@ -1976,12 +2029,15 @@ impl Engine {
             self.publish_conversation(inner, &record);
             return Ok(group);
         }
-        for item in &mine {
-            packages.push(bytes(&item.key_package).map_err(api_err)?);
-            targets.push((inner.account.clone(), item.device_id.clone()));
+        for v in mine {
+            targets.push((inner.account.clone(), v.device.device_id.to_hex()));
+            packages.push(v.package);
+            expected.push(v.device);
         }
         let device = inner.device.as_mut().ok_or("not-ready")?;
-        let started = device.start_dm(peer, &packages).map_err(core_err)?;
+        let started = device
+            .start_dm(peer, &packages, &expected)
+            .map_err(core_err)?;
         let group = group_hex(&started.group_id);
         let epoch = device.epoch(&started.group_id).unwrap_or(1) as i64;
         let welcome = encode(&started.welcome);
@@ -2979,7 +3035,7 @@ async fn run(weak: Weak<Shared>) {
 
 #[cfg(test)]
 mod tests {
-    /// `test-vectors/group-ids.json` of ircord/e2ee at 37af0c4 (the pinned core).
+    /// `test-vectors/group-ids.json` of ircord/e2ee at 9f68f92 (the pinned core).
     const GROUP_IDS: &str = include_str!("testdata/group-ids.json");
 
     #[test]
