@@ -11,10 +11,15 @@
 //! session of its own (`POST /api/v1/auth/handoff/exchange`), which shows up
 //! as its own device.
 //!
-//! The listener takes connections on 127.0.0.1 only, answers anything but
-//! `GET /callback` with 404 and keeps waiting, and gives up after
-//! [`WAIT`]. Only the app knows the verifier, so a code that reached the
-//! port from anywhere else is useless without it.
+//! The listener takes connections on 127.0.0.1 only and serves them side by
+//! side, so a connection that sends nothing (a browser's preconnect, another
+//! local program) cannot hold up the browser's return. It answers anything
+//! but the browser's own navigation to `GET /callback` with 404 and keeps
+//! waiting: the `Host` must be this port on 127.0.0.1 (no DNS rebinding),
+//! and a request the browser marks as fetched for something other than a
+//! document (an `<img>` on some page guessing the port) does not count. It
+//! gives up after [`WAIT`]. Only the app knows the verifier, so a code that
+//! reached the port from anywhere else is useless without it.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -35,7 +40,7 @@ pub const CALLBACK: &str = "/callback";
 /// How long the app waits for the browser.
 pub const WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long one connection may take to send its request.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The most of a request the listener reads.
 const MAX_REQUEST: usize = 8 * 1024;
 
@@ -49,6 +54,9 @@ pub enum BrowserSignInError {
     TimedOut,
     #[error("Could not wait for the browser: {0}")]
     Listen(String),
+    /// Signed in, but the session could not be kept in the credential store.
+    #[error("{0}")]
+    Store(String),
     #[error(transparent)]
     Api(#[from] ApiError),
 }
@@ -104,7 +112,17 @@ impl BrowserSignIn {
     /// Returns the cookie pair (also set on `api`), to store as a password
     /// sign-in's is.
     pub async fn finish(self, api: &Api, done: &ReturnPage) -> Result<String, BrowserSignInError> {
-        let answer = tokio::time::timeout(WAIT, self.callback(done))
+        self.finish_within(WAIT, api, done).await
+    }
+
+    /// [`finish`](Self::finish), giving up after `wait`.
+    pub async fn finish_within(
+        self,
+        wait: Duration,
+        api: &Api,
+        done: &ReturnPage,
+    ) -> Result<String, BrowserSignInError> {
+        let answer = tokio::time::timeout(wait, self.callback(done))
             .await
             .map_err(|_| BrowserSignInError::TimedOut)??;
         match answer {
@@ -114,15 +132,29 @@ impl BrowserSignIn {
     }
 
     /// Take connections until one is `GET /callback` with a code or an error.
+    /// Connections are served side by side, so a slow one holds up no other.
     async fn callback(&self, done: &ReturnPage) -> Result<Callback, BrowserSignInError> {
+        use futures::StreamExt as _;
+        let host = format!("127.0.0.1:{}", self.port());
+        let mut serving = futures::stream::FuturesUnordered::new();
+        let mut failures = 0;
         loop {
-            let (stream, _) = self
-                .listener
-                .accept()
-                .await
-                .map_err(|e| BrowserSignInError::Listen(e.to_string()))?;
-            if let Some(answer) = serve(stream, done).await {
-                return Ok(answer);
+            tokio::select! {
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, _)) => serving.push(serve(stream, &host, done)),
+                    Err(e) => {
+                        failures += 1;
+                        if failures > 8 {
+                            return Err(BrowserSignInError::Listen(e.to_string()));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                },
+                Some(answer) = serving.next(), if !serving.is_empty() => {
+                    if let Some(answer) = answer {
+                        return Ok(answer);
+                    }
+                }
             }
         }
     }
@@ -158,18 +190,39 @@ fn parse_target(target: &str) -> Option<Callback> {
     param("error").map(|_| Callback::Cancelled)
 }
 
+/// What a request head asks of the app: the callback only when it is the
+/// browser's navigation to `host`.
+fn parse_head(head: &str, host: &str) -> Option<Callback> {
+    let mut lines = head.split("\r\n");
+    let mut parts = lines.next()?.split(' ');
+    let target = match (parts.next(), parts.next()) {
+        (Some("GET"), Some(target)) => target,
+        _ => return None,
+    };
+    let header = |name: &str| {
+        head.split("\r\n").skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    };
+    if header("host").as_deref() != Some(host) {
+        return None;
+    }
+    if header("sec-fetch-dest").is_some_and(|d| !d.eq_ignore_ascii_case("document")) {
+        return None;
+    }
+    parse_target(target)
+}
+
 /// Read one request and answer it; `Some` when it was the callback.
-async fn serve(mut stream: TcpStream, done: &ReturnPage) -> Option<Callback> {
+async fn serve(mut stream: TcpStream, host: &str, done: &ReturnPage) -> Option<Callback> {
     let head = tokio::time::timeout(READ_TIMEOUT, read_head(&mut stream))
         .await
         .ok()
         .flatten();
-    let line = head.as_deref().and_then(|h| h.lines().next()).unwrap_or("");
-    let mut parts = line.split(' ');
-    let answer = match (parts.next(), parts.next()) {
-        (Some("GET"), Some(target)) => parse_target(target),
-        _ => None,
-    };
+    let answer = head.as_deref().and_then(|h| parse_head(h, host));
     let response = match answer {
         Some(_) => {
             let body = return_page(done);
@@ -263,6 +316,93 @@ mod tests {
         assert_eq!(parse_target("/callback"), None);
         assert_eq!(parse_target("/favicon.ico"), None);
         assert_eq!(parse_target("/callbackx?code=abc"), None);
+    }
+
+    #[test]
+    fn only_the_browsers_own_navigation_to_this_port_counts() {
+        let host = "127.0.0.1:4000";
+        let get = |headers: &str| format!("GET /callback?code=c HTTP/1.1\r\n{headers}\r\n");
+        let code = Some(Callback::Code("c".into()));
+        assert_eq!(parse_head(&get("Host: 127.0.0.1:4000\r\n"), host), code);
+        assert_eq!(
+            parse_head(
+                &get("host: 127.0.0.1:4000\r\nSec-Fetch-Dest: document\r\n"),
+                host
+            ),
+            code
+        );
+        // Another name for the port (DNS rebinding), or none.
+        assert_eq!(parse_head(&get("Host: evil.example:4000\r\n"), host), None);
+        assert_eq!(parse_head(&get(""), host), None);
+        // An image or script some page points at the port.
+        assert_eq!(
+            parse_head(
+                &get("Host: 127.0.0.1:4000\r\nSec-Fetch-Dest: image\r\n"),
+                host
+            ),
+            None
+        );
+        assert_eq!(
+            parse_head(
+                "POST /callback?code=c HTTP/1.1\r\nHost: 127.0.0.1:4000\r\n\r\n",
+                host
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_idle_connection_does_not_hold_up_the_browser() {
+        let rt = runtime().unwrap();
+        let server = CannedServer::start(&rt);
+        server.route_reply(
+            "POST",
+            "/api/v1/auth/handoff/exchange",
+            Reply::json(200, json!({"account": {"id": "a1", "username": "me"}}))
+                .with_header("Set-Cookie", "ircord_session=s; Path=/"),
+        );
+        let handoff = rt
+            .block_on(BrowserSignIn::start(&server.address()))
+            .unwrap();
+        let api = Api::new(server.address());
+        let port = handoff.port();
+        let done = return_text();
+        let waiting = rt.spawn(async move { handoff.finish(&api, &done).await });
+        let _idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let started = std::time::Instant::now();
+        let image = rt.block_on(async {
+            reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{port}/callback?error=cancelled"))
+                .header("Sec-Fetch-Dest", "image")
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+        assert_eq!(image, 404, "an image does not end the wait");
+        assert_eq!(rt.block_on(visit(port, "/callback?code=c")).0, 200);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(rt.block_on(waiting).unwrap().unwrap(), "ircord_session=s");
+    }
+
+    #[test]
+    fn gives_up_when_the_browser_never_comes_back() {
+        let rt = runtime().unwrap();
+        let server = CannedServer::start(&rt);
+        let handoff = rt
+            .block_on(BrowserSignIn::start(&server.address()))
+            .unwrap();
+        let api = Api::new(server.address());
+        let result =
+            rt.block_on(handoff.finish_within(Duration::from_millis(100), &api, &return_text()));
+        assert!(
+            matches!(result, Err(BrowserSignInError::TimedOut)),
+            "{result:?}"
+        );
     }
 
     #[test]

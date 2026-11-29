@@ -51,6 +51,19 @@ fn click(f: &Fixture, cx: &mut TestAppContext, id: &str) {
     cx.run_until_parked();
 }
 
+fn type_into(f: &Fixture, cx: &mut TestAppContext, id: &str, text: &str) {
+    shows(f, cx, id);
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(gpui_kit::ElementId::Name(id.to_string().into()), cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input(text, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
 /// A signed-out server whose registration policy says whether it has
 /// passkeys, and whose hand-off exchange takes `code` with the verifier of
 /// the challenge the app opened the page with.
@@ -72,6 +85,16 @@ fn serve(server: &CannedServer, passkeys: bool) {
         200,
         json!({"registrationEnabled": true, "registrationKeyRequired": false, "passkeys": passkeys}),
     );
+}
+
+/// No shown control on the sign-in screen lacks a role, a name or keyboard reach.
+fn audited(f: &Fixture, cx: &mut TestAppContext) {
+    let problems = cx
+        .update_window(f.window, |_, window, cx| {
+            crate::audit::audit("sign-in", window, cx)
+        })
+        .unwrap();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 fn choose_server(f: &Fixture, cx: &mut TestAppContext) {
@@ -118,6 +141,8 @@ fn come_back(port: u16, target: &str) -> String {
 fn signs_in_through_the_browser_with_the_code_the_page_hands_back(cx: &mut TestAppContext) {
     let f = open_with(cx, false, |s| serve(s, true));
     choose_server(&f, cx);
+    shows(&f, cx, "browser-sign-in");
+    audited(&f, cx);
     click(&f, cx, "browser-sign-in");
 
     let page = opened(cx);
@@ -128,6 +153,7 @@ fn signs_in_through_the_browser_with_the_code_the_page_hands_back(cx: &mut TestA
     let port: u16 = param(&page, "port").parse().unwrap();
     shows(&f, cx, "browser-waiting");
     shows(&f, cx, "browser-reopen");
+    audited(&f, cx);
 
     f.server.route_fn("POST", "/api/v1/auth/handoff/exchange", move |r| {
         let body = r.json();
@@ -207,4 +233,37 @@ fn a_server_without_passkeys_offers_only_the_password(cx: &mut TestAppContext) {
         assert_eq!(find(&f, cx, "browser-sign-in", |_| ()), None);
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[gpui_kit::test]
+fn signing_in_with_the_password_stops_the_browser_wait(cx: &mut TestAppContext) {
+    let f = open_with(cx, false, |s| {
+        serve(s, true);
+        s.route_reply(
+            "POST",
+            "/api/v1/auth/login",
+            Reply::json(
+                200,
+                json!({"account": {"id": "a1", "username": "me", "createdAt": "", "expiresAt": "", "lastSeenAt": ""}}),
+            )
+            .with_header("Set-Cookie", &format!("{CANNED_COOKIE}; Path=/; HttpOnly")),
+        );
+    });
+    choose_server(&f, cx);
+    click(&f, cx, "browser-sign-in");
+    let port: u16 = param(&opened(cx), "port").parse().unwrap();
+    shows(&f, cx, "browser-waiting");
+    type_into(&f, cx, "username", "me");
+    type_into(&f, cx, "password", "secret");
+    click(&f, cx, "submit");
+    // The wait ends as the password is sent, so only one sign-in runs.
+    let deadline = Instant::now() + WAIT;
+    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(Instant::now() < deadline, "the port stayed open");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait(cx, "signed in", |cx| {
+        matches!(f.session.read(cx).phase, Phase::SignedIn { .. })
+    });
 }

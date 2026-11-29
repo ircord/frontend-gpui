@@ -262,7 +262,7 @@ impl SignInView {
             let cookie = handoff.finish(&api, &done).await?;
             store
                 .save(api.server(), &cookie)
-                .map_err(|e| BrowserSignInError::Listen(e.to_string()))?;
+                .map_err(|e| BrowserSignInError::Store(e.to_string()))?;
             Ok::<_, BrowserSignInError>(cookie)
         });
         self.browser_ticket += 1;
@@ -307,7 +307,13 @@ impl SignInView {
                     s.start(server, cookie, cx);
                 }
                 // Stopped here or declined on the page: nothing to say.
-                Err(_) | Ok(Err(BrowserSignInError::Cancelled)) => {}
+                Err(e) if e.is_cancelled() => {}
+                Ok(Err(BrowserSignInError::Cancelled)) => {}
+                Err(e) => {
+                    log::warn!("browser sign-in: {e}");
+                    s.error = Some(t!("core-signin-browser-failed").into());
+                    cx.notify();
+                }
                 Ok(Err(BrowserSignInError::TimedOut)) => {
                     s.error = Some(t!("core-signin-browser-timed-out").into());
                     cx.notify();
@@ -316,8 +322,13 @@ impl SignInView {
                     s.error = Some(error_text(&e));
                     cx.notify();
                 }
-                Ok(Err(e)) => {
-                    s.error = Some(e.to_string());
+                Ok(Err(BrowserSignInError::Listen(e))) => {
+                    s.error = Some(t!("core-signin-browser-listen-failed", error = e));
+                    cx.notify();
+                }
+                // As a password sign-in shows it: the store's own words.
+                Ok(Err(BrowserSignInError::Store(e))) => {
+                    s.error = Some(e);
                     cx.notify();
                 }
             });
@@ -509,6 +520,8 @@ impl SignInView {
         } else if self.mode == Mode::SignUp {
             self.sign_up(_window, cx);
         } else {
+            // One sign-in at a time: the password takes over from the browser.
+            self.cancel_browser(cx);
             let username = self.username.read(cx).value().to_string();
             let password = self.password.read(cx).value().to_string();
             self.session
