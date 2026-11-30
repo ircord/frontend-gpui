@@ -938,6 +938,13 @@ fn a_server_without_the_hand_off_hides_the_passkey_and_cancel_stops_waiting(
     type_new_password(&f, cx, "a-new-password");
     click(&f, cx, "change-password");
     let page = opened_page(cx, "/desktop/confirm?", None);
+    // One confirmation at a time: nothing else that would start one works.
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("change-password").disabled() == Some(true));
+        assert!(window.find("delete-account-button").disabled() == Some(true));
+    })
+    .unwrap();
     click(&f, cx, "password-passkey-cancel");
     assert!(!present(&f, cx, "password-passkey-waiting"));
     assert!(!present(&f, cx, "password-error"), "a cancel says nothing");
@@ -951,6 +958,28 @@ fn a_server_without_the_hand_off_hides_the_passkey_and_cancel_stops_waiting(
     wait(cx, "the port closes", move |_| {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
     });
+
+    // Too many confirmations waiting (or no passkey left): the server says
+    // which, and the list is read again.
+    let reads = f.server.requests_to("GET", "/api/v1/auth/passkeys").len();
+    f.server.route_reply(
+        "POST",
+        HANDOFFS,
+        Reply::problem(409, "too many passkey confirmations are waiting"),
+    );
+    click(&f, cx, "change-password");
+    shows_label(
+        &f,
+        cx,
+        "password-error",
+        "Couldn’t confirm with your passkey: too many passkey confirmations are waiting",
+    );
+    f.server
+        .wait_for_nth("GET", "/api/v1/auth/passkeys", reads + 1, WAIT);
+    assert!(
+        present(&f, cx, "password-passkey-hint"),
+        "still with a passkey"
+    );
 
     // A server older than the hand-off: say so, and ask for the password.
     f.server

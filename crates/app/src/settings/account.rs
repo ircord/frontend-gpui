@@ -177,8 +177,10 @@ pub struct AccountView {
     /// The server has no confirmation hand-off: no passkey in place of the
     /// password here.
     confirm_off: bool,
-    /// Waiting for the browser to confirm with a passkey, and what for.
-    confirming: Option<(ConfirmFor, tokio::task::AbortHandle)>,
+    /// A passkey confirmation under way.
+    confirming: Option<Confirm>,
+    /// The newest confirmation's ticket.
+    confirm_tickets: u64,
     /// Devices being signed out.
     signing_out: Vec<String>,
     device_errors: HashMap<String, String>,
@@ -242,6 +244,7 @@ impl AccountView {
             use_passkey: false,
             confirm_off: false,
             confirming: None,
+            confirm_tickets: 0,
             signing_out: Vec::new(),
             device_errors: HashMap::new(),
             notice: None,
@@ -534,7 +537,9 @@ impl AccountView {
     }
 
     /// Confirm with a passkey in the browser, then change the password to
-    /// `new` or delete the account with that confirmation.
+    /// `new` or delete the account with that confirmation. Cancel stops the
+    /// wait for the browser; once the browser has confirmed, the change is
+    /// sent and there is nothing left to cancel.
     fn confirm_with_passkey(
         &mut self,
         purpose: ConfirmFor,
@@ -555,56 +560,99 @@ impl AccountView {
             body: t!("settings-account-passkey-return-body").into(),
         };
         let (opened, page) = futures::channel::oneshot::channel();
+        let wait_api = api.clone();
         let task = runtime.spawn(async move {
-            let confirm = BrowserConfirm::start(&api, purpose)
+            let confirm = BrowserConfirm::start(&wait_api, purpose)
                 .await
                 .map_err(Confirming::Start)?;
             let _ = opened.send(confirm.page().to_string());
-            let confirmation = confirm
-                .finish(&api, &done)
+            confirm
+                .finish(&wait_api, &done)
                 .await
-                .map_err(Confirming::Wait)?;
-            let proof = Proof::Passkey(&confirmation);
-            match new {
-                Some(new) => api.change_password_by(proof, &new).await,
-                None => api.delete_account_by(proof).await,
-            }
-            .map_err(Confirming::Send)
+                .map_err(Confirming::Wait)
         });
-        self.confirming = Some((purpose, task.abort_handle()));
+        self.confirm_tickets += 1;
+        let ticket = self.confirm_tickets;
+        self.confirming = Some(Confirm {
+            purpose,
+            ticket,
+            wait: Some(task.abort_handle()),
+        });
         match purpose {
-            ConfirmFor::Password => self.changing = true,
-            ConfirmFor::DeleteAccount => {
-                self.deleting = true;
-                self.delete_error = None;
-            }
+            ConfirmFor::Password => self.password_error = None,
+            ConfirmFor::DeleteAccount => self.delete_error = None,
         }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(page) = page.await {
-                let _ = cx.update(|_, cx| cx.open_url(&page));
+                // Not when Cancel came first.
+                let _ = this.update_in(cx, |this, _, cx| {
+                    if this.is_current(ticket) {
+                        cx.open_url(&page);
+                    }
+                });
             }
-            let result = task.await;
+            let confirmation = match task.await {
+                Ok(Ok(confirmation)) => confirmation,
+                other => {
+                    let result = other.map(|r| r.map(|_| ()));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.confirmed(ticket, purpose, result, window, cx)
+                    });
+                    return;
+                }
+            };
+            // The browser confirmed: send the change, with no Cancel.
+            let send = this.update_in(cx, |this, _, cx| {
+                let confirm = this.confirming.as_mut().filter(|c| c.ticket == ticket)?;
+                confirm.wait = None;
+                match purpose {
+                    ConfirmFor::Password => this.changing = true,
+                    ConfirmFor::DeleteAccount => this.deleting = true,
+                }
+                cx.notify();
+                Some(runtime.spawn(async move {
+                    let proof = Proof::Passkey(&confirmation);
+                    match new {
+                        Some(new) => api.change_password_by(proof, &new).await,
+                        None => api.delete_account_by(proof).await,
+                    }
+                    .map_err(Confirming::Send)
+                }))
+            });
+            let Ok(Some(send)) = send else {
+                return;
+            };
+            let result = send.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.confirmed(purpose, result, window, cx)
+                this.confirmed(ticket, purpose, result, window, cx)
             });
         })
         .detach();
     }
 
+    /// Whether `ticket` is the passkey confirmation under way: one cancelled
+    /// or replaced since changes nothing.
+    fn is_current(&self, ticket: u64) -> bool {
+        self.confirming.as_ref().is_some_and(|c| c.ticket == ticket)
+    }
+
     /// The passkey confirmation ended: say how, as the password would.
     fn confirmed(
         &mut self,
+        ticket: u64,
         purpose: ConfirmFor,
         result: Result<Result<(), Confirming>, tokio::task::JoinError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_current(ticket) {
+            return;
+        }
         self.confirming = None;
         self.changing = false;
         self.deleting = false;
         let error = match result {
-            // Cancel here already ended it.
             Err(e) if e.is_cancelled() => None,
             Err(e) => Some(e.to_string()),
             Ok(Ok(())) => {
@@ -642,10 +690,11 @@ impl AccountView {
                 self.use_passkey = false;
                 t!("settings-account-passkey-unavailable").into()
             }
+            // No passkey any more, or too many confirmations waiting: the
+            // server says which. The list shows whether any are left.
             Confirming::Start(e) if status(&e) == Some(409) => {
-                self.use_passkey = false;
                 self.load_passkeys(cx);
-                t!("settings-account-passkey-none").into()
+                t!("settings-account-passkey-failed", error = e.to_string())
             }
             Confirming::Wait(BrowserSignInError::TimedOut) => {
                 t!("settings-account-passkey-timed-out").into()
@@ -662,13 +711,20 @@ impl AccountView {
     }
 
     /// Stop waiting for the browser; its loopback listener goes with it.
+    /// Once the browser has confirmed there is no wait left to stop.
     fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, wait)) = self.confirming.take() {
+        if let Some(wait) = self.confirming.as_ref().and_then(|c| c.wait.clone()) {
             wait.abort();
+            self.confirming = None;
+            cx.notify();
         }
-        self.changing = false;
-        self.deleting = false;
-        cx.notify();
+    }
+
+    /// Waiting for the browser (not yet sending) for `purpose`.
+    fn waiting_for(&self, purpose: ConfirmFor) -> bool {
+        self.confirming
+            .as_ref()
+            .is_some_and(|c| c.purpose == purpose && c.wait.is_some())
     }
 
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -676,7 +732,7 @@ impl AccountView {
     }
 
     fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let passkey = self.passkey_offered();
+        let passkey = self.passkey_offered() && self.confirming.is_none();
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let this = cx.entity();
         let focus = std::cell::Cell::new(true);
@@ -1008,6 +1064,15 @@ fn note<T: Into<SharedString>>(
         .test_support()
 }
 
+/// A passkey confirmation under way.
+struct Confirm {
+    purpose: ConfirmFor,
+    ticket: u64,
+    /// Stops the wait for the browser; `None` once the browser has confirmed
+    /// and the change is being sent.
+    wait: Option<tokio::task::AbortHandle>,
+}
+
 /// Where a passkey confirmation failed.
 #[derive(Debug)]
 enum Confirming {
@@ -1115,7 +1180,8 @@ impl AccountView {
         let with_passkey = self.with_passkey();
         let ready = (with_passkey || !self.current.read(cx).value().is_empty())
             && self.new.read(cx).value().chars().count() >= 8
-            && !self.changing;
+            && !self.changing
+            && self.confirming.is_none();
         let mut form = div().max_w(px(420.)).flex().flex_col().gap_2();
         form = if with_passkey {
             form.child(note(
@@ -1144,7 +1210,7 @@ impl AccountView {
                         } else {
                             t!("settings-account-use-passkey")
                         })
-                        .disabled(self.changing)
+                        .disabled(self.changing || self.confirming.is_some())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.use_passkey = !this.use_passkey;
                             this.password_error = None;
@@ -1167,8 +1233,8 @@ impl AccountView {
                     .text_color(theme.faint)
                     .child(t!("settings-account-new-password-help")),
             );
-        if matches!(self.confirming, Some((ConfirmFor::Password, _))) {
-            form = form.child(self.waiting("password", theme, cx));
+        if self.waiting_for(ConfirmFor::Password) {
+            form = form.child(self.waiting(ConfirmFor::Password, theme, cx));
         }
         if let Some(error) = &self.password_error {
             form = form.child(note("password-error", error.clone(), theme.danger, true));
@@ -1207,13 +1273,13 @@ impl AccountView {
     /// Waiting for the browser's passkey confirmation, with Cancel.
     fn waiting(
         &self,
-        what: &'static str,
+        purpose: ConfirmFor,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (note_id, cancel_id) = match what {
-            "password" => ("password-passkey-waiting", "password-passkey-cancel"),
-            _ => ("delete-passkey-waiting", "delete-passkey-cancel"),
+        let (note_id, cancel_id) = match purpose {
+            ConfirmFor::Password => ("password-passkey-waiting", "password-passkey-cancel"),
+            ConfirmFor::DeleteAccount => ("delete-passkey-waiting", "delete-passkey-cancel"),
         };
         div()
             .flex()
@@ -1461,12 +1527,12 @@ impl AccountView {
                     } else {
                         t!("settings-account-delete")
                     })
-                    .disabled(self.deleting)
+                    .disabled(self.deleting || self.confirming.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
                 theme,
             ));
-        if matches!(self.confirming, Some((ConfirmFor::DeleteAccount, _))) {
-            rows = rows.child(self.waiting("delete", theme, cx));
+        if self.waiting_for(ConfirmFor::DeleteAccount) {
+            rows = rows.child(self.waiting(ConfirmFor::DeleteAccount, theme, cx));
         }
         if let Some(error) = &self.delete_error {
             rows = rows.child(note("delete-error", error.clone(), theme.danger, true));

@@ -72,7 +72,6 @@ settings-account-passkey-return-body = You can close this tab. IRCord finishes i
 settings-account-passkey-timed-out = The browser didn’t confirm in time. Try again.
 settings-account-passkey-expired = That confirmation expired or was already used. Try again.
 settings-account-passkey-unavailable = This server can’t confirm a passkey for the app. Use your password.
-settings-account-passkey-none = Your account has no passkey any more. Use your password.
 settings-account-passkey-failed = Couldn’t confirm with your passkey: { $error }
 
 # Passkeys (Account), in the web client's words

@@ -417,8 +417,9 @@ pub struct BrowserConfirm {
 
 impl BrowserConfirm {
     /// Start a confirmation hand-off on `api`'s session and listen for the
-    /// browser. 409: the account has no passkey; 404: the server has
-    /// passkeys off or no hand-off for confirmations.
+    /// browser. 409: the account has no passkey, or too many hand-offs are
+    /// waiting; 404: the server has passkeys off or no hand-off for
+    /// confirmations.
     pub async fn start(api: &Api, purpose: ConfirmFor) -> Result<Self, BrowserSignInError> {
         let handoff = api.start_confirm_handoff().await?;
         if handoff.id.is_empty() {
@@ -485,8 +486,8 @@ impl BrowserConfirm {
                 match api.collect_confirm_handoff(&self.handoff).await {
                     Ok(Some(confirmation)) => return Ok(Zeroizing::new(confirmation)),
                     Ok(None) => {}
-                    // A dropped connection while waiting: ask again next time.
-                    Err(ApiError::Network(e)) if !back => log::debug!("confirm hand-off: {e}"),
+                    // A dropped connection: ask again next time, until `wait` ends.
+                    Err(ApiError::Network(e)) => log::debug!("confirm hand-off: {e}"),
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -1095,6 +1096,9 @@ mod tests {
     }
 
     const NEVER: Duration = Duration::from_secs(3600);
+    /// Long enough for the browser's return in a test, short enough that a
+    /// return the app missed fails quickly.
+    const SHORT: Duration = Duration::from_secs(5);
 
     #[test]
     fn only_the_confirm_pages_word_counts_for_a_confirmation() {
@@ -1132,7 +1136,7 @@ mod tests {
         let port = confirm.port();
         let done = return_text();
         let waiting =
-            rt.spawn(async move { confirm.finish_within(WAIT, NEVER, &api, &done).await });
+            rt.spawn(async move { confirm.finish_within(SHORT, NEVER, &api, &done).await });
         rt.block_on(async {
             assert_eq!(visit(port, "/callback?code=abc").await.0, 404);
             let (status, body) = visit(port, "/callback?confirmed=1").await;
@@ -1161,7 +1165,7 @@ mod tests {
         let done = return_text();
         let every = Duration::from_millis(20);
         let waiting =
-            rt.spawn(async move { confirm.finish_within(WAIT, every, &api, &done).await });
+            rt.spawn(async move { confirm.finish_within(SHORT, every, &api, &done).await });
         // The page has not confirmed yet: the app keeps asking.
         server.wait_for_nth("POST", COLLECT, 2, Duration::from_secs(5));
         assert!(!waiting.is_finished());
@@ -1181,7 +1185,7 @@ mod tests {
         let port = confirm.port();
         let done = return_text();
         let waiting =
-            rt.spawn(async move { confirm.finish_within(WAIT, NEVER, &api, &done).await });
+            rt.spawn(async move { confirm.finish_within(SHORT, NEVER, &api, &done).await });
         assert_eq!(rt.block_on(visit(port, "/callback?error=cancelled")).0, 200);
         let result = rt.block_on(waiting).unwrap();
         assert!(
@@ -1202,7 +1206,7 @@ mod tests {
         let port = confirm.port();
         let done = return_text();
         let waiting =
-            rt.spawn(async move { confirm.finish_within(WAIT, NEVER, &api, &done).await });
+            rt.spawn(async move { confirm.finish_within(SHORT, NEVER, &api, &done).await });
         rt.block_on(visit(port, "/callback?confirmed=1"));
         let error = rt.block_on(waiting).unwrap().unwrap_err();
         assert!(

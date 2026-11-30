@@ -197,8 +197,9 @@ impl Api {
 
     /// `POST /auth/passkeys/confirmation-handoffs`: ask for a confirmation
     /// a browser page makes with a passkey and this session collects. 409:
-    /// the account has no passkey; 404: the server has passkeys off, or is
-    /// older than the hand-off.
+    /// the account has no passkey, or too many hand-offs are waiting (each
+    /// lasts minutes); 404: the server has passkeys off, or is older than
+    /// the hand-off.
     pub async fn start_confirm_handoff(&self) -> Result<c::ConfirmHandoff, ApiError> {
         self.call(
             Method::POST,
