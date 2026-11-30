@@ -61,6 +61,39 @@ settings-account-delete-title = Delete your account?
 settings-account-delete-body = Your networks, saved logins, history and settings are deleted for good. Enter your password to confirm.
 settings-account-deleting = Deleting…
 
+# Passkeys (Account), in the web client's words
+settings-passkeys = Passkeys
+settings-passkeys-description = Sign in with your fingerprint, face or device PIN.
+settings-passkeys-keywords = passkey, security key, fingerprint, face, biometric, webauthn, sign in
+settings-passkeys-intro = Sign in with your fingerprint, face or device PIN instead of your password. Your password still works, and it is still your login on the server’s IRC network.
+settings-passkeys-off = This server has passkeys turned off.
+settings-passkeys-loading = Loading passkeys…
+settings-passkeys-load-failed = Couldn’t load your passkeys: { $error }
+settings-passkeys-list = Your passkeys
+settings-passkeys-none = No passkeys yet.
+settings-passkeys-add-second = Add a second passkey on another device. Then you can still sign in if you lose this one.
+settings-passkeys-added = Added { $date }
+settings-passkeys-last-used = last used { $date }
+settings-passkeys-never-used = not used yet
+settings-passkeys-synced = syncs between devices
+settings-passkeys-encryption = adds devices to encrypted chats
+settings-passkeys-add = Add a passkey
+settings-passkeys-add-in-browser = Your browser opens IRCord. Sign in there if it asks, then choose Add a passkey under Settings → Account → Passkeys. The new passkey shows here when you come back to the app.
+settings-passkeys-rename = Rename
+settings-passkeys-rename-named = Rename { $name }
+settings-passkeys-rename-title = Rename passkey
+settings-passkeys-name = Passkey name
+settings-passkeys-save = Save
+settings-passkeys-renamed = Passkey renamed to “{ $name }”.
+settings-passkeys-remove = Remove
+settings-passkeys-remove-named = Remove { $name }
+settings-passkeys-remove-title = Remove “{ $name }”?
+settings-passkeys-remove-body = This passkey can no longer sign in. Your password and other passkeys still work.
+settings-passkeys-remove-last-body = This is your only passkey. After you remove it, you need your password to sign in.
+settings-passkeys-remove-encryption-body = This passkey can add devices to your encrypted chats. Without it you will need another device and a code. Removing it does not take the keys back from a device it already added. If someone else may have used it, start fresh in Settings → Encryption.
+settings-passkeys-removed = Passkey “{ $name }” removed.
+settings-passkeys-failed = Couldn’t change the passkey: { $error }
+
 # Devices
 settings-devices = Devices & sessions
 settings-devices-label = Signed-in devices

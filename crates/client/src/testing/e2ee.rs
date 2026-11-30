@@ -134,6 +134,9 @@ struct State {
     slow: HashMap<String, std::time::Duration>,
     /// Accounts whose passkey wrap uploads answer only after this long.
     slow_wraps: HashMap<String, std::time::Duration>,
+    /// Accounts whose list of wraps answers only after this long, read as
+    /// it is then.
+    slow_wrap_lists: HashMap<String, std::time::Duration>,
     /// account → its passkeys: (ID, name, credential ID in base64).
     passkeys: HashMap<String, Vec<(String, String, String)>>,
     /// (account, passkey ID) → (generation, wrap in base64).
@@ -247,6 +250,16 @@ impl E2eeBackend {
             .lock()
             .unwrap()
             .slow
+            .insert(account.to_string(), delay);
+    }
+
+    /// From now on listing `account`'s passkey wraps takes `delay`; the
+    /// answer is read when the delay is over.
+    pub fn slow_wrap_lists(&self, account: &str, delay: std::time::Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .slow_wrap_lists
             .insert(account.to_string(), delay);
     }
 
@@ -487,7 +500,17 @@ impl E2eeBackend {
         route("GET", "/api/v1/e2ee/devices/*/approvals", list_approvals);
         route("DELETE", "/api/v1/e2ee/approvals/*", delete_approval);
         route("PUT", "/api/v1/e2ee/device-list", put_device_list);
-        route("GET", "/api/v1/e2ee/passkey-wraps", list_wraps);
+        {
+            let state = self.state.clone();
+            let me = me.clone();
+            server.route_fn("GET", "/api/v1/e2ee/passkey-wraps", move |r| {
+                let delay = state.lock().unwrap().slow_wrap_lists.get(&me).copied();
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                }
+                list_wraps(&mut state.lock().unwrap(), &me, r)
+            });
+        }
         route("GET", "/api/v1/e2ee/passkey-wraps/*", get_wrap);
         {
             let state = self.state.clone();
@@ -505,6 +528,8 @@ impl E2eeBackend {
         route("GET", "/api/v1/e2ee/record", get_record);
         route("PUT", "/api/v1/e2ee/record", put_record);
         route("GET", "/api/v1/auth/passkeys", list_passkeys);
+        route("PATCH", "/api/v1/auth/passkeys/*", rename_passkey);
+        route("DELETE", "/api/v1/auth/passkeys/*", remove_passkey);
         route("GET", "/api/v1/e2ee/chats", list_chats);
         route("POST", "/api/v1/e2ee/chats", create_chat);
         route("POST", "/api/v1/e2ee/chats/*/join", join_chat);
@@ -1481,6 +1506,40 @@ fn list_passkeys(s: &mut State, me: &str, _: &Recorded) -> Reply {
         })
         .collect();
     ok(json!({"passkeys": passkeys}))
+}
+
+fn rename_passkey(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let id = segment(r, 4);
+    let name = r.json()["name"].as_str().unwrap_or_default().to_string();
+    let Some(passkey) = s
+        .passkeys
+        .get_mut(me)
+        .and_then(|p| p.iter_mut().find(|(p, _, _)| *p == id))
+    else {
+        return not_found();
+    };
+    passkey.1 = name.clone();
+    let encryption = s.wraps.contains_key(&(me.to_string(), id.clone()));
+    ok(
+        json!({"id": id, "name": name, "createdAt": "2026-11-29T10:00:00Z", "synced": true,
+        "encryption": encryption}),
+    )
+}
+
+/// The passkey can no longer sign in, and its wrap goes with it (the same
+/// row on the real backend).
+fn remove_passkey(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let id = segment(r, 4);
+    let Some(list) = s.passkeys.get_mut(me) else {
+        return not_found();
+    };
+    let before = list.len();
+    list.retain(|(p, _, _)| *p != id);
+    if list.len() == before {
+        return not_found();
+    }
+    s.wraps.remove(&(me.to_string(), id));
+    Reply::empty()
 }
 
 /// Tell `account`'s clients that their encryption state changed.

@@ -24,6 +24,7 @@
 //! Administration → Encryption, Off then Experimental, and the person menu's
 //! Start encrypted chat on someone in the channel; `CAPTURE_ONLY=admin-locked`
 //! runs the backend with `IRCORD_E2EE` set and captures the section read-only.
+//! `CAPTURE_ONLY=passkeys` captures Settings → Account → Passkeys.
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
 //! high score table and its credits (point `IRCORD_BACKEND` at a backend with the table).
 //! `CAPTURE_ONLY=appimage` runs `dist/IRCord-GPUI-Linux-x64.AppImage` (from
@@ -143,11 +144,17 @@ start_app
 shot 1-sign-in
 # No window manager runs, so give the window the keyboard focus directly.
 # The window is 1200x800 at the screen's centre; the form is centred in it.
+# A server with passkeys on adds Sign in with your browser, which moves the
+# fields up; Tab goes on to the password either way.
+USER_Y=435
+if curl -fsS -H "Origin: $SERVER" "$SERVER/api/v1/auth/registration" | grep -q '"passkeys": *true'; then
+  USER_Y=368
+fi
 xdotool windowfocus --sync "$WIN"
-xdotool mousemove --window "$WIN" 600 435 click 1
+xdotool mousemove --window "$WIN" 600 $USER_Y click 1
 sleep 0.5
 xdotool type --delay 30 "$USER_NAME"
-xdotool mousemove --window "$WIN" 600 506 click 1
+xdotool key Tab
 sleep 0.5
 xdotool type --delay 30 "$PASSWORD"
 shot 2-typed
@@ -269,6 +276,24 @@ while time.time() < end:
   stop_app admin
   exit 0
 esac
+# `CAPTURE_ONLY=passkeys`: Settings → Account → Passkeys, reached through
+# the settings search, on a backend whose public URL is loopback (so
+# passkeys are on, bound to localhost). The account has none yet.
+if [ "${CAPTURE_ONLY:-}" = passkeys ]; then
+  curl -fsS -H "Origin: $SERVER" "$SERVER/api/v1/auth/registration" | grep -q '"passkeys": *true' \
+    || echo "note: this backend has passkeys turned off"
+  xdotool windowfocus --sync "$WIN"
+  xdotool key ctrl+comma
+  sleep 1
+  xdotool key Tab
+  xdotool type --delay 30 "passkeys"
+  xdotool key Return
+  sleep 3
+  shot passkeys-1-account
+  stop_app passkeys
+  exit 0
+fi
+
 # `CAPTURE_ONLY=ircoid`: the game behind About's logo. Settings → About,
 # five presses on the logo, the ready screen, a game moving (four frames
 # while Right is held), paused, and About again after Escape.

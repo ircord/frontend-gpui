@@ -176,6 +176,11 @@ Encryption here, on a device that holds the identity key, lists every
 passkey of the account (`GET /api/v1/auth/passkeys`) with a switch: on when
 it has a wrap (`GET /api/v1/e2ee/passkey-wraps`); turning it off removes the
 wrap (`DELETE /api/v1/e2ee/passkey-wraps/{id}`).
+Removing the passkey itself (Settings → Account, here or in the web
+client) removes its wrap with it on the server. The app tells the engine
+first, as turning it off does (`Engine::turn_off_passkey`): from that call
+until the engine has read the wraps again, the wraps going is never taken for
+the passkeys vanishing, even by a sync that already held the engine.
 
 ### Turning a passkey on here
 

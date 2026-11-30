@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Settings → Account lists your passkeys (name, when it was added and last used), renames and removes them, and warns before you remove your last one, as the web client does. Add a passkey opens IRCord in your browser, where passkeys are created, and the new one shows when you come back to the app.
+
 ## v0.13.0 — 2026-11-30
 
 ### New

@@ -1,6 +1,12 @@
-//! Settings → Account: who you are, the password, logging out, deleting the
-//! account, and the devices signed in to it (package S0), as the web client's
-//! `AccountSettings.vue` and `DeviceSessions.vue`.
+//! Settings → Account: who you are, the password, the passkeys, logging out,
+//! deleting the account, and the devices signed in to it (package S0), as the
+//! web client's `AccountSettings.vue`, `PasskeySettings.vue` and
+//! `DeviceSessions.vue`.
+//!
+//! Passkeys are listed, renamed and removed here. Adding one needs WebAuthn
+//! on the server's own site, which this app cannot reach, so **Add a
+//! passkey** opens the web client in the system browser; the list is read
+//! again whenever the app's window becomes active while Settings is open.
 
 use std::collections::HashMap;
 
@@ -13,6 +19,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ircord_client::api::ApiError;
+use ircord_client::api::auth::{MAX_PASSKEYS, passkey_name};
 use ircord_client::contract as c;
 use ircord_client::store::topic;
 
@@ -35,6 +42,11 @@ pub fn init(cx: &mut App) {
             .row(
                 SettingsRow::new("password", t!("settings-account-password-label"))
                     .keywords(t!("settings-account-password-keywords")),
+            )
+            .row(
+                SettingsRow::new("passkeys", t!("settings-passkeys"))
+                    .description(t!("settings-passkeys-description"))
+                    .keywords(t!("settings-passkeys-keywords")),
             )
             .row(
                 SettingsRow::new("log-out", t!("settings-account-log-out"))
@@ -70,6 +82,14 @@ fn view(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> Entity<AccountV
     view
 }
 
+/// What reading the passkeys found.
+enum PasskeyRead {
+    /// The server has no registration policy: no passkeys there.
+    NoPolicy,
+    Off,
+    List(Vec<c::Passkey>),
+}
+
 /// Something read from the server.
 enum Load<T> {
     Loading,
@@ -90,6 +110,16 @@ pub struct AccountView {
     password_saved: bool,
     deleting: bool,
     delete_error: Option<String>,
+    /// Whether the server has passkeys turned on: `None` until its
+    /// registration policy is read.
+    passkeys_on: Option<bool>,
+    passkeys: Load<Vec<c::Passkey>>,
+    /// A rename or removal is on its way.
+    passkey_busy: bool,
+    /// The newest list read: an older one answering late is dropped.
+    passkey_reads: u64,
+    passkey_notice: Option<String>,
+    passkey_error: Option<String>,
     /// Devices being signed out.
     signing_out: Vec<String>,
     device_errors: HashMap<String, String>,
@@ -117,6 +147,12 @@ impl AccountView {
                     cx.notify();
                 }
             }),
+            // Back from the browser, where passkeys are added: read them again.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && this.showing(cx) {
+                    this.load_passkeys(cx);
+                }
+            }),
             // Another device signed in or out: read the list again.
             cx.subscribe(&session, |this, _, event: &SessionEvent, cx| {
                 if let SessionEvent::Changed(changes) = event
@@ -138,6 +174,12 @@ impl AccountView {
             password_saved: false,
             deleting: false,
             delete_error: None,
+            passkeys_on: None,
+            passkeys: Load::Loading,
+            passkey_busy: false,
+            passkey_reads: 0,
+            passkey_notice: None,
+            passkey_error: None,
             signing_out: Vec::new(),
             device_errors: HashMap::new(),
             notice: None,
@@ -145,6 +187,7 @@ impl AccountView {
         };
         view.load_account(cx);
         view.load_devices(cx);
+        view.load_passkeys(cx);
         view
     }
 
@@ -170,6 +213,182 @@ impl AccountView {
             });
         })
         .detach();
+    }
+
+    /// Whether Settings is open, so this page may be showing.
+    fn showing(&self, cx: &App) -> bool {
+        self.session.read(cx).route() == Some(crate::route::Route::Settings)
+    }
+
+    /// Read whether the server has passkeys on (once), then the account's
+    /// passkeys. A list already shown stays when reading it again fails; with
+    /// none shown, the group says why and offers to try again. A server
+    /// without the policy route (404) has no passkeys and shows no group.
+    fn load_passkeys(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        self.passkey_reads += 1;
+        let read = self.passkey_reads;
+        let known = self.passkeys_on;
+        let task = client.request(move |api| async move {
+            let on = match known {
+                Some(on) => on,
+                None => match api.registration().await {
+                    Ok(policy) => policy.passkeys,
+                    Err(ApiError::Http { status: 404, .. }) => return Ok(PasskeyRead::NoPolicy),
+                    Err(e) => return Err(e),
+                },
+            };
+            Ok(if on {
+                PasskeyRead::List(api.passkeys().await?.passkeys)
+            } else {
+                PasskeyRead::Off
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = joined(task.await);
+            let _ = this.update(cx, |this, cx| {
+                if read != this.passkey_reads {
+                    return;
+                }
+                match result {
+                    Ok(PasskeyRead::NoPolicy) => log::warn!("no registration policy"),
+                    Ok(PasskeyRead::Off) => this.passkeys_on = Some(false),
+                    Ok(PasskeyRead::List(list)) => {
+                        this.passkeys_on = Some(true);
+                        this.passkeys = Load::Ready(list);
+                    }
+                    Err(e) if !matches!(this.passkeys, Load::Ready(_)) => {
+                        this.passkeys = Load::Failed(e)
+                    }
+                    Err(e) => log::warn!("passkeys: {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open the web client, where a passkey is added (Settings → Account →
+    /// Passkeys); the list is read again when this window is active again.
+    fn add_passkey(&mut self, cx: &mut Context<Self>) {
+        let Some(server) = self.session.read(cx).server().cloned() else {
+            return;
+        };
+        self.passkey_error = None;
+        self.passkey_notice = Some(t!("settings-passkeys-add-in-browser").into());
+        cx.open_url(server.join("/").as_str());
+        cx.notify();
+    }
+
+    fn ask_rename(&mut self, passkey: c::Passkey, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        ui::prompt::prompt(
+            window,
+            cx,
+            ui::prompt::Prompt {
+                title: t!("settings-passkeys-rename-title").into(),
+                label: t!("settings-passkeys-name").into(),
+                initial: passkey.name.clone(),
+                ok: t!("settings-passkeys-save").into(),
+            },
+            move |typed, _, cx| {
+                let name = passkey_name(&typed);
+                if name.is_empty() || name == passkey.name {
+                    return;
+                }
+                let id = passkey.id.clone();
+                this.update(cx, |v, cx| v.rename_passkey(id, name, cx));
+            },
+        );
+    }
+
+    fn rename_passkey(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        self.begin_passkey_change(cx);
+        let task = client.request(move |api| async move { api.rename_passkey(&id, &name).await });
+        cx.spawn(async move |this, cx| {
+            let result = joined(task.await);
+            let _ = this.update(cx, |this, cx| {
+                let notice = result
+                    .as_ref()
+                    .map(|saved| t!("settings-passkeys-renamed", name = saved.name.clone()));
+                this.end_passkey_change(notice.map_err(Clone::clone), cx);
+            });
+        })
+        .detach();
+    }
+
+    fn ask_remove(&mut self, passkey: c::Passkey, window: &mut Window, cx: &mut Context<Self>) {
+        let list = match &self.passkeys {
+            Load::Ready(list) => list.as_slice(),
+            _ => &[],
+        };
+        let body = passkey_remove_warning(list, &passkey);
+        let this = cx.entity();
+        ui::confirm::confirm(
+            window,
+            cx,
+            ui::confirm::Confirm {
+                title: t!(
+                    "settings-passkeys-remove-title",
+                    name = passkey.name.clone()
+                )
+                .into(),
+                body: body.into(),
+                ok: t!("settings-passkeys-remove").into(),
+                danger: true,
+            },
+            move |_, cx| this.update(cx, |v, cx| v.remove_passkey(passkey.clone(), cx)),
+        );
+    }
+
+    fn remove_passkey(&mut self, passkey: c::Passkey, cx: &mut Context<Self>) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        // Its wrap of the identity key, if it has one (the list may be older
+        // than a turn-on elsewhere), goes with it: the encryption engine is
+        // told first, so it does not report the passkeys as vanished.
+        if let Some(engine) = crate::features::encryption::engine(&self.session, cx) {
+            engine.turn_off_passkey(&passkey.id);
+        }
+        self.begin_passkey_change(cx);
+        let id = passkey.id.clone();
+        let task = client.request(move |api| async move { api.remove_passkey(&id).await });
+        cx.spawn(async move |this, cx| {
+            let result = joined(task.await);
+            let _ = this.update(cx, |this, cx| {
+                let notice = result.map(|_| t!("settings-passkeys-removed", name = passkey.name));
+                this.end_passkey_change(notice, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn begin_passkey_change(&mut self, cx: &mut Context<Self>) {
+        self.passkey_busy = true;
+        self.passkey_error = None;
+        self.passkey_notice = None;
+        cx.notify();
+    }
+
+    /// A rename or removal answered: say so, and read the list again (also
+    /// in Settings → Encryption, which lists the same passkeys).
+    fn end_passkey_change(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.passkey_busy = false;
+        match result {
+            Ok(notice) => self.passkey_notice = Some(notice),
+            Err(e) => self.passkey_error = Some(t!("settings-passkeys-failed", error = e)),
+        }
+        if let Some(engine) = crate::features::encryption::engine(&self.session, cx) {
+            engine.want_passkeys();
+        }
+        self.load_passkeys(cx);
+        cx.notify();
     }
 
     fn load_devices(&mut self, cx: &mut Context<Self>) {
@@ -482,10 +701,53 @@ pub fn presence(d: &c::Device, now: DateTime<Utc>) -> String {
     }
 }
 
+/// What removing `passkey` from `list` (the passkeys shown) asks.
+pub fn passkey_remove_warning(list: &[c::Passkey], passkey: &c::Passkey) -> String {
+    let last = list.len() == 1 && list[0].id == passkey.id;
+    passkey_remove_body(last, passkey.encryption)
+}
+
+/// What removing a passkey asks, as the web client words it: the last
+/// passkey leaves only the password, and one that adds devices to encrypted
+/// chats takes that with it.
+pub fn passkey_remove_body(last: bool, encryption: bool) -> String {
+    let body = if last {
+        t!("settings-passkeys-remove-last-body")
+    } else {
+        t!("settings-passkeys-remove-body")
+    };
+    if encryption {
+        format!("{body} {}", t!("settings-passkeys-remove-encryption-body"))
+    } else {
+        body.to_string()
+    }
+}
+
+/// "Added 3 November 2026 · last used 21 November 2026 · syncs between
+/// devices", as the web client lists a passkey.
+pub fn passkey_details(p: &c::Passkey) -> String {
+    let mut parts = vec![t!("settings-passkeys-added", date = date(&p.created_at))];
+    parts.push(match &p.last_used_at {
+        Some(at) => t!("settings-passkeys-last-used", date = date(at)),
+        None => t!("settings-passkeys-never-used").to_string(),
+    });
+    if p.synced {
+        parts.push(t!("settings-passkeys-synced").to_string());
+    }
+    if p.encryption {
+        parts.push(t!("settings-passkeys-encryption").to_string());
+    }
+    parts.join(" · ")
+}
+
 /// "26 November 2026".
 fn date(iso: &str) -> String {
     DateTime::parse_from_rfc3339(iso)
-        .map(|d| d.format("%-d %B %Y").to_string())
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%-d %B %Y")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -534,6 +796,9 @@ impl Render for AccountView {
             .gap_4()
             .child(self.summary(&theme, cx))
             .child(self.password(&ctx, &theme, cx))
+            .when_some(self.passkeys_block(&ctx, &theme, cx), |d, block| {
+                d.child(block)
+            })
             .child(self.session_rows(&ctx, &theme, cx))
             .child(self.devices(&ctx, &theme, cx))
     }
@@ -669,6 +934,199 @@ impl AccountView {
             form,
             theme,
         )
+    }
+
+    /// The Passkeys group: `None` until the server says whether it has
+    /// passkeys on, a line saying so when it has them off.
+    fn passkeys_block(
+        &self,
+        ctx: &SettingsCtx,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let on = match (self.passkeys_on, &self.passkeys) {
+            (Some(on), _) => on,
+            // The policy could not be read: say why, with Try again.
+            (None, Load::Failed(_)) => true,
+            (None, _) => return None,
+        };
+        let mut body = div().flex().flex_col().gap_2();
+        if !on {
+            body = body.child(note(
+                "passkeys-status",
+                t!("settings-passkeys-off"),
+                theme.muted,
+                false,
+            ));
+            return Some(
+                block(ctx, "passkeys", t!("settings-passkeys"), body, theme).into_any_element(),
+            );
+        }
+        body = body.child(
+            div()
+                .text_sm()
+                .text_color(theme.muted)
+                .child(t!("settings-passkeys-intro")),
+        );
+        let count = match &self.passkeys {
+            Load::Loading => {
+                body = body.child(note(
+                    "passkeys-status",
+                    t!("settings-passkeys-loading"),
+                    theme.muted,
+                    false,
+                ));
+                None
+            }
+            Load::Failed(e) => {
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(note(
+                            "passkeys-status",
+                            t!("settings-passkeys-load-failed", error = e),
+                            theme.danger,
+                            true,
+                        ))
+                        .child(
+                            Button::new("passkeys-retry")
+                                .small()
+                                .label(t!("settings-account-retry"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.passkeys = Load::Loading;
+                                    this.load_passkeys(cx);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                None
+            }
+            Load::Ready(list) if list.is_empty() => {
+                body = body.child(note(
+                    "passkeys-status",
+                    t!("settings-passkeys-none"),
+                    theme.muted,
+                    false,
+                ));
+                Some(0)
+            }
+            Load::Ready(list) => {
+                let mut rows = div()
+                    .id("passkey-list")
+                    .test_support()
+                    .role(Role::List)
+                    .aria_label(t!("settings-passkeys-list"))
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                for passkey in list {
+                    rows = rows.child(self.passkey_row(passkey, theme, cx));
+                }
+                body = body.child(rows);
+                Some(list.len())
+            }
+        };
+        if count == Some(1) {
+            body = body.child(note(
+                "passkeys-add-second",
+                t!("settings-passkeys-add-second"),
+                theme.muted,
+                false,
+            ));
+        }
+        if let Some(count) = count {
+            body = body.child(
+                div().flex().justify_end().child(
+                    Button::new("add-passkey")
+                        .primary()
+                        .small()
+                        .icon(ui::icon::IconName::ExternalLink)
+                        .label(t!("settings-passkeys-add"))
+                        .disabled(self.passkey_busy || count >= MAX_PASSKEYS)
+                        .on_click(cx.listener(|this, _, _, cx| this.add_passkey(cx))),
+                ),
+            );
+        }
+        if let Some(notice) = &self.passkey_notice {
+            body = body.child(note("passkeys-notice", notice.clone(), theme.muted, false));
+        }
+        if let Some(error) = &self.passkey_error {
+            body = body.child(note("passkeys-error", error.clone(), theme.danger, true));
+        }
+        Some(block(ctx, "passkeys", t!("settings-passkeys"), body, theme).into_any_element())
+    }
+
+    fn passkey_row(
+        &self,
+        passkey: &c::Passkey,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = passkey.id.clone();
+        let (renamed, removed) = (passkey.clone(), passkey.clone());
+        let details = SharedString::from(passkey_details(passkey));
+        div()
+            .id(ElementId::Name(format!("passkey-{id}").into()))
+            .role(Role::ListItem)
+            .aria_label(SharedString::from(passkey.name.clone()))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.input)
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(passkey.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("passkey-{id}-details").into()))
+                            .aria_label(details.clone())
+                            .text_sm()
+                            .text_color(theme.muted)
+                            .child(details)
+                            .test_support(),
+                    ),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("rename-passkey-{id}").into()))
+                    .small()
+                    .label(t!("settings-passkeys-rename"))
+                    .tooltip(SharedString::from(t!(
+                        "settings-passkeys-rename-named",
+                        name = passkey.name.clone()
+                    )))
+                    .disabled(self.passkey_busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.ask_rename(renamed.clone(), window, cx)
+                    })),
+            )
+            .child(
+                Button::new(ElementId::Name(format!("remove-passkey-{id}").into()))
+                    .small()
+                    .label(t!("settings-passkeys-remove"))
+                    .tooltip(SharedString::from(t!(
+                        "settings-passkeys-remove-named",
+                        name = passkey.name.clone()
+                    )))
+                    .disabled(self.passkey_busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.ask_remove(removed.clone(), window, cx)
+                    })),
+            )
+            .test_support()
     }
 
     fn session_rows(&self, ctx: &SettingsCtx, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -909,7 +1367,10 @@ impl AccountView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DateTime, Utc, ago, c, device_name, password_problem};
+    use super::{
+        DateTime, Utc, ago, c, device_name, passkey_details, passkey_remove_body,
+        passkey_remove_warning, password_problem,
+    };
 
     fn device(browser: &str, os: &str, name: &str) -> c::Device {
         c::Device {
@@ -945,6 +1406,44 @@ mod tests {
         assert_eq!(ago("2026-11-07T12:00:00Z", now), "2 wk ago");
         assert_eq!(ago("2024-11-21T12:00:00Z", now), "2 yr ago");
         assert_eq!(ago("not a time", now), "Unknown");
+    }
+
+    #[test]
+    fn passkey_details_read_as_the_web_lists_them() {
+        let mut p = c::Passkey {
+            created_at: "2026-11-03T10:00:00Z".into(),
+            ..Default::default()
+        };
+        assert_eq!(passkey_details(&p), "Added 3 November 2026 · not used yet");
+        p.last_used_at = Some("2026-11-21T10:00:00Z".into());
+        p.synced = true;
+        p.encryption = true;
+        assert_eq!(
+            passkey_details(&p),
+            "Added 3 November 2026 · last used 21 November 2026 · syncs between devices · adds devices to encrypted chats"
+        );
+    }
+
+    #[test]
+    fn removing_the_last_passkey_warns_as_the_web_does() {
+        assert!(passkey_remove_body(false, false).contains("other passkeys still work"));
+        assert!(passkey_remove_body(true, false).starts_with("This is your only passkey."));
+        let both = passkey_remove_body(true, true);
+        assert!(both.starts_with("This is your only passkey."));
+        assert!(both.contains("Without it you will need another device and a code."));
+    }
+
+    #[test]
+    fn the_only_passkey_left_gets_the_last_warning() {
+        let key = |id: &str| c::Passkey {
+            id: id.into(),
+            ..Default::default()
+        };
+        let (a, b) = (key("a"), key("b"));
+        let only = "This is your only passkey.";
+        assert!(passkey_remove_warning(std::slice::from_ref(&a), &a).starts_with(only));
+        assert!(!passkey_remove_warning(&[a.clone(), b.clone()], &a).starts_with(only));
+        assert!(!passkey_remove_warning(&[], &a).starts_with(only));
     }
 
     #[test]
