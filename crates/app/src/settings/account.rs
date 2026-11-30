@@ -29,6 +29,44 @@ use crate::session::{Session, SessionEvent};
 use crate::theme::{self, Theme};
 use crate::ui;
 
+/// "Log out?", with what this device alone keeps for encrypted chats (as
+/// the web client's `confirmLogout`). Every log-out control asks through
+/// here: the sidebar's, the foot of Settings, and Settings → Account.
+pub fn confirm_log_out(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
+    let body = log_out_body(session, t!("settings-account-log-out-body"), cx);
+    let session = session.clone();
+    ui::confirm::confirm(
+        window,
+        cx,
+        ui::confirm::Confirm {
+            title: t!("settings-account-log-out-title").into(),
+            body,
+            ok: t!("settings-account-log-out").into(),
+            danger: true,
+        },
+        move |_, cx| session.update(cx, |s, cx| s.sign_out(cx)),
+    );
+}
+
+/// `base`, then a sentence for each thing only this device keeps.
+fn log_out_body(session: &Entity<Session>, base: impl Into<String>, cx: &App) -> SharedString {
+    let mut body: String = base.into();
+    let risk = session
+        .read(cx)
+        .client()
+        .map(|c| c.read().e2ee.log_out_risk())
+        .unwrap_or_default();
+    if risk.only_reader {
+        body.push(' ');
+        body.push_str(t!("settings-account-log-out-only-reader"));
+    }
+    if risk.only_identity {
+        body.push(' ');
+        body.push_str(t!("settings-account-log-out-only-identity"));
+    }
+    body.into()
+}
+
 pub fn init(cx: &mut App) {
     registry::register(cx, |r| {
         r.settings_sections.add(
@@ -453,18 +491,7 @@ impl AccountView {
     }
 
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.session.clone();
-        ui::confirm::confirm(
-            window,
-            cx,
-            ui::confirm::Confirm {
-                title: t!("settings-account-log-out-title").into(),
-                body: t!("settings-account-log-out-body").into(),
-                ok: t!("settings-account-log-out").into(),
-                danger: true,
-            },
-            move |_, cx| session.update(cx, |s, cx| s.sign_out(cx)),
-        );
+        confirm_log_out(&self.session, window, cx);
     }
 
     fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -556,7 +583,7 @@ impl AccountView {
         let confirm = if device.current {
             ui::confirm::Confirm {
                 title: t!("settings-devices-sign-out-this-title").into(),
-                body: t!("settings-devices-sign-out-this-body").into(),
+                body: log_out_body(&self.session, t!("settings-devices-sign-out-this-body"), cx),
                 ok: t!("settings-devices-sign-out").into(),
                 danger: true,
             }

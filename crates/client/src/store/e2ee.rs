@@ -490,6 +490,41 @@ impl State {
     pub fn is_on(&self, id: &str) -> bool {
         self.conversations.get(id).is_some_and(|c| c.on)
     }
+
+    /// Set up here, and the key directory lists no other device of the
+    /// account: Settings → Encryption suggests approving a second one, as
+    /// the web client does.
+    pub fn only_device(&self) -> bool {
+        self.device.ready() && self.devices.iter().all(|d| d.this)
+    }
+
+    /// What this device alone keeps, said before logging out. The app keeps
+    /// its keys through a log-out (the vault key stays in the credential
+    /// store), so the warning is for a person who does not come back here.
+    pub fn log_out_risk(&self) -> LogOutRisk {
+        LogOutRisk {
+            // The web client's rule: set up, with encrypted chats, and no
+            // other device in the directory.
+            only_reader: self.only_device()
+                && !(self.conversations.is_empty() && self.groups.is_empty()),
+            // The identity key is here, no other approved device has it
+            // (every approved device holds it since `docs/wire.md` 3.2.1),
+            // and no passkey holds a wrap of it. Unknown passkeys say
+            // nothing.
+            only_identity: self.device == DeviceState::Ready { approver: true }
+                && !self.devices.iter().any(|d| !d.this && d.approved)
+                && self.passkeys.as_ref().is_some_and(|p| p.is_empty()),
+        }
+    }
+}
+
+/// What logging out of this device puts at risk (see [`State::log_out_risk`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogOutRisk {
+    /// No other device can read the encrypted chats.
+    pub only_reader: bool,
+    /// No other device or passkey holds the account's identity key.
+    pub only_identity: bool,
 }
 
 /// Whether nothing may be sent in the clear into `conversation`: on a
@@ -656,6 +691,88 @@ pub fn parse_file_url(url: &str) -> Option<(String, usize)> {
 mod tests {
     use super::*;
     use crate::testing::{SnapshotBuilder, message};
+
+    fn own(id: &str, this: bool, approved: bool) -> OwnDevice {
+        OwnDevice {
+            id: id.into(),
+            label: id.into(),
+            this,
+            approved,
+            key_packages: 0,
+            added: None,
+            passkey: None,
+        }
+    }
+
+    #[test]
+    fn logging_out_warns_while_this_device_alone_keeps_the_chats_or_the_identity() {
+        let mut s = State {
+            device: DeviceState::Ready { approver: true },
+            devices: vec![own("me", true, true)],
+            passkeys: Some(vec![]),
+            ..Default::default()
+        };
+        assert!(s.only_device());
+        // No encrypted chat yet: only the identity is at risk.
+        assert_eq!(
+            s.log_out_risk(),
+            LogOutRisk {
+                only_reader: false,
+                only_identity: true
+            }
+        );
+        s.conversations.insert(
+            "dm".into(),
+            Conversation {
+                on: true,
+                ..Default::default()
+            },
+        );
+        assert!(s.log_out_risk().only_reader);
+
+        // A passkey that can add devices keeps the identity, not the chats.
+        s.passkeys = Some(vec![WrappedPasskey {
+            id: "pk1".into(),
+            name: "YubiKey".into(),
+        }]);
+        assert_eq!(
+            s.log_out_risk(),
+            LogOutRisk {
+                only_reader: true,
+                only_identity: false
+            }
+        );
+        // Passkeys not read yet: nothing said about the identity.
+        s.passkeys = None;
+        assert!(!s.log_out_risk().only_identity);
+
+        // A second device, even one waiting for approval, can be approved
+        // for the chats from now on; an approved one holds the identity.
+        s.passkeys = Some(vec![]);
+        s.devices.push(own("phone", false, false));
+        assert!(!s.only_device());
+        assert_eq!(
+            s.log_out_risk(),
+            LogOutRisk {
+                only_reader: false,
+                only_identity: true
+            }
+        );
+        s.devices[1].approved = true;
+        assert_eq!(s.log_out_risk(), LogOutRisk::default());
+
+        // A device that cannot approve holds no identity to lose here.
+        s.devices.truncate(1);
+        s.device = DeviceState::Ready { approver: false };
+        assert!(!s.log_out_risk().only_identity);
+        // Not set up: nothing to warn about.
+        s.device = DeviceState::Waiting {
+            qr: String::new(),
+            code: String::new(),
+        };
+        assert!(!s.only_device());
+        assert_eq!(s.log_out_risk(), LogOutRisk::default());
+    }
 
     #[test]
     fn a_shown_message_takes_the_place_of_the_placeholder() {

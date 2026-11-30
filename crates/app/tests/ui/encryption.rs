@@ -310,6 +310,21 @@ fn an_encrypted_chat_through_the_lock_the_composer_and_the_panel(cx: &mut TestAp
     wait_until(&bob.client, WAIT, "bob sees it off", |w| {
         !w.e2ee.is_on("d-me")
     });
+
+    // This is the account's only device, with an encrypted chat: logging
+    // out says so (and keeps the keys here), as the web client warns.
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    click(&f, cx, "settings-log-out");
+    let body = label(&f, cx, "confirm-body");
+    assert!(
+        body.starts_with(
+            "IRCord signs out on this device and returns to the sign-in screen. \
+             This is your only device that can read your encrypted chats. \
+             Its keys stay on this computer when you log out"
+        ),
+        "{body}"
+    );
 }
 
 #[gpui_kit::test]
@@ -1153,9 +1168,12 @@ fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
     let session = f.session.clone();
     cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
     draw(&f, cx);
-    // No passkey yet: where to add one.
+    // No passkey yet: where to add one, which opens the web client there.
     assert!(present(&f, cx, "encryption-passkey-none"));
     assert!(!present(&f, cx, "encryption-passkey-browser"));
+    click(&f, cx, "encryption-passkey-add");
+    let add = opened_page(cx, "/?settings=account&add=passkey", None);
+    assert_eq!(add.origin(), f.server.address().url().origin());
     // One added in the browser shows while Settings is open.
     backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
     for _ in 0..200 {
@@ -1381,6 +1399,100 @@ fn removing_a_passkey_while_a_sync_holds_the_engine_is_not_reported_as_vanished(
     assert!(!app(&f, cx, |w| w.e2ee.passkeys_vanished));
 }
 
+const LOG_OUT: &str = "IRCord signs out on this device and returns to the sign-in screen.";
+const ONLY_IDENTITY: &str = "No other device or passkey holds your encryption identity: \
+    if this device's keys are lost, your encrypted chats start fresh. Approve a second \
+    device, or let a passkey add devices, in Settings → Encryption.";
+
+/// The Log out prompt's text, after `open` asks, then Cancel.
+fn log_out_says(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    open: impl Fn(&mut TestAppContext),
+) -> String {
+    open(cx);
+    draw(f, cx);
+    assert!(present(f, cx, "dialog"), "asks first");
+    let body = label(f, cx, "confirm-body");
+    click(f, cx, "cancel");
+    assert!(!present(f, cx, "dialog"));
+    cx.update(|cx| {
+        assert!(matches!(
+            f.session.read(cx).phase,
+            ircord_app::session::Phase::SignedIn { .. }
+        ))
+    });
+    body
+}
+
+/// The only device of the account, holding its identity: Settings →
+/// Encryption suggests a second device, and every log-out (the foot of
+/// Settings, Settings → Account, your menu in the sidebar) says that no
+/// other device or passkey holds the identity, until a passkey can add
+/// devices.
+#[gpui_kit::test]
+fn logging_out_of_the_only_device_says_what_it_alone_holds(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    wait(cx, "set up alone, no passkey", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.device == DeviceState::Ready { approver: true }
+                && w.e2ee.devices.len() == 1
+                && w.e2ee.passkeys.as_ref().is_some_and(|p| p.is_empty())
+        })
+    });
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    draw(&f, cx);
+    assert!(present(&f, cx, "encryption-settings-second-device"));
+    audit(&f, cx, "settings on the only device");
+
+    let alone = format!("{LOG_OUT} {ONLY_IDENTITY}");
+    let foot = log_out_says(&f, cx, |cx| click(&f, cx, "settings-log-out"));
+    assert_eq!(foot, alone);
+    cx.update(|cx| ircord_app::settings::open(&session, Some("log-out"), cx));
+    let account = log_out_says(&f, cx, |cx| click(&f, cx, "log-out-button"));
+    assert_eq!(account, alone);
+    let sidebar = log_out_says(&f, cx, |cx| {
+        click(&f, cx, "self-menu");
+        click(&f, cx, "menu-danger-sign-out");
+    });
+    assert_eq!(sidebar, alone);
+
+    // A passkey that can add devices holds the identity too.
+    backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
+    backend.put_wrap("me", "pk1", b"sealed");
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
+    wait(cx, "the passkey that adds devices", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            c.read()
+                .e2ee
+                .passkeys
+                .as_ref()
+                .is_some_and(|p| p.len() == 1)
+        })
+    });
+    // The history is still on this device alone.
+    draw(&f, cx);
+    assert!(present(&f, cx, "encryption-settings-second-device"));
+    let with_passkey = log_out_says(&f, cx, |cx| click(&f, cx, "settings-log-out"));
+    assert_eq!(with_passkey, LOG_OUT);
+
+    click(&f, cx, "settings-log-out");
+    click(&f, cx, "ok");
+    wait(cx, "signed out", |cx| {
+        matches!(
+            f.session.read(cx).phase,
+            ircord_app::session::Phase::SignIn { .. }
+        )
+    });
+}
+
 fn this_device(f: &Fixture, cx: &mut TestAppContext) -> DeviceState {
     cx.update(|cx| {
         f.session
@@ -1500,6 +1612,30 @@ fn a_new_device_uses_a_passkey_and_notices_a_device_added_later(cx: &mut TestApp
         label(&f, cx, "encryption-use-passkey-outcome"),
         "That passkey does not belong to this account's encryption keys."
     );
+    assert!(!present(&f, cx, "encryption-use-passkey-add"));
+
+    // A passkey that gave nothing may be one added before passkeys could
+    // add devices: it says so, and offers to add one in the web client.
+    engine.unlock_failed(Some(ircord_client::store::e2ee::UnlockFailure::NoResult));
+    wait(cx, "no result", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            c.read().e2ee.unlocking
+                == ircord_client::store::e2ee::Unlocking::Failed(
+                    ircord_client::store::e2ee::UnlockFailure::NoResult,
+                )
+        })
+    });
+    draw(&f, cx);
+    let said = label(&f, cx, "encryption-use-passkey-outcome");
+    assert!(
+        said.starts_with("This passkey gave nothing that can add devices"),
+        "{said}"
+    );
+    assert!(said.contains("needs adding again"), "{said}");
+    audit(&f, cx, "settings after a passkey gave nothing");
+    let before = cx.opened_url().map(|u| url::Url::parse(&u).unwrap());
+    click(&f, cx, "encryption-use-passkey-add");
+    opened_page(cx, "/?settings=account&add=passkey", before.as_ref());
 
     engine.add_with_handoff(hand_off(credential, &prf));
     wait(cx, "added with the passkey", |cx| {

@@ -65,7 +65,9 @@ pub fn init(cx: &mut App) {
             MenuItem::new(
                 "sign-out",
                 t!("sidebar-sign-out"),
-                |ctx: &SidebarCtx, _, cx| ctx.session.update(cx, |s, cx| s.sign_out(cx)),
+                |ctx: &SidebarCtx, window, cx| {
+                    crate::settings::account::confirm_log_out(&ctx.session, window, cx)
+                },
             )
             .icon(IconName::CircleX)
             .danger()

@@ -101,6 +101,13 @@ Every frame of these files is XChaCha20-Poly1305 with a random nonce, under a
 `e2ee-vault:<origin>:<account ID>`, beside the sign-in). The key is made on
 first use and is not removed at sign-out, so signing in again opens the same
 store. Without the key the files are unreadable; there is no other copy.
+Logging out leaves the device on the server too (`POST /api/v1/auth/logout`
+ends only the session). So, unlike the web client's, this app's Log out
+prompt does not say the keys are deleted: it says when this is the account's
+only device that can read its encrypted chats (the web's rule: set up, with
+encrypted chats, and no other device listed) and when no other approved
+device or passkey holds the identity key (`State::log_out_risk`), for a
+person who will not come back to this computer.
 
 MLS decrypts a message once, so the vault is the only way this device shows an
 encrypted message again: history pages, restarts and search all read it.

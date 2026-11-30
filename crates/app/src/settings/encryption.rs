@@ -99,6 +99,7 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
     let vanished = w.e2ee.passkeys_vanished;
     let too_large = w.e2ee.record_too_large;
     let notices = w.e2ee.notices.clone();
+    let only_device = w.e2ee.only_device();
     drop(w);
     let mut page = div()
         .id("encryption-settings")
@@ -136,6 +137,17 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
         device_control(&ctx.session, &state, &theme),
         &theme,
     ));
+    if only_device {
+        page = page.child(
+            div()
+                .id("encryption-settings-second-device")
+                .test_support()
+                .role(Role::Note)
+                .text_sm()
+                .text_color(theme.muted)
+                .child(t!("encryption-settings-second-device")),
+        );
+    }
     for n in &notices {
         page = page.child(notice(&ctx.session, n, &theme));
     }
@@ -186,7 +198,14 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
             let browser = cx
                 .try_global::<UnlockWaits>()
                 .is_some_and(|w| w.0.contains_key(&ctx.session.entity_id()));
-            page = page.child(use_passkey_block(&ctx.session, &unlocking, browser, &theme));
+            let add_page = client.api().server().add_passkey_page().to_string();
+            page = page.child(use_passkey_block(
+                &ctx.session,
+                &unlocking,
+                browser,
+                add_page,
+                &theme,
+            ));
         }
         page = page.child(waiting(qr, code, &theme));
     }
@@ -248,7 +267,7 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
             t!("encryption-passkey-title"),
             passkeys_block(
                 &ctx.session,
-                client.api().server().origin(),
+                client.api().server().add_passkey_page().to_string(),
                 &PasskeyRows::new(
                     account_passkeys.as_deref(),
                     &passkeys,
@@ -751,6 +770,7 @@ fn use_passkey_block(
     session: &Entity<Session>,
     unlocking: &Unlocking,
     browser: bool,
+    add_page: String,
     theme: &Theme,
 ) -> impl IntoElement {
     let outcome = match unlocking {
@@ -772,6 +792,8 @@ fn use_passkey_block(
         )),
     };
     let busy = *unlocking == Unlocking::Busy;
+    // A passkey that gave nothing may need adding again: offer it.
+    let add_again = *unlocking == Unlocking::Failed(UnlockFailure::NoResult);
     let cancel = session.clone();
     let session = session.clone();
     div()
@@ -810,6 +832,14 @@ fn use_passkey_block(
                             .small()
                             .label(t!("encryption-passkey-cancel"))
                             .on_click(move |_, _, cx| cancel_passkey(&cancel, cx)),
+                    )
+                })
+                .when(add_again, |row| {
+                    row.child(
+                        Button::new("encryption-use-passkey-add")
+                            .small()
+                            .label(t!("encryption-passkey-add"))
+                            .on_click(move |_, _, cx| cx.open_url(&add_page)),
                     )
                 }),
         )
@@ -930,7 +960,7 @@ fn cancel_passkey(session: &Entity<Session>, cx: &mut App) {
 /// each with a switch that lets it add devices, and what that costs.
 fn passkeys_block(
     session: &Entity<Session>,
-    origin: String,
+    add_page: String,
     passkeys: &PasskeyRows,
     too_large: bool,
     theme: &Theme,
@@ -1022,14 +1052,10 @@ fn passkeys_block(
             )
             .child(
                 div().child(
-                    Button::new("encryption-passkey-open-web")
+                    Button::new("encryption-passkey-add")
                         .small()
-                        .label(t!("encryption-passkey-open-web"))
-                        .on_click(move |_, _, cx| {
-                            if !origin.is_empty() {
-                                cx.open_url(&origin);
-                            }
-                        }),
+                        .label(t!("encryption-passkey-add"))
+                        .on_click(move |_, _, cx| cx.open_url(&add_page)),
                 ),
             )
         })
