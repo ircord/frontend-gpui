@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.14.0 — 2026-11-30
+
 ### New
 
 - Settings → Account lists your passkeys (name, when it was added and last used), renames and removes them, and warns before you remove your last one, as the web client does. Add a passkey opens Add a passkey in the web client in your browser (an older web client shows its home page, with directions here), and the new one shows when you come back to the app.
