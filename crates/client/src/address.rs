@@ -48,10 +48,11 @@ impl ServerAddress {
         self.0.join(path).expect("paths are static and valid")
     }
 
-    /// The web client opened at Settings → Account with its Add a passkey
-    /// dialog. A web client from before that link opens its home page.
+    /// The web client's link that opens Settings → Account → Passkeys and
+    /// starts Add a passkey (its `docs/desktop-sign-in.md`). A web client
+    /// from before that link ignores it and shows its home page.
     pub fn add_passkey_page(&self) -> Url {
-        self.join("/?settings=account&add=passkey")
+        self.join("/?settings=add-passkey")
     }
 
     /// The event socket URL: `wss://host/api/v1/events?sync=1`.
@@ -91,11 +92,11 @@ mod tests {
     }
 
     #[test]
-    fn add_a_passkey_opens_the_web_clients_account_settings() {
+    fn add_a_passkey_opens_the_web_clients_add_a_passkey() {
         let server = ServerAddress::parse("https://chat.ircord.com").unwrap();
         assert_eq!(
             server.add_passkey_page().as_str(),
-            "https://chat.ircord.com/?settings=account&add=passkey"
+            "https://chat.ircord.com/?settings=add-passkey"
         );
     }
 

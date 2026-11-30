@@ -6,6 +6,7 @@
 
 - Settings → Account lists your passkeys (name, when it was added and last used), renames and removes them, and warns before you remove your last one, as the web client does. Add a passkey opens IRCord in your browser, where passkeys are created, and the new one shows when you come back to the app.
 - Experimental: Log out says when this is your only device that can read your encrypted chats, or when no other device or passkey holds your encryption identity (Log out in your menu now asks first too, as in Settings), and Settings → Encryption suggests approving a second device while this is the only one, as the web client does. Add a passkey in Settings → Encryption opens the web client at Settings → Account; a passkey that gives nothing for encrypted chats now says it may need adding again, with a button to add one.
+- Experimental: Log out says when this is your only device that can read your encrypted chats, or when no other device or passkey holds your encryption identity (Log out in your menu now asks first too, as in Settings), and Settings → Encryption suggests approving a second device while this is the only one, as the web client does. Add a passkey in Settings → Encryption opens Add a passkey in the web client (it needs a web client updated for it).
 
 ## v0.13.0 — 2026-11-30
 

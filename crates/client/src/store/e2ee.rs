@@ -491,11 +491,13 @@ impl State {
         self.conversations.get(id).is_some_and(|c| c.on)
     }
 
-    /// Set up here, and the key directory lists no other device of the
-    /// account: Settings → Encryption suggests approving a second one, as
-    /// the web client does.
+    /// Set up here, and the key directory, once read (it lists this
+    /// device), lists no other device of the account: Settings → Encryption
+    /// suggests approving a second one, as the web client does.
     pub fn only_device(&self) -> bool {
-        self.device.ready() && self.devices.iter().all(|d| d.this)
+        self.device.ready()
+            && self.devices.iter().any(|d| d.this)
+            && self.devices.iter().all(|d| d.this)
     }
 
     /// What this device alone keeps, said before logging out. The app keeps
@@ -512,6 +514,7 @@ impl State {
             // and no passkey holds a wrap of it. Unknown passkeys say
             // nothing.
             only_identity: self.device == DeviceState::Ready { approver: true }
+                && self.devices.iter().any(|d| d.this)
                 && !self.devices.iter().any(|d| !d.this && d.approved)
                 && self.passkeys.as_ref().is_some_and(|p| p.is_empty()),
         }
@@ -713,6 +716,13 @@ mod tests {
             ..Default::default()
         };
         assert!(s.only_device());
+        // A directory not read yet (it would list this device) says nothing.
+        let unread = State {
+            devices: vec![],
+            ..s.clone()
+        };
+        assert!(!unread.only_device());
+        assert_eq!(unread.log_out_risk(), LogOutRisk::default());
         // No encrypted chat yet: only the identity is at risk.
         assert_eq!(
             s.log_out_risk(),

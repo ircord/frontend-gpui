@@ -150,6 +150,25 @@ fn reveal(f: &Fixture, cx: &mut TestAppContext, id: &str) {
     }
 }
 
+/// Scroll `container` until `id` is in view.
+fn reveal_in(f: &Fixture, cx: &mut TestAppContext, container: &'static str, id: &str) {
+    for _ in 0..30 {
+        if shown(f, cx, id) {
+            return;
+        }
+        cx.update_window(f.window, |_, window, cx| {
+            let down = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                gpui_kit::px(-120.),
+            ));
+            window.scroll(container, down, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+
 fn present(f: &Fixture, cx: &mut TestAppContext, id: &str) -> bool {
     let id: &'static str = Box::leak(id.to_string().into_boxed_str());
     let mut seen = false;
@@ -1172,7 +1191,7 @@ fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
     assert!(present(&f, cx, "encryption-passkey-none"));
     assert!(!present(&f, cx, "encryption-passkey-browser"));
     click(&f, cx, "encryption-passkey-add");
-    let add = opened_page(cx, "/?settings=account&add=passkey", None);
+    let add = opened_page(cx, "/?settings=add-passkey", None);
     assert_eq!(add.origin(), f.server.address().url().origin());
     // One added in the browser shows while Settings is open.
     backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
@@ -1437,6 +1456,16 @@ fn logging_out_of_the_only_device_says_what_it_alone_holds(cx: &mut TestAppConte
     let f = open_with(cx, true, move |server| {
         shared.serve(server, "me", "d-bob", "m-bob", "bob");
         server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+        server.route(
+            "GET",
+            "/api/v1/auth/devices",
+            200,
+            serde_json::json!({"devices": [
+                {"id": "d-here", "current": true, "name": "", "browser": "IRCord-GPUI",
+                 "os": "Linux", "formFactor": "desktop", "signedInAt": "2026-11-21T09:00:00Z",
+                 "status": "connected"}
+            ]}),
+        );
     });
     wait(cx, "set up alone, no passkey", |cx| {
         f.session.read(cx).client().is_some_and(|c| {
@@ -1463,6 +1492,20 @@ fn logging_out_of_the_only_device_says_what_it_alone_holds(cx: &mut TestAppConte
         click(&f, cx, "menu-danger-sign-out");
     });
     assert_eq!(sidebar, alone);
+    // Signing this device out in the device list says the same.
+    cx.update(|cx| ircord_app::settings::open(&session, Some("device-sessions"), cx));
+    for _ in 0..200 {
+        draw(&f, cx);
+        if present(&f, cx, "sign-out-d-here") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let device_list = log_out_says(&f, cx, |cx| {
+        reveal_in(&f, cx, "settings-content", "sign-out-d-here");
+        click(&f, cx, "sign-out-d-here")
+    });
+    assert_eq!(device_list, alone);
 
     // A passkey that can add devices holds the identity too.
     backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
@@ -1612,30 +1655,6 @@ fn a_new_device_uses_a_passkey_and_notices_a_device_added_later(cx: &mut TestApp
         label(&f, cx, "encryption-use-passkey-outcome"),
         "That passkey does not belong to this account's encryption keys."
     );
-    assert!(!present(&f, cx, "encryption-use-passkey-add"));
-
-    // A passkey that gave nothing may be one added before passkeys could
-    // add devices: it says so, and offers to add one in the web client.
-    engine.unlock_failed(Some(ircord_client::store::e2ee::UnlockFailure::NoResult));
-    wait(cx, "no result", |cx| {
-        f.session.read(cx).client().is_some_and(|c| {
-            c.read().e2ee.unlocking
-                == ircord_client::store::e2ee::Unlocking::Failed(
-                    ircord_client::store::e2ee::UnlockFailure::NoResult,
-                )
-        })
-    });
-    draw(&f, cx);
-    let said = label(&f, cx, "encryption-use-passkey-outcome");
-    assert!(
-        said.starts_with("This passkey gave nothing that can add devices"),
-        "{said}"
-    );
-    assert!(said.contains("needs adding again"), "{said}");
-    audit(&f, cx, "settings after a passkey gave nothing");
-    let before = cx.opened_url().map(|u| url::Url::parse(&u).unwrap());
-    click(&f, cx, "encryption-use-passkey-add");
-    opened_page(cx, "/?settings=account&add=passkey", before.as_ref());
 
     engine.add_with_handoff(hand_off(credential, &prf));
     wait(cx, "added with the passkey", |cx| {

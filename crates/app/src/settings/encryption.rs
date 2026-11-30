@@ -198,14 +198,7 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
             let browser = cx
                 .try_global::<UnlockWaits>()
                 .is_some_and(|w| w.0.contains_key(&ctx.session.entity_id()));
-            let add_page = client.api().server().add_passkey_page().to_string();
-            page = page.child(use_passkey_block(
-                &ctx.session,
-                &unlocking,
-                browser,
-                add_page,
-                &theme,
-            ));
+            page = page.child(use_passkey_block(&ctx.session, &unlocking, browser, &theme));
         }
         page = page.child(waiting(qr, code, &theme));
     }
@@ -770,7 +763,6 @@ fn use_passkey_block(
     session: &Entity<Session>,
     unlocking: &Unlocking,
     browser: bool,
-    add_page: String,
     theme: &Theme,
 ) -> impl IntoElement {
     let outcome = match unlocking {
@@ -792,8 +784,6 @@ fn use_passkey_block(
         )),
     };
     let busy = *unlocking == Unlocking::Busy;
-    // A passkey that gave nothing may need adding again: offer it.
-    let add_again = *unlocking == Unlocking::Failed(UnlockFailure::NoResult);
     let cancel = session.clone();
     let session = session.clone();
     div()
@@ -832,14 +822,6 @@ fn use_passkey_block(
                             .small()
                             .label(t!("encryption-passkey-cancel"))
                             .on_click(move |_, _, cx| cancel_passkey(&cancel, cx)),
-                    )
-                })
-                .when(add_again, |row| {
-                    row.child(
-                        Button::new("encryption-use-passkey-add")
-                            .small()
-                            .label(t!("encryption-passkey-add"))
-                            .on_click(move |_, _, cx| cx.open_url(&add_page)),
                     )
                 }),
         )
@@ -892,10 +874,11 @@ fn use_passkey(session: &Entity<Session>, cx: &mut App) {
             Ok(Err(BrowserSignInError::Cancelled | BrowserSignInError::TimedOut)) => {
                 engine.unlock_failed(None)
             }
-            // An answer that does not open is no passkey of this app's key.
-            Ok(Err(BrowserSignInError::Unlock(_))) => {
-                engine.unlock_failed(Some(UnlockFailure::NoResult))
-            }
+            // A passkey that gave no secret never comes back: the page says
+            // so. An answer that does not open was broken on the way.
+            Ok(Err(BrowserSignInError::Unlock(_))) => engine.unlock_failed(Some(
+                UnlockFailure::Other(t!("encryption-passkey-unreadable").into()),
+            )),
             Ok(Err(e)) => engine.unlock_failed(Some(UnlockFailure::Other(e.to_string()))),
             // Stopped here: Cancel already said so.
             Err(e) if e.is_cancelled() => {}

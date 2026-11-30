@@ -30,8 +30,10 @@ use crate::theme::{self, Theme};
 use crate::ui;
 
 /// "Log out?", with what this device alone keeps for encrypted chats (as
-/// the web client's `confirmLogout`). Every log-out control asks through
-/// here: the sidebar's, the foot of Settings, and Settings → Account.
+/// the web client's `confirmLogout`). The log-out controls ask through here
+/// (the sidebar's, the foot of Settings, Settings → Account); signing this
+/// device out in the device list adds the same sentences through
+/// [`log_out_body`].
 pub fn confirm_log_out(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
     let body = log_out_body(session, t!("settings-account-log-out-body"), cx);
     let session = session.clone();
@@ -61,8 +63,14 @@ fn log_out_body(session: &Entity<Session>, base: impl Into<String>, cx: &App) ->
         body.push_str(t!("settings-account-log-out-only-reader"));
     }
     if risk.only_identity {
+        // After the history's sentence, which already says what losing
+        // the keys costs, only what to do.
+        if !risk.only_reader {
+            body.push(' ');
+            body.push_str(t!("settings-account-log-out-only-identity"));
+        }
         body.push(' ');
-        body.push_str(t!("settings-account-log-out-only-identity"));
+        body.push_str(t!("settings-account-log-out-second-device"));
     }
     body.into()
 }
