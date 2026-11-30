@@ -11,6 +11,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -23,6 +24,16 @@ use crate::ui;
 
 /// The largest picture asked of the camera.
 const PICTURE: (u32, u32) = (640, 480);
+
+/// How long a camera may stay starting with no picture before the scanner
+/// gives up on it (10 s); a test installs a shorter one.
+pub struct StartLimit(pub Duration);
+impl Global for StartLimit {}
+
+fn start_limit(cx: &App) -> Duration {
+    cx.try_global::<StartLimit>()
+        .map_or(Duration::from_secs(10), |l| l.0)
+}
 
 /// How a camera is opened: `ircord_platform::camera::open` unless a test
 /// installs a fake.
@@ -54,6 +65,11 @@ pub struct Scanner {
     picture: Option<Arc<RenderImage>>,
     serial: u64,
     reading: bool,
+    /// When the camera was asked for, and how long it may take to send a
+    /// first picture: one that opens but never sends any (busy, or stuck)
+    /// counts as failed after that.
+    opened: Instant,
+    limit: Duration,
     /// The last code read that was not the one asked for, and what was
     /// said about it.
     wrong: Option<(String, SharedString)>,
@@ -81,6 +97,8 @@ impl Scanner {
             picture: None,
             serial: 0,
             reading: false,
+            opened: Instant::now(),
+            limit: start_limit(cx),
             wrong: None,
             done: false,
             check,
@@ -88,7 +106,12 @@ impl Scanner {
     }
 
     fn state(&self) -> State {
-        self.camera.as_ref().map_or(State::Failed, |c| c.state())
+        match self.camera.as_ref().map_or(State::Failed, |c| c.state()) {
+            State::Starting if self.serial == 0 && self.opened.elapsed() > self.limit => {
+                State::Failed
+            }
+            state => state,
+        }
     }
 
     /// The codes read from one picture.

@@ -106,7 +106,7 @@ unsafe fn copy(sample: &CMSampleBuffer, max_w: u32, max_h: u32) -> Option<(u32, 
 /// The running session and what it needs kept alive.
 struct Running {
     session: Retained<AVCaptureSession>,
-    _output: Retained<AVCaptureVideoDataOutput>,
+    output: Retained<AVCaptureVideoDataOutput>,
     _delegate: Retained<Pictures>,
     _queue: DispatchRetained<DispatchQueue>,
 }
@@ -167,7 +167,7 @@ fn start(shared: &Arc<Mutex<Shared>>, max: (u32, u32)) -> Result<Running, State>
         session.startRunning();
         Ok(Running {
             session,
-            _output: output,
+            output,
             _delegate: delegate,
             _queue: queue,
         })
@@ -242,7 +242,11 @@ impl Drop for MacCamera {
         let running = self.running.clone();
         self.queue.exec_async(move || {
             if let Some(running) = running.lock().unwrap().take() {
-                unsafe { running.session.stopRunning() };
+                // No picture reaches the delegate once it is let go.
+                unsafe {
+                    running.output.setSampleBufferDelegate_queue(None, None);
+                    running.session.stopRunning();
+                }
             }
         });
     }

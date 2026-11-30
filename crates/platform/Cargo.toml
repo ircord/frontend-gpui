@@ -8,12 +8,16 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 log = "0.4"
-# Making (tests, the fake camera) and reading QR codes in camera pictures.
-qrcode = { version = "0.14", default-features = false }
-rqrr = "0.10"
+# Reading QR codes in camera pictures; making them only for tests (the
+# fake camera's picture, feature `test-support`).
+qrcode = { version = "0.14", default-features = false, optional = true }
+rqrr = { version = "0.10", default-features = false }
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "flac", "wav"] }
 semver = "1"
 url = "2"
+
+[features]
+test-support = ["dep:qrcode"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # A Linux AppImage installs updates as Windows and macOS do. rustls here, as
@@ -59,3 +63,6 @@ objc2-user-notifications = { version = "0.3.2", features = ["std", "block2", "UN
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 base64 = "0.22"
 minisign = "0.7"
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false }

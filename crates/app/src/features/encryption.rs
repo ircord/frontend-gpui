@@ -1590,14 +1590,24 @@ impl Render for Details {
                         Button::new("encryption-panel-scan")
                             .label(t!("encryption-panel-scan"))
                             .on_click({
-                                let (s, c, ours, name) = (
-                                    session.clone(),
-                                    conversation.clone(),
-                                    code.qr.clone(),
-                                    name.clone(),
-                                );
+                                let (s, c, name) =
+                                    (session.clone(), conversation.clone(), name.clone());
+                                let this = cx.entity().downgrade();
                                 move |_, window, cx| {
-                                    scan_their_code(&s, &c, &ours, &name, window, cx)
+                                    let Some(peer) = s.read(cx).client().and_then(|client| {
+                                        client.read().e2ee.conversation(&c).map(|c| c.peer.clone())
+                                    }) else {
+                                        return;
+                                    };
+                                    let this = this.clone();
+                                    let current: CurrentCode = Rc::new(move |cx| {
+                                        this.upgrade()?
+                                            .read(cx)
+                                            .code
+                                            .as_ref()
+                                            .map(|code| code.qr.clone())
+                                    });
+                                    scan_their_code(&s, &peer, &name, current, window, cx)
                                 }
                             }),
                     )
@@ -1657,32 +1667,35 @@ fn tag(text: &'static str, theme: &Theme) -> impl IntoElement {
         .child(text)
 }
 
-/// Scan the other person's security code: theirs and ours are the same
-/// text when nobody is in between, and then they are verified.
-fn scan_their_code(
+/// Scan `account`'s security code (`name` is what the panel calls them).
+/// `current` reads the code the panel shows now, which a scan must match:
+/// theirs and ours are the same text when nobody is in between. The engine
+/// compares it again as it marks them, so a key that changed meanwhile is
+/// not verified by the old code.
+pub(crate) fn scan_their_code(
     session: &Entity<Session>,
-    conversation: &str,
-    ours: &str,
+    account: &str,
     name: &str,
+    current: CurrentCode,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let (s, c, ours, who) = (
-        session.clone(),
-        conversation.to_string(),
-        ours.to_string(),
-        name.to_string(),
-    );
+    let (s, account, who) = (session.clone(), account.to_string(), name.to_string());
     let check: scan::Check = Rc::new(move |text, _, cx| {
-        if text == ours {
-            if let Some(engine) = engine(&s, cx) {
-                engine.set_verified(&c, true);
+        if !text.starts_with(SECURITY_CODE_PREFIX) {
+            return scan::Read::Wrong(t!("encryption-panel-scan-other", name = who.clone()).into());
+        }
+        if current(cx).as_deref() != Some(text) {
+            return scan::Read::Wrong(
+                t!("encryption-panel-scan-mismatch", name = who.clone()).into(),
+            );
+        }
+        match engine(&s, cx) {
+            Some(engine) => {
+                engine.verify_scanned(&account, text);
+                scan::Read::Done
             }
-            scan::Read::Done
-        } else if text.starts_with(SECURITY_CODE_PREFIX) {
-            scan::Read::Wrong(t!("encryption-panel-scan-mismatch", name = who.clone()).into())
-        } else {
-            scan::Read::Wrong(t!("encryption-panel-scan-other", name = who.clone()).into())
+            None => scan::Read::Wrong(t!("encryption-scan-no-engine").into()),
         }
     });
     scan::open(
@@ -1692,6 +1705,9 @@ fn scan_their_code(
         cx,
     );
 }
+
+/// Reads the security code a panel shows now (its QR text), if any.
+pub(crate) type CurrentCode = Rc<dyn Fn(&App) -> Option<String>>;
 
 /// What every security code's QR text starts with (the core's
 /// `SecurityCode::qr_payload`).

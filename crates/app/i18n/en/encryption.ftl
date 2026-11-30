@@ -258,3 +258,4 @@ encryption-scan-running = Hold the QR code up to the camera.
 encryption-scan-no-camera = No camera was found. Type the code instead.
 encryption-scan-denied = This app may not use the camera. Allow it in your system's privacy settings, or type the code instead.
 encryption-scan-failed = The camera could not be used. Type the code instead.
+encryption-scan-no-engine = Encryption is not running on this device right now, so the code could not be used. Close this and try again once you are signed in.

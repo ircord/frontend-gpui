@@ -1307,12 +1307,36 @@ impl Render for Details {
                                         t!("encryption-panel-verify", name = name.clone())
                                     })
                                     .when(!verified, |b| b.primary())
-                                    .on_click(move |_, _, cx| {
-                                        if let Some(engine) = engine(&s, cx) {
-                                            engine.set_verified_account(&account, !verified);
+                                    .on_click({
+                                        let (s, account) = (s.clone(), account.clone());
+                                        move |_, _, cx| {
+                                            if let Some(engine) = engine(&s, cx) {
+                                                engine.set_verified_account(&account, !verified);
+                                            }
                                         }
                                     }),
                             )
+                            .when(!verified, |d| {
+                                let this = cx.entity().downgrade();
+                                let name = name.clone();
+                                d.child(
+                                    Button::new("encryption-group-scan")
+                                        .small()
+                                        .label(t!("encryption-panel-scan"))
+                                        .on_click(move |_, window, cx| {
+                                            let (this, of) = (this.clone(), account.clone());
+                                            let current: super::CurrentCode = Rc::new(move |cx| {
+                                                let details = this.upgrade()?;
+                                                let (shown, code) =
+                                                    details.read(cx).verifying.clone()?;
+                                                (shown == of).then_some(code?.qr)
+                                            });
+                                            super::scan_their_code(
+                                                &s, &account, &name, current, window, cx,
+                                            )
+                                        }),
+                                )
+                            })
                             .child(qr_code(
                                 "encryption-group-qr",
                                 &code.qr,

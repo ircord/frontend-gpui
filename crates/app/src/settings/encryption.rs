@@ -579,10 +579,13 @@ fn scan_to_approve(session: &Entity<Session>, window: &mut Window, cx: &mut App)
         if approval::normalize(text).is_none() {
             return scan::Read::Wrong(t!("encryption-settings-approve-scan-other").into());
         }
-        if let Some(engine) = engine(&session, cx) {
-            engine.approve(text);
+        match engine(&session, cx) {
+            Some(engine) => {
+                engine.approve(text);
+                scan::Read::Done
+            }
+            None => scan::Read::Wrong(t!("encryption-scan-no-engine").into()),
         }
-        scan::Read::Done
     });
     scan::open(
         t!("encryption-settings-approve-scan-title"),

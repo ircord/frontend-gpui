@@ -13,9 +13,9 @@
 //! `mute <0|1>`. End of input ends the program.
 //!
 //! `ircord-video --camera <width> <height>` turns on the first camera
-//! (`v4l2src`) and writes its pictures the same way, with the same `S`
+//! (`v4l2src` on the lowest `/dev/videoN` that opens as one) and writes its pictures the same way, with the same `S`
 //! messages (position and duration 0) and two states of its own: 5, there
-//! is no camera; 6, the system does not let this user open it. It stops at
+//! is no camera; 6, there is one this user may not open. It stops at
 //! the end of its input, or after a failure.
 //!
 //! `ircord-video --probe` exits 0 when GStreamer has what this needs, and
@@ -170,32 +170,95 @@ mod linux {
         out.write_all(&message).and_then(|()| out.flush()).is_ok()
     }
 
-    /// The camera's state for an error from it: 5, no camera; 6, not
-    /// allowed; 4, anything else.
+    /// The camera's state for an error from it once it opened: 5, it went
+    /// away; 4, anything else. (Not being allowed to open it is found
+    /// before, in [`choose_camera`]: v4l2src names that only in its debug
+    /// text.)
     fn camera_failure(error: &gst::glib::Error) -> u8 {
-        let text = error.to_string().to_lowercase();
-        if error.matches(gst::ResourceError::NotFound) || text.contains("no such file") {
+        if error.matches(gst::ResourceError::NotFound) {
             5
-        } else if error.matches(gst::ResourceError::NotAuthorized)
-            || text.contains("permission denied")
-        {
-            6
         } else {
             4
         }
     }
 
+    /// The `/dev/videoN` nodes, lowest N first.
+    fn video_nodes() -> Vec<std::path::PathBuf> {
+        let mut nodes: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir("/dev")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        let n = name.strip_prefix("video")?.parse::<u32>().ok()?;
+                        Some((n, e.path()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        nodes.sort();
+        nodes.into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// The first node v4l2src opens as a camera (a capture device), or the
+    /// state to report: 6 when a node exists that this user may not open,
+    /// 5 when there is none to open. Opening it read-write first is what
+    /// tells a refusal from a node that is no camera (a codec, a loopback
+    /// with no picture), in any language.
+    fn choose_camera() -> Result<std::path::PathBuf, u8> {
+        let mut refused = false;
+        for node in video_nodes() {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&node)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    refused = true;
+                    continue;
+                }
+                Err(_) => continue,
+            }
+            let Ok(source) = gst::ElementFactory::make("v4l2src")
+                .property("device", node.to_string_lossy().as_ref())
+                .build()
+            else {
+                continue;
+            };
+            // READY opens the device and checks that it captures video.
+            let opens = source.set_state(gst::State::Ready).is_ok();
+            let _ = source.set_state(gst::State::Null);
+            if opens {
+                return Ok(node);
+            }
+        }
+        Err(if refused { 6 } else { 5 })
+    }
+
     fn camera(width: u32, height: u32) -> Result<(), String> {
         let out = Arc::new(Mutex::new(std::io::stdout()));
+        if gst::init().is_err() {
+            status(&out, 4, 0, 0);
+            return Err("GStreamer did not start".into());
+        }
         for name in ["v4l2src", "videoconvert", "videoscale", "appsink"] {
-            if gst::init().is_err() || gst::ElementFactory::find(name).is_none() {
+            if gst::ElementFactory::find(name).is_none() {
                 status(&out, 4, 0, 0);
                 return Err(format!("GStreamer has no {name}"));
             }
         }
+        let device = match choose_camera() {
+            Ok(device) => device,
+            Err(state) => {
+                status(&out, state, 0, 0);
+                return Ok(());
+            }
+        };
         let description = format!(
-            "v4l2src ! videoconvert ! videoscale ! appsink name=pictures max-buffers=2 drop=true sync=false \
-             caps=video/x-raw,format=BGRA,width=[1,{width}],height=[1,{height}],pixel-aspect-ratio=1/1"
+            "v4l2src device=\"{}\" ! videoconvert ! videoscale ! appsink name=pictures max-buffers=2 drop=true sync=false \
+             caps=video/x-raw,format=BGRA,width=[1,{width}],height=[1,{height}],pixel-aspect-ratio=1/1",
+            device.display()
         );
         let pipeline = gst::parse::launch(&description)
             .map_err(|e| e.to_string())?

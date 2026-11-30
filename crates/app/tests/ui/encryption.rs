@@ -4,7 +4,9 @@
 //! says the message is encrypted, and what is typed reaches the peer only as
 //! ciphertext; the peer's answer is decrypted into the timeline; turning it
 //! off asks first. A second device of the account shows its QR code and the
-//! code, and the first device approves it. Each view passes the audit.
+//! code, and the first device approves it, typed or scanned with a fake
+//! camera; scanning someone's security code verifies them. Each view passes
+//! the audit.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -826,7 +828,7 @@ fn an_encrypted_group_from_invitation_to_its_panel(cx: &mut TestAppContext) {
         seen
     });
     for _ in 0..20 {
-        if shown(&f, cx, "encryption-group-mark") {
+        if shown(&f, cx, "encryption-group-scan") {
             break;
         }
         cx.update_window(f.window, |_, window, cx| {
@@ -840,8 +842,16 @@ fn an_encrypted_group_from_invitation_to_its_panel(cx: &mut TestAppContext) {
         .unwrap();
         cx.run_until_parked();
     }
-    click(&f, cx, "encryption-group-mark");
-    wait(cx, "bob verified", |cx| {
+    // By scanning his code, as the web client offers for each person; the
+    // mark stays beside it.
+    assert!(present(&f, cx, "encryption-group-mark"));
+    let camera = FakeCamera::new(ircord_platform::camera::State::Running);
+    camera.install(cx);
+    click(&f, cx, "encryption-group-scan");
+    assert!(camera.on.get());
+    let theirs = rt.block_on(bob.engine.code_for("me")).unwrap().qr;
+    camera.show(&theirs);
+    draw_until(&f, cx, "bob verified", |cx| {
         f.session.read(cx).client().is_some_and(|c| {
             c.read()
                 .e2ee
@@ -851,6 +861,7 @@ fn an_encrypted_group_from_invitation_to_its_panel(cx: &mut TestAppContext) {
         })
     });
     draw(&f, cx);
+    assert!(!camera.on.get(), "the scanner closed");
     assert_eq!(
         label(&f, cx, "encryption-group-state"),
         "Encrypted. You verified everyone in this group."
@@ -2083,7 +2094,32 @@ fn this_device_approves_a_new_one_by_scanning_its_qr_code(cx: &mut TestAppContex
     assert!(app(&f, cx, |w| w.e2ee.approving
         == ircord_client::store::e2ee::Approving::Idle));
 
+    // An approval code no waiting device has: the scanner closes on it,
+    // and the outcome says so, as for one typed.
+    camera.show(&ircord_client::e2ee::approval::qr_text(
+        "00000000000000000000",
+    ));
+    draw_until(&f, cx, "the refusal", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            matches!(
+                c.read().e2ee.approving,
+                ircord_client::store::e2ee::Approving::Failed(_)
+            )
+        })
+    });
+    draw(&f, cx);
+    assert!(!camera.on.get(), "the camera is off");
+    assert!(
+        !present(&f, cx, "encryption-scan-preview"),
+        "the scanner closed"
+    );
+    assert_eq!(
+        label(&f, cx, "encryption-approve-outcome"),
+        "No waiting device has this code. Check the code, or open it on the new device again."
+    );
+    // The new device's own code this time.
     camera.show(&qr);
+    click(&f, cx, "encryption-approve-scan");
     draw_until(&f, cx, "approved here", |cx| {
         f.session
             .read(cx)
@@ -2160,6 +2196,22 @@ fn the_scanner_says_why_the_camera_cannot_be_used(cx: &mut TestAppContext) {
         );
         assert!(!camera.on.get(), "{state:?}: the camera is off");
     }
+    // A camera that opens but sends no picture fails after the limit.
+    cx.update(|cx| {
+        cx.set_global(ircord_app::features::encryption::scan::StartLimit(
+            Duration::from_millis(30),
+        ))
+    });
+    let stuck = FakeCamera::new(State::Starting);
+    stuck.install(cx);
+    click(&f, cx, "encryption-approve-scan");
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        label(&f, cx, "encryption-scan-status"),
+        "The camera could not be used. Type the code instead."
+    );
+    click(&f, cx, "encryption-scan-cancel");
+    assert!(!stuck.on.get());
     // No camera backend at all: the same as one that failed.
     cx.update(|cx| {
         cx.set_global(ircord_app::features::encryption::scan::Opener(
@@ -2230,9 +2282,21 @@ fn scanning_their_security_code_verifies_them(cx: &mut TestAppContext) {
     click(&f, cx, "encryption-panel-scan");
     assert!(camera.on.get());
 
-    camera.show("ircord-e2ee:1:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    camera.show("https://ircord.com");
     for _ in 0..400 {
         if present(&f, cx, "encryption-scan-wrong") {
+            break;
+        }
+        draw(&f, cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        label(&f, cx, "encryption-scan-wrong"),
+        "This QR code is not a security code. Ask bob to show the one in their encryption panel for this chat."
+    );
+    camera.show("ircord-e2ee:1:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    for _ in 0..400 {
+        if label(&f, cx, "encryption-scan-wrong").starts_with("This security code") {
             break;
         }
         draw(&f, cx);

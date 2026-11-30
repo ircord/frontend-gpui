@@ -112,9 +112,35 @@ pub(crate) fn fit(
     Some((ow as u32, oh as u32, out))
 }
 
+/// The `height` rows of `width` BGRA pixels in `buffer`, top row first:
+/// the top row starts at byte `top`, and each next one `pitch` bytes on
+/// (negative for a picture stored bottom-up). `None` when a row would lie
+/// outside `buffer`, as it does when the system's picture is smaller than
+/// the size it said: the rows are read from the slice, never past it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn rows(
+    buffer: &[u8],
+    top: usize,
+    pitch: isize,
+    width: usize,
+    height: usize,
+) -> Option<Vec<u8>> {
+    let row = width.checked_mul(4)?;
+    if width == 0 || height == 0 || pitch.unsigned_abs() < row {
+        return None;
+    }
+    let mut out = Vec::with_capacity(row * height);
+    for y in 0..height {
+        let start = top.checked_add_signed(pitch.checked_mul(y as isize)?)?;
+        out.extend_from_slice(buffer.get(start..start.checked_add(row)?)?);
+    }
+    Some(out)
+}
+
 /// A picture of `text` as a QR code, dark on white with its quiet zone,
 /// `module` pixels a module, in a white `width` by `height` frame: what a
 /// fake camera shows in tests.
+#[cfg(any(test, feature = "test-support"))]
 pub fn qr_picture(text: &str, module: u32, width: u32, height: u32) -> Option<Frame> {
     let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
     let size = code.width() as u32;
@@ -153,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_picture_of_a_qr_code_reads_back() {
-        let text = "ircord-e2ee-approve:1:12345678901234567890";
+        let text = "ircord-e2ee-approve:2:12345678901234567890";
         let frame = qr_picture(text, 4, 320, 240).unwrap();
         assert_eq!(read_qr(&frame), vec![text.to_string()]);
     }
@@ -173,6 +199,27 @@ mod tests {
             ..frame
         };
         assert!(read_qr(&short).is_empty());
+    }
+
+    #[test]
+    fn rows_are_read_top_down_or_bottom_up_and_never_past_the_buffer() {
+        // Two rows of one pixel each, padded to 8 bytes: row 0 is 1s, row 1 is 2s.
+        let buffer = [1, 1, 1, 1, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 0];
+        assert_eq!(rows(&buffer, 0, 8, 1, 2).unwrap(), [1, 1, 1, 1, 2, 2, 2, 2]);
+        // Stored bottom-up: the top row is the last one in memory.
+        assert_eq!(
+            rows(&buffer, 8, -8, 1, 2).unwrap(),
+            [2, 2, 2, 2, 1, 1, 1, 1]
+        );
+        // A picture said to be taller, or wider, than the buffer holds.
+        assert_eq!(rows(&buffer, 0, 8, 1, 3), None);
+        assert_eq!(rows(&buffer, 0, 8, 3, 2), None);
+        assert_eq!(rows(&buffer, 8, -8, 1, 3), None);
+        assert_eq!(rows(&buffer[..11], 0, 8, 1, 2), None);
+        // A pitch shorter than a row, and nothing at all.
+        assert_eq!(rows(&buffer, 0, 2, 1, 2), None);
+        assert_eq!(rows(&buffer, 0, 8, 0, 2), None);
+        assert_eq!(rows(&[], 0, 8, 1, 1), None);
     }
 
     #[test]

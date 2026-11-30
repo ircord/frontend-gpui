@@ -1,5 +1,7 @@
 //! Linux: `ircord-video --camera` (crates/video-gst), GStreamer's `v4l2src`
-//! in the helper's process, so the app links no GStreamer. It sends
+//! in the helper's process, so the app links no GStreamer. The helper opens
+//! the lowest `/dev/videoN` that is a camera, and says when the only ones
+//! there may not be opened. It sends
 //! pictures and states as it does for a video; states 5 (no camera) and 6
 //! (not allowed) are the camera's own.
 use std::path::Path;
@@ -14,12 +16,15 @@ pub enum HelperCamera {
     None,
 }
 
-/// Whether the system has a video device at all.
+/// Whether the system has a video device (`videoN`) at all.
 fn any_device(dev: &Path) -> bool {
     std::fs::read_dir(dev).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("video"))
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_prefix("video")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
     })
 }
 
@@ -76,6 +81,11 @@ mod tests {
     fn a_folder_without_video_devices_has_no_camera() {
         let dir = std::env::temp_dir().join(format!("ircord-cam-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        assert!(!any_device(&dir));
+        // Other devices, and names that only start like one, are none.
+        for other in ["null", "videos", "video-codec"] {
+            std::fs::write(dir.join(other), b"").unwrap();
+        }
         assert!(!any_device(&dir));
         std::fs::write(dir.join("video0"), b"").unwrap();
         assert!(any_device(&dir));
