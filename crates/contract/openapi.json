@@ -99,7 +99,7 @@
             "type": "string"
           },
           "confirmation": {
-            "description": "A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.",
+            "description": "A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser for the delete-account action, in place of the password.",
             "maxLength": 64,
             "type": "string",
             "writeOnly": true
@@ -1826,6 +1826,143 @@
           "clientId",
           "conversationId",
           "state"
+        ],
+        "type": "object"
+      },
+      "ConfirmHandoff": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ConfirmHandoff.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "expiresAt": {
+            "description": "After this the hand-off can no longer be completed or collected.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "description": "Give this to the browser page. It completes the hand-off only for the same account, and only this session can collect the result.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "ConfirmHandoffCompleted": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ConfirmHandoffCompleted.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "action": {
+            "description": "The action the app named when it started the hand-off. The app's confirmation works only for this action.",
+            "enum": [
+              "password",
+              "delete-account"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "ConfirmHandoffCompletion": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ConfirmHandoffCompletion.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "confirmation": {
+            "description": "A confirmation from POST /api/v1/auth/passkeys/confirmation, made on this session. It is spent.",
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "confirmation"
+        ],
+        "type": "object"
+      },
+      "ConfirmHandoffStart": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ConfirmHandoffStart.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "action": {
+            "description": "password: the confirmation can only change the password. delete-account: it can only delete the account. The browser page reads this action from the server and shows it before the passkey prompt.",
+            "enum": [
+              "password",
+              "delete-account"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "ConfirmHandoffView": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ConfirmHandoffView.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "action": {
+            "description": "The action the app named when it started the hand-off. Show this, not the action in the app's link.",
+            "enum": [
+              "password",
+              "delete-account"
+            ],
+            "type": "string"
+          },
+          "expiresAt": {
+            "description": "After this the hand-off can no longer be completed.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "expiresAt"
         ],
         "type": "object"
       },
@@ -5940,7 +6077,7 @@
             "type": "string"
           },
           "confirmation": {
-            "description": "A confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.",
+            "description": "A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.",
             "maxLength": 64,
             "type": "string",
             "writeOnly": true
@@ -9860,7 +9997,7 @@
             "type": "string"
           },
           "confirmation": {
-            "description": "A confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.",
+            "description": "A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.",
             "maxLength": 64,
             "type": "string",
             "writeOnly": true
@@ -9944,7 +10081,7 @@
             "type": "string"
           },
           "confirmation": {
-            "description": "A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the current password.",
+            "description": "A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser for the password action, in place of the current password.",
             "maxLength": 64,
             "type": "string",
             "writeOnly": true
@@ -20054,7 +20191,7 @@
     },
     "/api/v1/auth/account": {
       "delete": {
-        "description": "Requires the account's current password, or a passkey confirmation in its place. 403 means the password is wrong or the confirmation expired.",
+        "description": "Requires the account's current password, or a passkey confirmation in its place. 403 means the password is wrong, or the confirmation expired or was collected from a browser for another action.",
         "operationId": "delete-account",
         "requestBody": {
           "content": {
@@ -20668,7 +20805,7 @@
     },
     "/api/v1/auth/handoff": {
       "post": {
-        "description": "Issues a one-time code for the desktop app that opened this page. Needs the current password or a passkey confirmation, unless this browser signed in within the last five minutes. The code is tied to the app's challenge, is valid for one minute, and works only while this session stays signed in. 403 means the password is wrong or the confirmation expired; 422 means no proof was given.",
+        "description": "Issues a one-time code for the desktop app that opened this page. Needs the current password or a passkey confirmation, unless this browser signed in within the last five minutes. The code is tied to the app's challenge, is valid for one minute, and works only while this session stays signed in. 403 means the password is wrong, or the confirmation expired or was collected from a browser by a desktop app; 422 means no proof was given.",
         "operationId": "start-desktop-handoff",
         "requestBody": {
           "content": {
@@ -21705,7 +21842,7 @@
     },
     "/api/v1/auth/passkeys/confirmation": {
       "post": {
-        "description": "Returns a confirmation that stands in for the current password once, within five minutes, on this session: when adding a passkey, changing the password or deleting the account.",
+        "description": "Returns a confirmation that stands in for the current password once, within five minutes, on this session, on every route that takes a confirmation in place of the password: adding a passkey, signing a desktop app in, completing a desktop app's confirmation hand-off, changing the password and deleting the account.",
         "operationId": "confirm-passkey",
         "requestBody": {
           "content": {
@@ -21860,6 +21997,647 @@
         ]
       }
     },
+    "/api/v1/auth/passkeys/confirmation-handoffs": {
+      "post": {
+        "description": "For a desktop app that can't use passkeys itself. Starts a hand-off for one action on this session, valid for five minutes. Open a browser page with its ID: the page, signed in to the same account, reads the action, confirms with a passkey and completes the hand-off. This session then collects a confirmation of its own that works only for that action. 404 means passkeys are turned off; 409 means the account has no passkeys or 8 hand-offs are waiting; 422 means the action is missing or unknown; 429 means too many passkey requests.",
+        "operationId": "start-passkey-confirmation-handoff",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmHandoffStart"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmHandoff"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Ask a browser to confirm with a passkey",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/auth/passkeys/confirmation-handoffs/{id}": {
+      "get": {
+        "description": "For the browser page, on any session of the same account: returns the action the app named when it started the hand-off, so the page shows it before the passkey prompt and refuses a link that names another. 404 means the hand-off expired, was already completed or collected, belongs to another account, or passkeys are turned off.",
+        "operationId": "get-passkey-confirmation-handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmHandoffView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Read a desktop app's passkey confirmation request",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/auth/passkeys/confirmation-handoffs/{id}/collect": {
+      "post": {
+        "description": "On the session that started the hand-off, once the browser completed it, returns a confirmation that stands in for the current password once, within five minutes, on this session, only for the hand-off's action: POST /api/v1/auth/password for password, DELETE /api/v1/auth/account for delete-account. The hand-off is removed. 409 means the browser hasn't completed it yet; ask again. 404 means the hand-off expired, was already collected, belongs to another session, or passkeys are turned off.",
+        "operationId": "collect-passkey-confirmation-handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyConfirmation"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Collect a passkey confirmation from the browser",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/auth/passkeys/confirmation-handoffs/{id}/complete": {
+      "post": {
+        "description": "Spends a passkey confirmation made on this session to complete a desktop app's hand-off for the same account, and returns the action the app named. A hand-off is completed once. 403 means the confirmation expired, belongs to another session or was collected from a hand-off, and the hand-off stays; 404 means the hand-off expired, was already completed, belongs to another account or was started on this session, or passkeys are turned off.",
+        "operationId": "complete-passkey-confirmation-handoff",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmHandoffCompletion"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmHandoffCompleted"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "Confirm with a passkey for a desktop app",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
     "/api/v1/auth/passkeys/confirmation/options": {
       "post": {
         "description": "Returns WebAuthn request options for one of the signed-in account's passkeys. 409 means the account has no passkeys.",
@@ -22009,7 +22787,7 @@
     },
     "/api/v1/auth/passkeys/registration/options": {
       "post": {
-        "description": "Needs the current password or a passkey confirmation. Returns WebAuthn creation options for navigator.credentials.create; authenticators that already hold one of the account's passkeys are excluded. 403 means the password is wrong or the confirmation expired.",
+        "description": "Needs the current password or a passkey confirmation. Returns WebAuthn creation options for navigator.credentials.create; authenticators that already hold one of the account's passkeys are excluded. 403 means the password is wrong, or the confirmation expired or was collected from a browser by a desktop app.",
         "operationId": "passkey-registration-options",
         "requestBody": {
           "content": {
@@ -22777,6 +23555,7 @@
     },
     "/api/v1/auth/password": {
       "post": {
+        "description": "Requires the account's current password, or a passkey confirmation in its place. Signs out the account's other sessions. 403 means the password is wrong, or the confirmation expired or was collected from a browser for another action; 422 means the new password isn't accepted or no proof was given.",
         "operationId": "change-password",
         "requestBody": {
           "content": {
@@ -22918,6 +23697,7 @@
             "sessionCookie": []
           }
         ],
+        "summary": "Change your password",
         "tags": [
           "Accounts"
         ]

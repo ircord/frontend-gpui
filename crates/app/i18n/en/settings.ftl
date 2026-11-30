@@ -63,6 +63,16 @@ settings-account-delete-keywords = remove account, close account, erase
 settings-account-delete-title = Delete your account?
 settings-account-delete-body = Your networks, saved logins, history and settings are deleted for good. Enter your password to confirm.
 settings-account-deleting = Deleting…
+settings-account-use-passkey = Use a passkey
+settings-account-use-password = Use your current password
+settings-account-passkey-hint = Your passkey confirms the change in place of your current password. Your browser opens to ask for it.
+settings-account-passkey-waiting = Confirm with your passkey in the browser that opened.
+settings-account-passkey-return-title = Return to IRCord
+settings-account-passkey-return-body = You can close this tab. IRCord finishes in the app.
+settings-account-passkey-timed-out = The browser didn’t confirm in time. Try again.
+settings-account-passkey-expired = That confirmation expired or was already used. Try again.
+settings-account-passkey-unavailable = This server can’t confirm a passkey for the app. Use your password.
+settings-account-passkey-failed = Couldn’t confirm with your passkey: { $error }
 
 # Passkeys (Account), in the web client's words
 settings-passkeys = Passkeys
