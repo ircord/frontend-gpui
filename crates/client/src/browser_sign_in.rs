@@ -33,6 +33,19 @@
 //! The same page turns a passkey on from this app ([`BrowserTurnOn`]), with
 //! a hand-off secret from the server that a result must carry before this
 //! app seals the identity key under it.
+//!
+//! **Confirming with a passkey.** Changing the password or deleting the
+//! account takes the current password or a passkey confirmation, and a
+//! confirmation belongs to the session that made it. [`BrowserConfirm`]
+//! starts a confirmation hand-off on this app's session
+//! (`POST /api/v1/auth/passkeys/confirmation-handoffs`) and opens
+//! [`CONFIRM_PAGE`]`?handoff=&action=&port=`; the page, signed in to the same
+//! account, confirms with a passkey and completes the hand-off, then sends
+//! the browser to `/callback?confirmed=1` (or `?error=cancelled`). The app
+//! collects a confirmation of its own session
+//! (`…/confirmation-handoffs/{id}/collect`). It also asks every
+//! [`COLLECT_EVERY`] while it waits, so a page that never comes back to the
+//! port still works; the port only makes it quicker.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -52,6 +65,10 @@ use zeroize::Zeroizing;
 pub const PAGE: &str = "/desktop/sign-in";
 /// The page that asks a passkey for its secret for an app signed in already.
 pub const UNLOCK_PAGE: &str = "/desktop/unlock";
+/// The page that confirms with a passkey for this app's session.
+pub const CONFIRM_PAGE: &str = "/desktop/confirm";
+/// How often a confirmation wait asks the server whether the browser is done.
+pub const COLLECT_EVERY: Duration = Duration::from_secs(2);
 /// Where the page sends the browser back to, on the loopback port.
 pub const CALLBACK: &str = "/callback";
 /// How long the app waits for the browser.
@@ -187,7 +204,9 @@ impl BrowserSignIn {
                 }
                 Ok(cookie)
             }
-            Callback::Unlock(_) | Callback::Cancelled => Err(BrowserSignInError::Cancelled),
+            Callback::Unlock(_) | Callback::Confirmed | Callback::Cancelled => {
+                Err(BrowserSignInError::Cancelled)
+            }
         }
     }
 }
@@ -252,7 +271,9 @@ impl BrowserUnlock {
             .map_err(|_| BrowserSignInError::TimedOut)??;
         match answer {
             Callback::Unlock(sealed) => open_unlock(self.key, &sealed),
-            Callback::Code { .. } | Callback::Cancelled => Err(BrowserSignInError::Cancelled),
+            Callback::Code { .. } | Callback::Confirmed | Callback::Cancelled => {
+                Err(BrowserSignInError::Cancelled)
+            }
         }
     }
 }
@@ -349,7 +370,7 @@ impl BrowserTurnOn {
             .map_err(|_| BrowserSignInError::TimedOut)??;
         let sealed = match answer {
             Callback::Unlock(sealed) => sealed,
-            Callback::Code { .. } | Callback::Cancelled => {
+            Callback::Code { .. } | Callback::Confirmed | Callback::Cancelled => {
                 return Err(BrowserSignInError::Cancelled);
             }
         };
@@ -364,6 +385,115 @@ impl BrowserTurnOn {
             passkey: self.passkey,
             unlock,
         })
+    }
+}
+
+/// What a passkey confirmation is for, so the page can say what the app
+/// asks (`action=` in its address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmFor {
+    /// Changing the password.
+    Password,
+    /// Deleting the account.
+    DeleteAccount,
+}
+
+impl ConfirmFor {
+    fn param(self) -> &'static str {
+        match self {
+            ConfirmFor::Password => "password",
+            ConfirmFor::DeleteAccount => "delete-account",
+        }
+    }
+}
+
+/// Confirming with a passkey in the browser, for this app's session (see
+/// the module docs): the result stands in for the current password once.
+pub struct BrowserConfirm {
+    listener: TcpListener,
+    page: url::Url,
+    handoff: String,
+}
+
+impl BrowserConfirm {
+    /// Start a confirmation hand-off on `api`'s session and listen for the
+    /// browser. 409: the account has no passkey; 404: the server has
+    /// passkeys off or no hand-off for confirmations.
+    pub async fn start(api: &Api, purpose: ConfirmFor) -> Result<Self, BrowserSignInError> {
+        let handoff = api.start_confirm_handoff().await?;
+        if handoff.id.is_empty() {
+            return Err(ApiError::Decode("the server's hand-off has no ID".into()).into());
+        }
+        let (listener, port) = listen().await?;
+        let mut page = api.server().join(CONFIRM_PAGE);
+        page.query_pairs_mut()
+            .append_pair("handoff", &handoff.id)
+            .append_pair("action", purpose.param())
+            .append_pair("port", &port.to_string());
+        Ok(Self {
+            listener,
+            page,
+            handoff: handoff.id,
+        })
+    }
+
+    /// The page to open in the browser.
+    pub fn page(&self) -> &str {
+        self.page.as_str()
+    }
+
+    /// The loopback port the browser comes back to.
+    pub fn port(&self) -> u16 {
+        self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
+    }
+
+    /// Wait for the browser to confirm, giving up after [`WAIT`], and
+    /// collect the confirmation for this session.
+    pub async fn finish(
+        self,
+        api: &Api,
+        done: &ReturnPage,
+    ) -> Result<Zeroizing<String>, BrowserSignInError> {
+        self.finish_within(WAIT, COLLECT_EVERY, api, done).await
+    }
+
+    /// [`finish`](Self::finish), giving up after `wait` and asking the
+    /// server every `every`.
+    pub async fn finish_within(
+        self,
+        wait: Duration,
+        every: Duration,
+        api: &Api,
+        done: &ReturnPage,
+    ) -> Result<Zeroizing<String>, BrowserSignInError> {
+        let collect = async {
+            let browser = callback(&self.listener, Want::Confirm, done);
+            tokio::pin!(browser);
+            let mut back = false;
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is now; the browser has not been opened yet.
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    answer = &mut browser, if !back => match answer? {
+                        Callback::Confirmed => back = true,
+                        _ => return Err(BrowserSignInError::Cancelled),
+                    },
+                    _ = tick.tick() => {}
+                }
+                match api.collect_confirm_handoff(&self.handoff).await {
+                    Ok(Some(confirmation)) => return Ok(Zeroizing::new(confirmation)),
+                    Ok(None) => {}
+                    // A dropped connection while waiting: ask again next time.
+                    Err(ApiError::Network(e)) if !back => log::debug!("confirm hand-off: {e}"),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        tokio::time::timeout(wait, collect)
+            .await
+            .map_err(|_| BrowserSignInError::TimedOut)?
     }
 }
 
@@ -382,6 +512,8 @@ enum Want {
     Code,
     /// A passkey's secret alone.
     Unlock,
+    /// Word that a passkey confirmation is made.
+    Confirm,
 }
 
 /// Take connections until one is `GET /callback` with what `want` asks for,
@@ -433,6 +565,8 @@ enum Callback {
     },
     /// A passkey's sealed secret, from the unlock page.
     Unlock(String),
+    /// The confirm page completed its hand-off.
+    Confirmed,
     Cancelled,
 }
 
@@ -449,6 +583,9 @@ fn parse_target(target: &str, want: Want) -> Option<Callback> {
             .map(|(_, v)| v.into_owned())
             .filter(|v| !v.is_empty())
     };
+    if want == Want::Confirm && param("confirmed").is_some() {
+        return Some(Callback::Confirmed);
+    }
     match (want, param("code"), param("unlock")) {
         (Want::Code, Some(code), unlock) => return Some(Callback::Code { code, unlock }),
         (Want::Unlock, None, Some(unlock)) => return Some(Callback::Unlock(unlock)),
@@ -928,5 +1065,204 @@ mod tests {
             "{error:?}"
         );
         assert!(error.to_string().contains("expired"), "{error}");
+    }
+
+    // ---- Confirming with a passkey ----
+
+    const HANDOFFS: &str = "/api/v1/auth/passkeys/confirmation-handoffs";
+    const COLLECT: &str = "/api/v1/auth/passkeys/confirmation-handoffs/h1/collect";
+
+    /// A server with a hand-off `h1` whose collect answers `collect`.
+    fn confirm_server(rt: &tokio::runtime::Runtime, collect: Reply) -> CannedServer {
+        let server = CannedServer::start(rt);
+        server.route_reply(
+            "POST",
+            HANDOFFS,
+            Reply::json(
+                201,
+                json!({"id": "h1", "expiresAt": "2026-11-30T10:05:00Z"}),
+            ),
+        );
+        server.route_reply("POST", COLLECT, collect);
+        server
+    }
+
+    fn confirmed(confirmation: &str) -> Reply {
+        Reply::json(
+            200,
+            json!({"confirmation": confirmation, "expiresAt": "2026-11-30T10:05:00Z"}),
+        )
+    }
+
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn only_the_confirm_pages_word_counts_for_a_confirmation() {
+        assert_eq!(
+            parse_target("/callback?confirmed=1", Want::Confirm),
+            Some(Callback::Confirmed)
+        );
+        assert_eq!(
+            parse_target("/callback?error=cancelled", Want::Confirm),
+            Some(Callback::Cancelled)
+        );
+        assert_eq!(parse_target("/callback?confirmed=", Want::Confirm), None);
+        assert_eq!(parse_target("/callback?code=abc", Want::Confirm), None);
+        assert_eq!(parse_target("/callback?unlock=s3al", Want::Confirm), None);
+        // The other listeners take no confirmation.
+        assert_eq!(parse_target("/callback?confirmed=1", Want::Code), None);
+        assert_eq!(parse_target("/callback?confirmed=1", Want::Unlock), None);
+    }
+
+    #[test]
+    fn a_confirmation_opens_the_page_and_is_collected_when_the_browser_comes_back() {
+        let rt = runtime().unwrap();
+        let server = confirm_server(&rt, confirmed("c0nf"));
+        let api = Api::new(server.address());
+        let confirm = rt
+            .block_on(BrowserConfirm::start(&api, ConfirmFor::DeleteAccount))
+            .unwrap();
+        let page = url::Url::parse(confirm.page()).unwrap();
+        assert_eq!(page.path(), CONFIRM_PAGE);
+        assert_eq!(page.origin(), server.address().url().origin());
+        let query: std::collections::HashMap<_, _> = page.query_pairs().into_owned().collect();
+        assert_eq!(query["handoff"], "h1");
+        assert_eq!(query["port"], confirm.port().to_string());
+        assert_eq!(query["action"], "delete-account");
+        let port = confirm.port();
+        let done = return_text();
+        let waiting =
+            rt.spawn(async move { confirm.finish_within(WAIT, NEVER, &api, &done).await });
+        rt.block_on(async {
+            assert_eq!(visit(port, "/callback?code=abc").await.0, 404);
+            let (status, body) = visit(port, "/callback?confirmed=1").await;
+            assert_eq!(status, 200);
+            assert!(body.contains("Return to &lt;IRCord&gt;."), "{body}");
+        });
+        let confirmation = rt.block_on(waiting).unwrap().unwrap();
+        assert_eq!(confirmation.as_str(), "c0nf");
+        assert_eq!(server.requests_to("POST", HANDOFFS).len(), 1);
+        assert_eq!(server.requests_to("POST", COLLECT).len(), 1);
+    }
+
+    #[test]
+    fn a_confirmation_is_collected_without_the_browser_coming_back() {
+        let rt = runtime().unwrap();
+        let server = confirm_server(&rt, Reply::problem(409, "not yet"));
+        let api = Api::new(server.address());
+        let confirm = rt
+            .block_on(BrowserConfirm::start(&api, ConfirmFor::Password))
+            .unwrap();
+        assert!(
+            confirm.page().contains("action=password"),
+            "{}",
+            confirm.page()
+        );
+        let done = return_text();
+        let every = Duration::from_millis(20);
+        let waiting =
+            rt.spawn(async move { confirm.finish_within(WAIT, every, &api, &done).await });
+        // The page has not confirmed yet: the app keeps asking.
+        server.wait_for_nth("POST", COLLECT, 2, Duration::from_secs(5));
+        assert!(!waiting.is_finished());
+        server.route_reply("POST", COLLECT, confirmed("later"));
+        let confirmation = rt.block_on(waiting).unwrap().unwrap();
+        assert_eq!(confirmation.as_str(), "later");
+    }
+
+    #[test]
+    fn a_cancelled_confirmation_ends_the_wait_without_collecting() {
+        let rt = runtime().unwrap();
+        let server = confirm_server(&rt, confirmed("c0nf"));
+        let api = Api::new(server.address());
+        let confirm = rt
+            .block_on(BrowserConfirm::start(&api, ConfirmFor::Password))
+            .unwrap();
+        let port = confirm.port();
+        let done = return_text();
+        let waiting =
+            rt.spawn(async move { confirm.finish_within(WAIT, NEVER, &api, &done).await });
+        assert_eq!(rt.block_on(visit(port, "/callback?error=cancelled")).0, 200);
+        let result = rt.block_on(waiting).unwrap();
+        assert!(
+            matches!(result, Err(BrowserSignInError::Cancelled)),
+            "{result:?}"
+        );
+        assert!(server.requests_to("POST", COLLECT).is_empty());
+    }
+
+    #[test]
+    fn an_expired_confirmation_or_one_never_made_says_so() {
+        let rt = runtime().unwrap();
+        let server = confirm_server(&rt, Reply::problem(404, "expired"));
+        let api = Api::new(server.address());
+        let confirm = rt
+            .block_on(BrowserConfirm::start(&api, ConfirmFor::Password))
+            .unwrap();
+        let port = confirm.port();
+        let done = return_text();
+        let waiting =
+            rt.spawn(async move { confirm.finish_within(WAIT, NEVER, &api, &done).await });
+        rt.block_on(visit(port, "/callback?confirmed=1"));
+        let error = rt.block_on(waiting).unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BrowserSignInError::Api(ApiError::Http { status: 404, .. })
+            ),
+            "{error:?}"
+        );
+
+        let server = confirm_server(&rt, Reply::problem(409, "not yet"));
+        let api = Api::new(server.address());
+        let confirm = rt
+            .block_on(BrowserConfirm::start(&api, ConfirmFor::Password))
+            .unwrap();
+        let result = rt.block_on(confirm.finish_within(
+            Duration::from_millis(100),
+            Duration::from_millis(20),
+            &api,
+            &return_text(),
+        ));
+        assert!(
+            matches!(result, Err(BrowserSignInError::TimedOut)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn no_passkey_or_no_hand_off_on_the_server_stops_at_the_start() {
+        let rt = runtime().unwrap();
+        for status in [404, 409] {
+            let server = CannedServer::start(&rt);
+            server.route_reply("POST", HANDOFFS, Reply::problem(status, "no"));
+            let api = Api::new(server.address());
+            let result = rt.block_on(BrowserConfirm::start(&api, ConfirmFor::Password));
+            assert!(
+                matches!(&result, Err(BrowserSignInError::Api(ApiError::Http { status: s, .. })) if *s == status),
+                "{:?}",
+                result.err()
+            );
+        }
+    }
+
+    #[test]
+    fn the_collected_confirmation_stands_in_for_the_password() {
+        let rt = runtime().unwrap();
+        let server = CannedServer::start(&rt);
+        server.route_reply("POST", "/api/v1/auth/password", Reply::empty());
+        server.route_reply("DELETE", "/api/v1/auth/account", Reply::empty());
+        let api = Api::new(server.address());
+        rt.block_on(api.change_password_by(crate::api::auth::Proof::Passkey("c1"), "new password"))
+            .unwrap();
+        rt.block_on(api.delete_account_by(crate::api::auth::Proof::Passkey("c2")))
+            .unwrap();
+        let change = server.requests_to("POST", "/api/v1/auth/password")[0].json();
+        assert_eq!(
+            change,
+            json!({"confirmation": "c1", "password": "new password"})
+        );
+        let deletion = server.requests_to("DELETE", "/api/v1/auth/account")[0].json();
+        assert_eq!(deletion, json!({"confirmation": "c2"}));
     }
 }

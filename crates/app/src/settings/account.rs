@@ -7,6 +7,11 @@
 //! on the server's own site, which this app cannot reach, so **Add a
 //! passkey** opens the web client in the system browser; the list is read
 //! again whenever the app's window becomes active while Settings is open.
+//!
+//! An account with a passkey can change the password or delete the account
+//! with it instead of the current password, as on the web: the app opens the
+//! server's confirm page in the browser and collects a confirmation for its
+//! own session (`ircord_client::browser_sign_in::BrowserConfirm`).
 
 use std::collections::HashMap;
 
@@ -19,7 +24,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ircord_client::api::ApiError;
-use ircord_client::api::auth::{MAX_PASSKEYS, passkey_name};
+use ircord_client::api::auth::{MAX_PASSKEYS, Proof, passkey_name};
+use ircord_client::browser_sign_in::{BrowserConfirm, BrowserSignInError, ConfirmFor, ReturnPage};
 use ircord_client::contract as c;
 use ircord_client::store::topic;
 
@@ -166,6 +172,13 @@ pub struct AccountView {
     passkey_reads: u64,
     passkey_notice: Option<String>,
     passkey_error: Option<String>,
+    /// The password form asks for a passkey instead of the current password.
+    use_passkey: bool,
+    /// The server has no confirmation hand-off: no passkey in place of the
+    /// password here.
+    confirm_off: bool,
+    /// Waiting for the browser to confirm with a passkey, and what for.
+    confirming: Option<(ConfirmFor, tokio::task::AbortHandle)>,
     /// Devices being signed out.
     signing_out: Vec<String>,
     device_errors: HashMap<String, String>,
@@ -226,6 +239,9 @@ impl AccountView {
             passkey_reads: 0,
             passkey_notice: None,
             passkey_error: None,
+            use_passkey: false,
+            confirm_off: false,
+            confirming: None,
             signing_out: Vec::new(),
             device_errors: HashMap::new(),
             notice: None,
@@ -460,16 +476,34 @@ impl AccountView {
         .detach();
     }
 
+    /// Whether the password change and the deletion offer a passkey: the
+    /// account has one, and the server can hand a confirmation to the app.
+    fn passkey_offered(&self) -> bool {
+        !self.confirm_off
+            && self.passkeys_on == Some(true)
+            && matches!(&self.passkeys, Load::Ready(list) if !list.is_empty())
+    }
+
+    fn with_passkey(&self) -> bool {
+        self.use_passkey && self.passkey_offered()
+    }
+
     fn change_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.current.read(cx).value().to_string();
         let new = self.new.read(cx).value().to_string();
-        if self.changing || current.is_empty() {
+        let with_passkey = self.with_passkey();
+        if self.changing || (current.is_empty() && !with_passkey) {
             return;
         }
         self.password_saved = false;
         if let Some(problem) = password_problem(&new) {
             self.password_error = Some(problem.into());
             cx.notify();
+            return;
+        }
+        if with_passkey {
+            self.password_error = None;
+            self.confirm_with_passkey(ConfirmFor::Password, Some(new), window, cx);
             return;
         }
         let Some(client) = self.client(cx) else {
@@ -499,11 +533,150 @@ impl AccountView {
         .detach();
     }
 
+    /// Confirm with a passkey in the browser, then change the password to
+    /// `new` or delete the account with that confirmation.
+    fn confirm_with_passkey(
+        &mut self,
+        purpose: ConfirmFor,
+        new: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.confirming.is_some() {
+            return;
+        }
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        let api = client.api().clone();
+        let runtime = self.session.read(cx).runtime.clone();
+        let done = ReturnPage {
+            title: t!("settings-account-passkey-return-title").into(),
+            body: t!("settings-account-passkey-return-body").into(),
+        };
+        let (opened, page) = futures::channel::oneshot::channel();
+        let task = runtime.spawn(async move {
+            let confirm = BrowserConfirm::start(&api, purpose)
+                .await
+                .map_err(Confirming::Start)?;
+            let _ = opened.send(confirm.page().to_string());
+            let confirmation = confirm
+                .finish(&api, &done)
+                .await
+                .map_err(Confirming::Wait)?;
+            let proof = Proof::Passkey(&confirmation);
+            match new {
+                Some(new) => api.change_password_by(proof, &new).await,
+                None => api.delete_account_by(proof).await,
+            }
+            .map_err(Confirming::Send)
+        });
+        self.confirming = Some((purpose, task.abort_handle()));
+        match purpose {
+            ConfirmFor::Password => self.changing = true,
+            ConfirmFor::DeleteAccount => {
+                self.deleting = true;
+                self.delete_error = None;
+            }
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(page) = page.await {
+                let _ = cx.update(|_, cx| cx.open_url(&page));
+            }
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.confirmed(purpose, result, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// The passkey confirmation ended: say how, as the password would.
+    fn confirmed(
+        &mut self,
+        purpose: ConfirmFor,
+        result: Result<Result<(), Confirming>, tokio::task::JoinError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming = None;
+        self.changing = false;
+        self.deleting = false;
+        let error = match result {
+            // Cancel here already ended it.
+            Err(e) if e.is_cancelled() => None,
+            Err(e) => Some(e.to_string()),
+            Ok(Ok(())) => {
+                match purpose {
+                    ConfirmFor::Password => {
+                        self.password_saved = true;
+                        self.use_passkey = false;
+                        for field in [&self.current, &self.new] {
+                            field.update(cx, |f, cx| f.set_value("", window, cx));
+                        }
+                    }
+                    ConfirmFor::DeleteAccount => self.session.update(cx, |s, cx| s.sign_out(cx)),
+                }
+                None
+            }
+            Ok(Err(e)) => self.confirm_problem(e, cx),
+        };
+        match purpose {
+            ConfirmFor::Password => self.password_error = error,
+            ConfirmFor::DeleteAccount => self.delete_error = error,
+        }
+        cx.notify();
+    }
+
+    fn confirm_problem(&mut self, e: Confirming, cx: &mut Context<Self>) -> Option<String> {
+        let status = |e: &BrowserSignInError| match e {
+            BrowserSignInError::Api(ApiError::Http { status, .. }) => Some(*status),
+            _ => None,
+        };
+        Some(match e {
+            // Closed on the page: nothing to say.
+            Confirming::Wait(BrowserSignInError::Cancelled) => return None,
+            Confirming::Start(e) if status(&e) == Some(404) => {
+                self.confirm_off = true;
+                self.use_passkey = false;
+                t!("settings-account-passkey-unavailable").into()
+            }
+            Confirming::Start(e) if status(&e) == Some(409) => {
+                self.use_passkey = false;
+                self.load_passkeys(cx);
+                t!("settings-account-passkey-none").into()
+            }
+            Confirming::Wait(BrowserSignInError::TimedOut) => {
+                t!("settings-account-passkey-timed-out").into()
+            }
+            Confirming::Wait(e) if status(&e) == Some(404) => {
+                t!("settings-account-passkey-expired").into()
+            }
+            Confirming::Start(e) | Confirming::Wait(e) => {
+                t!("settings-account-passkey-failed", error = e.to_string())
+            }
+            // What the server says of the change itself, as with a password.
+            Confirming::Send(e) => e.to_string(),
+        })
+    }
+
+    /// Stop waiting for the browser; its loopback listener goes with it.
+    fn cancel_confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, wait)) = self.confirming.take() {
+            wait.abort();
+        }
+        self.changing = false;
+        self.deleting = false;
+        cx.notify();
+    }
+
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         confirm_log_out(&self.session, window, cx);
     }
 
     fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let passkey = self.passkey_offered();
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let this = cx.entity();
         let focus = std::cell::Cell::new(true);
@@ -516,7 +689,7 @@ impl AccountView {
                     password.focus_handle(cx).focus(window, cx);
                 }
                 let theme = theme::get(cx).clone();
-                let (this, password2) = (this.clone(), password.clone());
+                let (this, password2, this2) = (this.clone(), password.clone(), this.clone());
                 dialog
                     .child(
                         div()
@@ -547,6 +720,23 @@ impl AccountView {
                                     .label(t!("core-cancel"))
                                     .on_click(|_, window, cx| ui::dialog::close(window, cx)),
                             )
+                            .when(passkey, |d| {
+                                d.child(
+                                    Button::new("delete-passkey")
+                                        .label(t!("settings-account-use-passkey"))
+                                        .on_click(move |_, window, cx| {
+                                            ui::dialog::close(window, cx);
+                                            this2.update(cx, |v, cx| {
+                                                v.confirm_with_passkey(
+                                                    ConfirmFor::DeleteAccount,
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                )
+                            })
                             .child(
                                 Button::new("delete-confirm")
                                     .danger()
@@ -818,6 +1008,17 @@ fn note<T: Into<SharedString>>(
         .test_support()
 }
 
+/// Where a passkey confirmation failed.
+#[derive(Debug)]
+enum Confirming {
+    /// Starting the hand-off.
+    Start(BrowserSignInError),
+    /// Waiting for the browser, or collecting the confirmation.
+    Wait(BrowserSignInError),
+    /// The change itself, with the confirmation.
+    Send(ApiError),
+}
+
 impl Render for AccountView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::get(cx).clone();
@@ -910,21 +1111,49 @@ impl AccountView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let ready = !self.current.read(cx).value().is_empty()
+        let offered = self.passkey_offered();
+        let with_passkey = self.with_passkey();
+        let ready = (with_passkey || !self.current.read(cx).value().is_empty())
             && self.new.read(cx).value().chars().count() >= 8
             && !self.changing;
-        let mut form = div()
-            .max_w(px(420.))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(ui::field::field(
+        let mut form = div().max_w(px(420.)).flex().flex_col().gap_2();
+        form = if with_passkey {
+            form.child(note(
+                "password-passkey-hint",
+                t!("settings-account-passkey-hint"),
+                theme.muted,
+                false,
+            ))
+        } else {
+            form.child(ui::field::field(
                 t!("settings-account-current-password"),
                 Input::new(&self.current)
                     .id("current-password")
                     .aria_label(t!("settings-account-current-password")),
                 theme,
             ))
+        };
+        if offered {
+            form = form.child(
+                div().child(
+                    Button::new("password-use-passkey")
+                        .small()
+                        .ghost()
+                        .label(if with_passkey {
+                            t!("settings-account-use-password")
+                        } else {
+                            t!("settings-account-use-passkey")
+                        })
+                        .disabled(self.changing)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.use_passkey = !this.use_passkey;
+                            this.password_error = None;
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        form = form
             .child(ui::field::field(
                 t!("settings-account-new-password"),
                 Input::new(&self.new)
@@ -938,6 +1167,9 @@ impl AccountView {
                     .text_color(theme.faint)
                     .child(t!("settings-account-new-password-help")),
             );
+        if matches!(self.confirming, Some((ConfirmFor::Password, _))) {
+            form = form.child(self.waiting("password", theme, cx));
+        }
         if let Some(error) = &self.password_error {
             form = form.child(note("password-error", error.clone(), theme.danger, true));
         }
@@ -970,6 +1202,35 @@ impl AccountView {
             form,
             theme,
         )
+    }
+
+    /// Waiting for the browser's passkey confirmation, with Cancel.
+    fn waiting(
+        &self,
+        what: &'static str,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (note_id, cancel_id) = match what {
+            "password" => ("password-passkey-waiting", "password-passkey-cancel"),
+            _ => ("delete-passkey-waiting", "delete-passkey-cancel"),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(note(
+                note_id,
+                t!("settings-account-passkey-waiting"),
+                theme.muted,
+                false,
+            ))
+            .child(
+                Button::new(cancel_id)
+                    .small()
+                    .label(t!("core-cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_confirm(cx))),
+            )
     }
 
     /// The Passkeys group: `None` until the server says whether it has
@@ -1204,6 +1465,9 @@ impl AccountView {
                     .on_click(cx.listener(|this, _, window, cx| this.ask_delete(window, cx))),
                 theme,
             ));
+        if matches!(self.confirming, Some((ConfirmFor::DeleteAccount, _))) {
+            rows = rows.child(self.waiting("delete", theme, cx));
+        }
         if let Some(error) = &self.delete_error {
             rows = rows.child(note("delete-error", error.clone(), theme.danger, true));
         }

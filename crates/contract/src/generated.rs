@@ -72,7 +72,7 @@ pub struct Account {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountDeletion {
-    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The current password. Needed unless confirmation is given.
@@ -1079,6 +1079,23 @@ pub enum CommandResponseState {
     #[default]
     #[serde(other)]
     Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmHandoff {
+    /// After this the hand-off can no longer be completed or collected.
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    /// Give this to the browser page. It completes the hand-off only for the same account, and only this session can collect the result.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmHandoffCompletion {
+    /// A confirmation from POST /api/v1/auth/passkeys/confirmation, made on this session. It is spent.
+    pub confirmation: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -2856,7 +2873,7 @@ pub struct HandoffExchange {
 pub struct HandoffStart {
     /// The desktop app's challenge: the SHA-256 of its secret, base64url-encoded without padding.
     pub challenge: String,
-    /// A confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The account's current password. Needed unless confirmation is given or this browser signed in within the last five minutes.
@@ -4647,7 +4664,7 @@ pub struct PasskeyOptions {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PasskeyProof {
-    /// A confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The account's current password.
@@ -4674,7 +4691,7 @@ pub struct PasskeyRename {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PasswordChange {
-    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the current password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the current password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The current password. Needed unless confirmation is given.

@@ -760,3 +760,215 @@ fn passkeys_retry_a_failed_policy_keep_a_shown_list_and_wait_while_busy(cx: &mut
     shows(&f, cx, "passkey-pk-more-19");
     assert!(disabled(&f, cx, "add-passkey"));
 }
+
+// ---- A passkey in place of the password ----
+
+const HANDOFFS: &str = "/api/v1/auth/passkeys/confirmation-handoffs";
+const COLLECT: &str = "/api/v1/auth/passkeys/confirmation-handoffs/h1/collect";
+
+/// The server hands out hand-off `h1`, whose collect gives `confirmation`.
+fn serve_confirmation(f: &Fixture, confirmation: &str) {
+    f.server.route(
+        "POST",
+        HANDOFFS,
+        201,
+        json!({"id": "h1", "expiresAt": "2026-11-30T10:05:00Z"}),
+    );
+    f.server.route(
+        "POST",
+        COLLECT,
+        200,
+        json!({"confirmation": confirmation, "expiresAt": "2026-11-30T10:05:00Z"}),
+    );
+}
+
+/// The page the app opened in the browser at `path`, once it is not `before`.
+fn opened_page(cx: &mut TestAppContext, path: &str, before: Option<&url::Url>) -> url::Url {
+    let mut opened = None;
+    for _ in 0..400 {
+        cx.run_until_parked();
+        opened = cx
+            .opened_url()
+            .filter(|u| u.contains(path) && before.is_none_or(|b| b.as_str() != u));
+        if opened.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    url::Url::parse(&opened.expect("the page opened")).unwrap()
+}
+
+fn query(page: &url::Url, name: &str) -> String {
+    page.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default()
+}
+
+/// The browser coming back to the app's loopback port.
+fn come_back(page: &url::Url, target: &str) -> String {
+    use std::io::{Read, Write};
+    let port: u16 = query(page, "port").parse().unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        stream,
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+/// Land on the Delete account row, as a search result does, and press it.
+fn ask_delete(f: &Fixture, cx: &mut TestAppContext) {
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("delete-account"), cx));
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    click(f, cx, "delete-account-button");
+}
+
+fn type_new_password(f: &Fixture, cx: &mut TestAppContext, password: &str) {
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-password", cx);
+        window.input(password, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_passkey_changes_the_password_and_deletes_the_account_through_the_browser(
+    cx: &mut TestAppContext,
+) {
+    let f = signed_in(cx);
+    serve_passkeys(&f, true);
+    serve_confirmation(&f, "c-password");
+    f.server
+        .route_reply("POST", "/api/v1/auth/password", Reply::empty());
+    f.server
+        .route_reply("DELETE", "/api/v1/auth/account", Reply::empty());
+    open_settings(&f, cx);
+    shows(&f, cx, "passkey-list");
+    click(&f, cx, "password-use-passkey");
+    shows(&f, cx, "password-passkey-hint");
+    assert!(!present(&f, cx, "current-password"), "no password asked");
+    assert_eq!(
+        label(&f, cx, "password-use-passkey").as_deref(),
+        Some("Use your current password")
+    );
+    type_new_password(&f, cx, "a-new-password");
+    click(&f, cx, "change-password");
+    let page = opened_page(cx, "/desktop/confirm?", None);
+    assert_eq!(page.origin(), f.server.address().url().origin());
+    assert_eq!(query(&page, "handoff"), "h1");
+    assert_eq!(query(&page, "action"), "password");
+    shows(&f, cx, "password-passkey-waiting");
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        let problems = crate::audit::audit("waiting for a passkey", window, cx);
+        assert!(problems.is_empty(), "{problems:#?}");
+    })
+    .unwrap();
+    assert!(come_back(&page, "/callback?confirmed=1").starts_with("HTTP/1.1 200"));
+    shows(&f, cx, "password-saved");
+    let sent = f
+        .server
+        .wait_for_nth("POST", "/api/v1/auth/password", 1, WAIT);
+    assert_eq!(
+        sent.json(),
+        json!({"confirmation": "c-password", "password": "a-new-password"})
+    );
+    assert!(!present(&f, cx, "password-passkey-waiting"));
+    // Done: the form asks for the password again next time.
+    shows(&f, cx, "current-password");
+
+    serve_confirmation(&f, "c-delete");
+    ask_delete(&f, cx);
+    click(&f, cx, "delete-passkey");
+    assert!(!asks(&f, cx), "the dialog closes for the browser");
+    let page = opened_page(cx, "/desktop/confirm?", Some(&page));
+    assert_eq!(query(&page, "action"), "delete-account");
+    shows(&f, cx, "delete-passkey-waiting");
+    come_back(&page, "/callback?confirmed=1");
+    wait(cx, "signed out", |cx| {
+        matches!(f.session.read(cx).phase, Phase::SignIn { .. })
+    });
+    let sent = f
+        .server
+        .wait_for_nth("DELETE", "/api/v1/auth/account", 1, WAIT);
+    assert_eq!(sent.json(), json!({"confirmation": "c-delete"}));
+}
+
+#[gpui_kit::test]
+fn a_passkey_is_offered_only_to_an_account_with_one(cx: &mut TestAppContext) {
+    let f = signed_in(cx);
+    let list = serve_passkeys(&f, true);
+    list.lock().unwrap().clear();
+    open_settings(&f, cx);
+    shows_label(&f, cx, "passkeys-status", "No passkeys yet.");
+    assert!(!present(&f, cx, "password-use-passkey"));
+    ask_delete(&f, cx);
+    assert!(asks(&f, cx));
+    assert!(!present(&f, cx, "delete-passkey"));
+    assert!(f.server.requests_to("POST", HANDOFFS).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_server_without_the_hand_off_hides_the_passkey_and_cancel_stops_waiting(
+    cx: &mut TestAppContext,
+) {
+    let f = signed_in(cx);
+    serve_passkeys(&f, true);
+    f.server.route(
+        "POST",
+        HANDOFFS,
+        201,
+        json!({"id": "h1", "expiresAt": "2026-11-30T10:05:00Z"}),
+    );
+    f.server
+        .route_reply("POST", COLLECT, Reply::problem(409, "not yet"));
+    open_settings(&f, cx);
+    click(&f, cx, "password-use-passkey");
+    type_new_password(&f, cx, "a-new-password");
+    click(&f, cx, "change-password");
+    let page = opened_page(cx, "/desktop/confirm?", None);
+    click(&f, cx, "password-passkey-cancel");
+    assert!(!present(&f, cx, "password-passkey-waiting"));
+    assert!(!present(&f, cx, "password-error"), "a cancel says nothing");
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("change-password").disabled() != Some(true));
+    })
+    .unwrap();
+    // The loopback listener went with the wait.
+    let port: u16 = query(&page, "port").parse().unwrap();
+    wait(cx, "the port closes", move |_| {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+    });
+
+    // A server older than the hand-off: say so, and ask for the password.
+    f.server
+        .route_reply("POST", HANDOFFS, Reply::problem(404, "Not Found"));
+    click(&f, cx, "change-password");
+    shows_label(
+        &f,
+        cx,
+        "password-error",
+        "This server can’t confirm a passkey for the app. Use your password.",
+    );
+    assert!(!present(&f, cx, "password-use-passkey"));
+    shows(&f, cx, "current-password");
+    assert!(
+        f.server
+            .requests_to("POST", "/api/v1/auth/password")
+            .is_empty()
+    );
+    ask_delete(&f, cx);
+    assert!(!present(&f, cx, "delete-passkey"));
+}

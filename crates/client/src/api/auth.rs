@@ -12,6 +12,25 @@ use std::time::Duration;
 use super::{Api, ApiError, Method, segment, session_cookie};
 use crate::store::{Changes, Workspace, people};
 
+/// What shows it is you before the password changes or the account goes.
+#[derive(Debug, Clone, Copy)]
+pub enum Proof<'a> {
+    /// The current password.
+    Password(&'a str),
+    /// A passkey confirmation this session collected from the browser.
+    Passkey(&'a str),
+}
+
+impl Proof<'_> {
+    /// The password and the confirmation, one of them set.
+    fn split(self) -> (Option<String>, Option<String>) {
+        match self {
+            Proof::Password(p) => (Some(p.to_string()), None),
+            Proof::Passkey(c) => (None, Some(c.to_string())),
+        }
+    }
+}
+
 /// `GET /api/v1/auth/session`: the signed-in account, `null` when signed out.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct SessionAnswer {
@@ -134,9 +153,22 @@ impl Api {
     /// Change the password. A wrong `current` password is a 403 whose detail
     /// says so.
     pub async fn change_password(&self, current: &str, password: &str) -> Result<(), ApiError> {
+        self.change_password_by(Proof::Password(current), password)
+            .await
+    }
+
+    /// Change the password, proven with the current password or a passkey
+    /// confirmation ([`crate::browser_sign_in::BrowserConfirm`]). 403: the
+    /// password is wrong, or the confirmation expired or was used.
+    pub async fn change_password_by(
+        &self,
+        proof: Proof<'_>,
+        password: &str,
+    ) -> Result<(), ApiError> {
+        let (current, confirmation) = proof.split();
         let body = c::PasswordChange {
-            current: Some(current.to_string()),
-            confirmation: None,
+            current,
+            confirmation,
             password: password.to_string(),
         };
         self.call_empty(Method::POST, "/api/v1/auth/password", &body)
@@ -146,14 +178,54 @@ impl Api {
     /// Delete the account for good. Needs its password; 403 means it is wrong.
     /// The session ends with it.
     pub async fn delete_account(&self, password: &str) -> Result<(), ApiError> {
+        self.delete_account_by(Proof::Password(password)).await
+    }
+
+    /// Delete the account for good, proven with the password or a passkey
+    /// confirmation. The session ends with it.
+    pub async fn delete_account_by(&self, proof: Proof<'_>) -> Result<(), ApiError> {
+        let (password, confirmation) = proof.split();
         let body = c::AccountDeletion {
-            password: Some(password.to_string()),
-            confirmation: None,
+            password,
+            confirmation,
         };
         self.call_empty(Method::DELETE, "/api/v1/auth/account", &body)
             .await?;
         self.set_cookie(None);
         Ok(())
+    }
+
+    /// `POST /auth/passkeys/confirmation-handoffs`: ask for a confirmation
+    /// a browser page makes with a passkey and this session collects. 409:
+    /// the account has no passkey; 404: the server has passkeys off, or is
+    /// older than the hand-off.
+    pub async fn start_confirm_handoff(&self) -> Result<c::ConfirmHandoff, ApiError> {
+        self.call(
+            Method::POST,
+            "/api/v1/auth/passkeys/confirmation-handoffs",
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// `POST /auth/passkeys/confirmation-handoffs/{id}/collect`: the
+    /// confirmation, once the browser has made it (valid once, for minutes,
+    /// on this session); `None` while it has not (409). 404: the hand-off
+    /// expired or was collected.
+    pub async fn collect_confirm_handoff(&self, id: &str) -> Result<Option<String>, ApiError> {
+        let path = format!(
+            "/api/v1/auth/passkeys/confirmation-handoffs/{}/collect",
+            segment(id)
+        );
+        match self
+            .call::<_, c::PasskeyConfirmation>(Method::POST, &path, &serde_json::json!({}))
+            .await
+        {
+            Ok(answer) if !answer.confirmation.is_empty() => Ok(Some(answer.confirmation)),
+            Ok(_) => Err(ApiError::Decode("the server sent no confirmation".into())),
+            Err(ApiError::Http { status: 409, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     // ---- Passkeys (Settings → Account) ----
