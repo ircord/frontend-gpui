@@ -199,12 +199,16 @@ impl Api {
     /// a browser page makes with a passkey and this session collects. 409:
     /// the account has no passkey, or too many hand-offs are waiting (each
     /// lasts minutes); 404: the server has passkeys off, or is older than
-    /// the hand-off.
-    pub async fn start_confirm_handoff(&self) -> Result<c::ConfirmHandoff, ApiError> {
+    /// the hand-off. The confirmation it gives works only for `action`.
+    pub async fn start_confirm_handoff(
+        &self,
+        action: c::ConfirmHandoffStartAction,
+    ) -> Result<c::ConfirmHandoff, ApiError> {
+        let body = c::ConfirmHandoffStart { action };
         self.call(
             Method::POST,
             "/api/v1/auth/passkeys/confirmation-handoffs",
-            &serde_json::json!({}),
+            &body,
         )
         .await
     }

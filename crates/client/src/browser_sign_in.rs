@@ -37,8 +37,9 @@
 //! **Confirming with a passkey.** Changing the password or deleting the
 //! account takes the current password or a passkey confirmation, and a
 //! confirmation belongs to the session that made it. [`BrowserConfirm`]
-//! starts a confirmation hand-off on this app's session
-//! (`POST /api/v1/auth/passkeys/confirmation-handoffs`) and opens
+//! starts a confirmation hand-off on this app's session for one action
+//! (`POST /api/v1/auth/passkeys/confirmation-handoffs`, `{action}`; the
+//! confirmation then works only for that action's route) and opens
 //! [`CONFIRM_PAGE`]`?handoff=&action=&port=`; the page, signed in to the same
 //! account, confirms with a passkey and completes the hand-off, then sends
 //! the browser to `/callback?confirmed=1` (or `?error=cancelled`). The app
@@ -399,6 +400,16 @@ pub enum ConfirmFor {
 }
 
 impl ConfirmFor {
+    /// What the server binds the confirmation to: it is accepted only by
+    /// that action's route.
+    fn action(self) -> ircord_contract::ConfirmHandoffStartAction {
+        use ircord_contract::ConfirmHandoffStartAction as A;
+        match self {
+            ConfirmFor::Password => A::Password,
+            ConfirmFor::DeleteAccount => A::DeleteMinusAccount,
+        }
+    }
+
     fn param(self) -> &'static str {
         match self {
             ConfirmFor::Password => "password",
@@ -421,7 +432,7 @@ impl BrowserConfirm {
     /// waiting; 404: the server has passkeys off or no hand-off for
     /// confirmations.
     pub async fn start(api: &Api, purpose: ConfirmFor) -> Result<Self, BrowserSignInError> {
-        let handoff = api.start_confirm_handoff().await?;
+        let handoff = api.start_confirm_handoff(purpose.action()).await?;
         if handoff.id.is_empty() {
             return Err(ApiError::Decode("the server's hand-off has no ID".into()).into());
         }
@@ -1145,7 +1156,10 @@ mod tests {
         });
         let confirmation = rt.block_on(waiting).unwrap().unwrap();
         assert_eq!(confirmation.as_str(), "c0nf");
-        assert_eq!(server.requests_to("POST", HANDOFFS).len(), 1);
+        let started = server.requests_to("POST", HANDOFFS);
+        assert_eq!(started.len(), 1);
+        // The server binds the confirmation to the action named here.
+        assert_eq!(started[0].json(), json!({"action": "delete-account"}));
         assert_eq!(server.requests_to("POST", COLLECT).len(), 1);
     }
 

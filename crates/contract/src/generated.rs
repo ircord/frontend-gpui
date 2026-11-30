@@ -72,7 +72,7 @@ pub struct Account {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccountDeletion {
-    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser for the delete-account action, in place of the password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The current password. Needed unless confirmation is given.
@@ -1093,9 +1093,72 @@ pub struct ConfirmHandoff {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ConfirmHandoffCompleted {
+    /// The action the app named when it started the hand-off. The app's confirmation works only for this action.
+    pub action: ConfirmHandoffCompletedAction,
+}
+
+/// The action the app named when it started the hand-off. The app's confirmation works only for this action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConfirmHandoffCompletedAction {
+    #[serde(rename = "password")]
+    Password,
+    #[serde(rename = "delete-account")]
+    DeleteMinusAccount,
+    /// A value this client does not know yet.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConfirmHandoffCompletion {
     /// A confirmation from POST /api/v1/auth/passkeys/confirmation, made on this session. It is spent.
     pub confirmation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmHandoffStart {
+    /// password: the confirmation can only change the password. delete-account: it can only delete the account. The browser page reads this action from the server and shows it before the passkey prompt.
+    pub action: ConfirmHandoffStartAction,
+}
+
+/// password: the confirmation can only change the password. delete-account: it can only delete the account. The browser page reads this action from the server and shows it before the passkey prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConfirmHandoffStartAction {
+    #[serde(rename = "password")]
+    Password,
+    #[serde(rename = "delete-account")]
+    DeleteMinusAccount,
+    /// A value this client does not know yet.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfirmHandoffView {
+    /// The action the app named when it started the hand-off. Show this, not the action in the app's link.
+    pub action: ConfirmHandoffViewAction,
+    /// After this the hand-off can no longer be completed.
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+}
+
+/// The action the app named when it started the hand-off. Show this, not the action in the app's link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ConfirmHandoffViewAction {
+    #[serde(rename = "password")]
+    Password,
+    #[serde(rename = "delete-account")]
+    DeleteMinusAccount,
+    /// A value this client does not know yet.
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -2873,7 +2936,7 @@ pub struct HandoffExchange {
 pub struct HandoffStart {
     /// The desktop app's challenge: the SHA-256 of its secret, base64url-encoded without padding.
     pub challenge: String,
-    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The account's current password. Needed unless confirmation is given or this browser signed in within the last five minutes.
@@ -4664,7 +4727,7 @@ pub struct PasskeyOptions {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PasskeyProof {
-    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, in place of the password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The account's current password.
@@ -4691,7 +4754,7 @@ pub struct PasskeyRename {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PasswordChange {
-    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser, in place of the current password.
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser for the password action, in place of the current password.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<String>,
     /// The current password. Needed unless confirmation is given.

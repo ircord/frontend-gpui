@@ -868,6 +868,10 @@ fn a_passkey_changes_the_password_and_deletes_the_account_through_the_browser(
     assert_eq!(page.origin(), f.server.address().url().origin());
     assert_eq!(query(&page, "handoff"), "h1");
     assert_eq!(query(&page, "action"), "password");
+    assert_eq!(
+        f.server.requests_to("POST", HANDOFFS)[0].json(),
+        json!({"action": "password"})
+    );
     shows(&f, cx, "password-passkey-waiting");
     cx.update_window(f.window, |_, window, cx| {
         window.render_frame(cx);
@@ -894,6 +898,10 @@ fn a_passkey_changes_the_password_and_deletes_the_account_through_the_browser(
     assert!(!asks(&f, cx), "the dialog closes for the browser");
     let page = opened_page(cx, "/desktop/confirm?", Some(&page));
     assert_eq!(query(&page, "action"), "delete-account");
+    assert_eq!(
+        f.server.requests_to("POST", HANDOFFS)[1].json(),
+        json!({"action": "delete-account"})
+    );
     shows(&f, cx, "delete-passkey-waiting");
     come_back(&page, "/callback?confirmed=1");
     wait(cx, "signed out", |cx| {
