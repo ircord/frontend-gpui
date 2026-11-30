@@ -1324,6 +1324,63 @@ fn removing_a_passkey_in_account_takes_its_encryption_with_it(cx: &mut TestAppCo
     assert!(!app(&f, cx, |w| w.e2ee.passkeys_vanished));
 }
 
+#[gpui_kit::test]
+fn removing_a_passkey_while_a_sync_holds_the_engine_is_not_reported_as_vanished(
+    cx: &mut TestAppContext,
+) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+        server.route(
+            "GET",
+            "/api/v1/auth/registration",
+            200,
+            serde_json::json!({"registrationEnabled": true, "passkeys": true}),
+        );
+    });
+    backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
+    backend.put_wrap("me", "pk1", b"sealed");
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
+    wait(cx, "the passkey that adds devices", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.device == DeviceState::Ready { approver: true }
+                && w.e2ee.passkeys.as_ref().is_some_and(|p| p.len() == 1)
+        })
+    });
+    cx.update(|cx| ircord_app::settings::open(&session, Some("passkeys"), cx));
+    for _ in 0..200 {
+        draw(&f, cx);
+        if present(&f, cx, "remove-passkey-pk1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // A sync holds the engine, its wraps read answering only after the
+    // passkey is gone.
+    backend.slow_wrap_lists("me", Duration::from_millis(1500));
+    cx.update(|cx| ircord_app::features::encryption::engine(&session, cx).map(|e| e.poke()));
+    std::thread::sleep(Duration::from_millis(400));
+    click(&f, cx, "remove-passkey-pk1");
+    click(&f, cx, "ok");
+    wait(cx, "the passkey and its wrap gone", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.passkeys.as_ref().is_some_and(|p| p.is_empty())
+                && w.e2ee
+                    .account_passkeys
+                    .as_ref()
+                    .is_some_and(|p| p.is_empty())
+        })
+    });
+    std::thread::sleep(Duration::from_millis(2500));
+    draw(&f, cx);
+    assert!(!app(&f, cx, |w| w.e2ee.passkeys_vanished));
+}
+
 fn this_device(f: &Fixture, cx: &mut TestAppContext) -> DeviceState {
     cx.update(|cx| {
         f.session

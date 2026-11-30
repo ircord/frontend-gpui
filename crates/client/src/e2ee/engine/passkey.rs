@@ -221,8 +221,10 @@ impl Engine {
                 self.shared.record_dirty.store(true, Ordering::SeqCst);
             }
             // The operator's password reset removes every passkey, and so
-            // every wrap: said once, when no passkey is left at all.
-            if had && !has {
+            // every wrap: said once, when no passkey is left at all. Not
+            // while a passkey is turned off or removed here on purpose.
+            let leaving = self.shared.passkeys_leaving.load(Ordering::SeqCst) > 0;
+            if had && !has && !leaving {
                 vanished = match &all {
                     Some(all) => all.is_empty(),
                     None => self
@@ -276,9 +278,16 @@ impl Engine {
     }
 
     /// Stop a passkey adding devices. Devices it added keep their keys.
+    /// Also called before the passkey itself is removed, whose wrap goes
+    /// with it: from this call until the task has read the wraps again, the
+    /// wraps going is never taken for the passkeys vanishing, even by a sync
+    /// that holds the engine now.
     pub fn turn_off_passkey(&self, passkey: &str) {
         let passkey = passkey.to_string();
+        self.shared.passkeys_leaving.fetch_add(1, Ordering::SeqCst);
         self.spawn(move |engine| async move {
+            // Counted out however the task ends.
+            let _left = Leaving(engine.clone());
             let mut inner = engine.shared.inner.lock().await;
             let last = inner
                 .passkeys
@@ -1601,5 +1610,18 @@ impl Engine {
             passkey: None,
             at: now_ms(),
         }
+    }
+}
+
+/// A passkey on its way out ([`Engine::turn_off_passkey`]), counted out when
+/// dropped.
+struct Leaving(Engine);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0
+            .shared
+            .passkeys_leaving
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }

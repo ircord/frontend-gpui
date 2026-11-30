@@ -134,6 +134,9 @@ struct State {
     slow: HashMap<String, std::time::Duration>,
     /// Accounts whose passkey wrap uploads answer only after this long.
     slow_wraps: HashMap<String, std::time::Duration>,
+    /// Accounts whose list of wraps answers only after this long, read as
+    /// it is then.
+    slow_wrap_lists: HashMap<String, std::time::Duration>,
     /// account → its passkeys: (ID, name, credential ID in base64).
     passkeys: HashMap<String, Vec<(String, String, String)>>,
     /// (account, passkey ID) → (generation, wrap in base64).
@@ -247,6 +250,16 @@ impl E2eeBackend {
             .lock()
             .unwrap()
             .slow
+            .insert(account.to_string(), delay);
+    }
+
+    /// From now on listing `account`'s passkey wraps takes `delay`; the
+    /// answer is read when the delay is over.
+    pub fn slow_wrap_lists(&self, account: &str, delay: std::time::Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .slow_wrap_lists
             .insert(account.to_string(), delay);
     }
 
@@ -487,7 +500,17 @@ impl E2eeBackend {
         route("GET", "/api/v1/e2ee/devices/*/approvals", list_approvals);
         route("DELETE", "/api/v1/e2ee/approvals/*", delete_approval);
         route("PUT", "/api/v1/e2ee/device-list", put_device_list);
-        route("GET", "/api/v1/e2ee/passkey-wraps", list_wraps);
+        {
+            let state = self.state.clone();
+            let me = me.clone();
+            server.route_fn("GET", "/api/v1/e2ee/passkey-wraps", move |r| {
+                let delay = state.lock().unwrap().slow_wrap_lists.get(&me).copied();
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                }
+                list_wraps(&mut state.lock().unwrap(), &me, r)
+            });
+        }
         route("GET", "/api/v1/e2ee/passkey-wraps/*", get_wrap);
         {
             let state = self.state.clone();

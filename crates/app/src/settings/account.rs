@@ -6,7 +6,7 @@
 //! Passkeys are listed, renamed and removed here. Adding one needs WebAuthn
 //! on the server's own site, which this app cannot reach, so **Add a
 //! passkey** opens the web client in the system browser; the list is read
-//! again whenever the app's window becomes active.
+//! again whenever the app's window becomes active while Settings is open.
 
 use std::collections::HashMap;
 
@@ -19,7 +19,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ircord_client::api::ApiError;
-use ircord_client::api::auth::passkey_name;
+use ircord_client::api::auth::{MAX_PASSKEYS, passkey_name};
 use ircord_client::contract as c;
 use ircord_client::store::topic;
 
@@ -82,6 +82,14 @@ fn view(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> Entity<AccountV
     view
 }
 
+/// What reading the passkeys found.
+enum PasskeyRead {
+    /// The server has no registration policy: no passkeys there.
+    NoPolicy,
+    Off,
+    List(Vec<c::Passkey>),
+}
+
 /// Something read from the server.
 enum Load<T> {
     Loading,
@@ -108,6 +116,8 @@ pub struct AccountView {
     passkeys: Load<Vec<c::Passkey>>,
     /// A rename or removal is on its way.
     passkey_busy: bool,
+    /// The newest list read: an older one answering late is dropped.
+    passkey_reads: u64,
     passkey_notice: Option<String>,
     passkey_error: Option<String>,
     /// Devices being signed out.
@@ -167,6 +177,7 @@ impl AccountView {
             passkeys_on: None,
             passkeys: Load::Loading,
             passkey_busy: false,
+            passkey_reads: 0,
             passkey_notice: None,
             passkey_error: None,
             signing_out: Vec::new(),
@@ -210,39 +221,43 @@ impl AccountView {
     }
 
     /// Read whether the server has passkeys on (once), then the account's
-    /// passkeys. A list already shown stays when reading it again fails. A
-    /// policy that cannot be read shows no group; it is asked again the next
-    /// time the window becomes active.
+    /// passkeys. A list already shown stays when reading it again fails; with
+    /// none shown, the group says why and offers to try again. A server
+    /// without the policy route (404) has no passkeys and shows no group.
     fn load_passkeys(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client(cx) else {
             return;
         };
+        self.passkey_reads += 1;
+        let read = self.passkey_reads;
         let known = self.passkeys_on;
         let task = client.request(move |api| async move {
             let on = match known {
                 Some(on) => on,
                 None => match api.registration().await {
                     Ok(policy) => policy.passkeys,
-                    Err(e) => return Ok(Err(e.to_string())),
+                    Err(ApiError::Http { status: 404, .. }) => return Ok(PasskeyRead::NoPolicy),
+                    Err(e) => return Err(e),
                 },
             };
-            let list = if on {
-                Some(api.passkeys().await?.passkeys)
+            Ok(if on {
+                PasskeyRead::List(api.passkeys().await?.passkeys)
             } else {
-                None
-            };
-            Ok(Ok((on, list)))
+                PasskeyRead::Off
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = joined(task.await);
             let _ = this.update(cx, |this, cx| {
+                if read != this.passkey_reads {
+                    return;
+                }
                 match result {
-                    Ok(Err(policy)) => log::warn!("registration policy: {policy}"),
-                    Ok(Ok((on, list))) => {
-                        this.passkeys_on = Some(on);
-                        if let Some(list) = list {
-                            this.passkeys = Load::Ready(list);
-                        }
+                    Ok(PasskeyRead::NoPolicy) => log::warn!("no registration policy"),
+                    Ok(PasskeyRead::Off) => this.passkeys_on = Some(false),
+                    Ok(PasskeyRead::List(list)) => {
+                        this.passkeys_on = Some(true);
+                        this.passkeys = Load::Ready(list);
                     }
                     Err(e) if !matches!(this.passkeys, Load::Ready(_)) => {
                         this.passkeys = Load::Failed(e)
@@ -308,8 +323,11 @@ impl AccountView {
     }
 
     fn ask_remove(&mut self, passkey: c::Passkey, window: &mut Window, cx: &mut Context<Self>) {
-        let last = matches!(&self.passkeys, Load::Ready(list) if list.len() == 1);
-        let body = passkey_remove_body(last, passkey.encryption);
+        let list = match &self.passkeys {
+            Load::Ready(list) => list.as_slice(),
+            _ => &[],
+        };
+        let body = passkey_remove_warning(list, &passkey);
         let this = cx.entity();
         ui::confirm::confirm(
             window,
@@ -332,11 +350,10 @@ impl AccountView {
         let Some(client) = self.client(cx) else {
             return;
         };
-        // Its wrap of the identity key goes with it: the encryption engine
-        // lets it go first, so it does not report the passkey as vanished.
-        if passkey.encryption
-            && let Some(engine) = crate::features::encryption::engine(&self.session, cx)
-        {
+        // Its wrap of the identity key, if it has one (the list may be older
+        // than a turn-on elsewhere), goes with it: the encryption engine is
+        // told first, so it does not report the passkeys as vanished.
+        if let Some(engine) = crate::features::encryption::engine(&self.session, cx) {
             engine.turn_off_passkey(&passkey.id);
         }
         self.begin_passkey_change(cx);
@@ -684,9 +701,11 @@ pub fn presence(d: &c::Device, now: DateTime<Utc>) -> String {
     }
 }
 
-/// The most passkeys an account can have (the backend's limit); above it
-/// the server refuses, so Add a passkey is off.
-const MAX_PASSKEYS: usize = 20;
+/// What removing `passkey` from `list` (the passkeys shown) asks.
+pub fn passkey_remove_warning(list: &[c::Passkey], passkey: &c::Passkey) -> String {
+    let last = list.len() == 1 && list[0].id == passkey.id;
+    passkey_remove_body(last, passkey.encryption)
+}
 
 /// What removing a passkey asks, as the web client words it: the last
 /// passkey leaves only the password, and one that adds devices to encrypted
@@ -724,7 +743,11 @@ pub fn passkey_details(p: &c::Passkey) -> String {
 /// "26 November 2026".
 fn date(iso: &str) -> String {
     DateTime::parse_from_rfc3339(iso)
-        .map(|d| d.format("%-d %B %Y").to_string())
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%-d %B %Y")
+                .to_string()
+        })
         .unwrap_or_default()
 }
 
@@ -921,7 +944,12 @@ impl AccountView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let on = self.passkeys_on?;
+        let on = match (self.passkeys_on, &self.passkeys) {
+            (Some(on), _) => on,
+            // The policy could not be read: say why, with Try again.
+            (None, Load::Failed(_)) => true,
+            (None, _) => return None,
+        };
         let mut body = div().flex().flex_col().gap_2();
         if !on {
             body = body.child(note(
@@ -1038,6 +1066,7 @@ impl AccountView {
     ) -> impl IntoElement + use<> {
         let id = passkey.id.clone();
         let (renamed, removed) = (passkey.clone(), passkey.clone());
+        let details = SharedString::from(passkey_details(passkey));
         div()
             .id(ElementId::Name(format!("passkey-{id}").into()))
             .role(Role::ListItem)
@@ -1064,10 +1093,10 @@ impl AccountView {
                     .child(
                         div()
                             .id(ElementId::Name(format!("passkey-{id}-details").into()))
-                            .aria_label(SharedString::from(passkey_details(passkey)))
+                            .aria_label(details.clone())
                             .text_sm()
                             .text_color(theme.muted)
-                            .child(passkey_details(passkey))
+                            .child(details)
                             .test_support(),
                     ),
             )
@@ -1339,7 +1368,8 @@ impl AccountView {
 #[cfg(test)]
 mod tests {
     use super::{
-        DateTime, Utc, ago, c, device_name, passkey_details, passkey_remove_body, password_problem,
+        DateTime, Utc, ago, c, device_name, passkey_details, passkey_remove_body,
+        passkey_remove_warning, password_problem,
     };
 
     fn device(browser: &str, os: &str, name: &str) -> c::Device {
@@ -1401,6 +1431,19 @@ mod tests {
         let both = passkey_remove_body(true, true);
         assert!(both.starts_with("This is your only passkey."));
         assert!(both.contains("Without it you will need another device and a code."));
+    }
+
+    #[test]
+    fn the_only_passkey_left_gets_the_last_warning() {
+        let key = |id: &str| c::Passkey {
+            id: id.into(),
+            ..Default::default()
+        };
+        let (a, b) = (key("a"), key("b"));
+        let only = "This is your only passkey.";
+        assert!(passkey_remove_warning(std::slice::from_ref(&a), &a).starts_with(only));
+        assert!(!passkey_remove_warning(&[a.clone(), b.clone()], &a).starts_with(only));
+        assert!(!passkey_remove_warning(&[], &a).starts_with(only));
     }
 
     #[test]

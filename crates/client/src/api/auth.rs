@@ -281,7 +281,10 @@ pub fn profile_saved(w: &mut Workspace, network: Option<&str>, member: c::Member
     changes
 }
 
-// ---- Passkey names ----
+// ---- Passkey limits and names ----
+
+/// The most passkeys an account can have; the server refuses more.
+pub const MAX_PASSKEYS: usize = 20;
 
 /// The longest passkey name the server keeps, in characters.
 pub const PASSKEY_NAME_LIMIT: usize = 64;

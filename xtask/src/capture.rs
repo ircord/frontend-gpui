@@ -280,7 +280,7 @@ esac
 # the settings search, on a backend whose public URL is loopback (so
 # passkeys are on, bound to localhost). The account has none yet.
 if [ "${CAPTURE_ONLY:-}" = passkeys ]; then
-  curl -fsS -H "Origin: $SERVER" "$SERVER/api/v1/auth/registration" | grep -q '"passkeys":true' \
+  curl -fsS -H "Origin: $SERVER" "$SERVER/api/v1/auth/registration" | grep -q '"passkeys": *true' \
     || echo "note: this backend has passkeys turned off"
   xdotool windowfocus --sync "$WIN"
   xdotool key ctrl+comma

@@ -598,6 +598,14 @@ fn passkeys_are_listed_renamed_removed_and_added_in_the_browser(cx: &mut TestApp
         .unwrap();
     gpui_kit::VisualTestContext::from_window(f.window, cx).deactivate_window();
     cx.run_until_parked();
+    // Going to the background reads nothing.
+    let before = f.server.requests_to("GET", "/api/v1/auth/passkeys").len();
+    std::thread::sleep(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(
+        f.server.requests_to("GET", "/api/v1/auth/passkeys").len(),
+        before
+    );
     list.lock().unwrap().push(
         json!({"id": "pk3", "name": "Phone", "createdAt": "2026-11-30T10:00:00Z",
             "synced": true, "encryption": false}),
@@ -631,4 +639,118 @@ fn passkeys_say_when_the_server_has_them_off(cx: &mut TestAppContext) {
         assert!(window.try_find("add-passkey").is_none());
     })
     .unwrap();
+}
+
+fn disabled(f: &Fixture, cx: &mut TestAppContext, id: &'static str) -> bool {
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.find(id).disabled() == Some(true)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn passkeys_retry_a_failed_policy_keep_a_shown_list_and_wait_while_busy(cx: &mut TestAppContext) {
+    let f = signed_in(cx);
+    let list = serve_passkeys(&f, true);
+    // The policy cannot be read: the group says why and offers Try again.
+    f.server.route_reply(
+        "GET",
+        "/api/v1/auth/registration",
+        Reply::problem(503, "Try later."),
+    );
+    open_settings(&f, cx);
+    shows(&f, cx, "passkeys-retry");
+    assert!(
+        label(&f, cx, "passkeys-status")
+            .unwrap()
+            .starts_with("Couldn’t load your passkeys")
+    );
+    f.server.route(
+        "GET",
+        "/api/v1/auth/registration",
+        200,
+        json!({"registrationEnabled": true, "passkeys": true}),
+    );
+    click(&f, cx, "passkeys-retry");
+    shows_label(&f, cx, "passkey-pk1", "Laptop");
+
+    // A failed read again keeps the list shown.
+    f.server.route_reply(
+        "GET",
+        "/api/v1/auth/passkeys",
+        Reply::problem(503, "Try later."),
+    );
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("passkeys"), cx));
+    let reads = f.server.requests_to("GET", "/api/v1/auth/passkeys").len();
+    cx.update_window(f.window, |_, window, _| window.activate_window())
+        .unwrap();
+    gpui_kit::VisualTestContext::from_window(f.window, cx).deactivate_window();
+    cx.update_window(f.window, |_, window, _| window.activate_window())
+        .unwrap();
+    f.server
+        .wait_for_nth("GET", "/api/v1/auth/passkeys", reads + 1, WAIT);
+    cx.run_until_parked();
+    assert!(present(&f, cx, "passkey-pk1"));
+    assert!(!present(&f, cx, "passkeys-retry"));
+
+    // While a rename is on its way, nothing else can change.
+    let (release, held) = crate::fixture::held_reply(|| {
+        Reply::json(
+            200,
+            json!({"id": "pk1", "name": "Work", "createdAt": "2026-11-01T10:00:00Z"}),
+        )
+    });
+    f.server
+        .route_fn("PATCH", "/api/v1/auth/passkeys/pk1", held);
+    click(&f, cx, "rename-passkey-pk1");
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("prompt-input", cx);
+        window.input("Work", cx);
+        window.render_frame(cx);
+        window.click("ok", cx);
+    })
+    .unwrap();
+    f.server
+        .wait_for("PATCH", "/api/v1/auth/passkeys/pk1", WAIT);
+    for id in ["add-passkey", "rename-passkey-pk2", "remove-passkey-pk2"] {
+        assert!(disabled(&f, cx, id), "{id} while busy");
+    }
+    drop(release);
+    shows(&f, cx, "passkeys-notice");
+    assert!(!disabled(&f, cx, "add-passkey"));
+
+    // At the server's limit, Add a passkey is off.
+    f.server.route_fn("GET", "/api/v1/auth/passkeys", {
+        let list = list.clone();
+        move |_| Reply::json(200, json!({"passkeys": *list.lock().unwrap()}))
+    });
+    {
+        let mut list = list.lock().unwrap();
+        while list.len() < ircord_client::api::auth::MAX_PASSKEYS {
+            let n = list.len();
+            list.push(
+                json!({"id": format!("pk-more-{n}"), "name": format!("Key {n}"),
+                "createdAt": "2026-11-03T10:00:00Z", "synced": false, "encryption": false}),
+            );
+        }
+    }
+    // A rename reads the list again.
+    f.server.route(
+        "PATCH",
+        "/api/v1/auth/passkeys/pk2",
+        200,
+        json!({"id": "pk2", "name": "Spare", "createdAt": "2026-11-02T10:00:00Z"}),
+    );
+    click(&f, cx, "rename-passkey-pk2");
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("prompt-input", cx);
+        window.input("Spare", cx);
+        window.render_frame(cx);
+        window.click("ok", cx);
+    })
+    .unwrap();
+    shows(&f, cx, "passkey-pk-more-19");
+    assert!(disabled(&f, cx, "add-passkey"));
 }

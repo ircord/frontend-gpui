@@ -156,6 +156,11 @@ struct Shared {
     /// Settings shows the account's passkeys: read them on the next sync
     /// ([`Engine::want_passkeys`]).
     passkeys_wanted: AtomicBool,
+    /// Passkeys being turned off or removed on purpose
+    /// ([`Engine::turn_off_passkey`]): counted before the task that does it
+    /// waits for the engine, so a sync already holding it does not take
+    /// their wraps going for the passkeys vanishing.
+    passkeys_leaving: std::sync::atomic::AtomicUsize,
     /// Milliseconds the clock the core is told runs ahead: zero, but a test
     /// engine moves it on ([`Engine::hurry_let_in`]).
     skew_ms: std::sync::atomic::AtomicU64,
@@ -495,6 +500,7 @@ impl Engine {
                 queue,
                 record_dirty: AtomicBool::new(false),
                 passkeys_wanted: AtomicBool::new(false),
+                passkeys_leaving: std::sync::atomic::AtomicUsize::new(0),
                 skew_ms: std::sync::atomic::AtomicU64::new(0),
                 hurry: AtomicBool::new(false),
             }),
