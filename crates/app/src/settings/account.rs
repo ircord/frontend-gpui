@@ -29,6 +29,52 @@ use crate::session::{Session, SessionEvent};
 use crate::theme::{self, Theme};
 use crate::ui;
 
+/// "Log out?", with what this device alone keeps for encrypted chats (as
+/// the web client's `confirmLogout`). The log-out controls ask through here
+/// (the sidebar's, the foot of Settings, Settings → Account); signing this
+/// device out in the device list adds the same sentences through
+/// [`log_out_body`].
+pub fn confirm_log_out(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
+    let body = log_out_body(session, t!("settings-account-log-out-body"), cx);
+    let session = session.clone();
+    ui::confirm::confirm(
+        window,
+        cx,
+        ui::confirm::Confirm {
+            title: t!("settings-account-log-out-title").into(),
+            body,
+            ok: t!("settings-account-log-out").into(),
+            danger: true,
+        },
+        move |_, cx| session.update(cx, |s, cx| s.sign_out(cx)),
+    );
+}
+
+/// `base`, then a sentence for each thing only this device keeps.
+fn log_out_body(session: &Entity<Session>, base: impl Into<String>, cx: &App) -> SharedString {
+    let mut body: String = base.into();
+    let risk = session
+        .read(cx)
+        .client()
+        .map(|c| c.read().e2ee.log_out_risk())
+        .unwrap_or_default();
+    if risk.only_reader {
+        body.push(' ');
+        body.push_str(t!("settings-account-log-out-only-reader"));
+    }
+    if risk.only_identity {
+        // After the history's sentence, which already says what losing
+        // the keys costs, only what to do.
+        if !risk.only_reader {
+            body.push(' ');
+            body.push_str(t!("settings-account-log-out-only-identity"));
+        }
+        body.push(' ');
+        body.push_str(t!("settings-account-log-out-second-device"));
+    }
+    body.into()
+}
+
 pub fn init(cx: &mut App) {
     registry::register(cx, |r| {
         r.settings_sections.add(
@@ -270,15 +316,16 @@ impl AccountView {
         .detach();
     }
 
-    /// Open the web client, where a passkey is added (Settings → Account →
-    /// Passkeys); the list is read again when this window is active again.
+    /// Open the web client at Add a passkey (`ServerAddress::add_passkey_page`;
+    /// an older one shows its home page); the list is read again when this
+    /// window is active again.
     fn add_passkey(&mut self, cx: &mut Context<Self>) {
         let Some(server) = self.session.read(cx).server().cloned() else {
             return;
         };
         self.passkey_error = None;
         self.passkey_notice = Some(t!("settings-passkeys-add-in-browser").into());
-        cx.open_url(server.join("/").as_str());
+        cx.open_url(server.add_passkey_page().as_str());
         cx.notify();
     }
 
@@ -453,18 +500,7 @@ impl AccountView {
     }
 
     fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.session.clone();
-        ui::confirm::confirm(
-            window,
-            cx,
-            ui::confirm::Confirm {
-                title: t!("settings-account-log-out-title").into(),
-                body: t!("settings-account-log-out-body").into(),
-                ok: t!("settings-account-log-out").into(),
-                danger: true,
-            },
-            move |_, cx| session.update(cx, |s, cx| s.sign_out(cx)),
-        );
+        confirm_log_out(&self.session, window, cx);
     }
 
     fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -556,7 +592,7 @@ impl AccountView {
         let confirm = if device.current {
             ui::confirm::Confirm {
                 title: t!("settings-devices-sign-out-this-title").into(),
-                body: t!("settings-devices-sign-out-this-body").into(),
+                body: log_out_body(&self.session, t!("settings-devices-sign-out-this-body"), cx),
                 ok: t!("settings-devices-sign-out").into(),
                 danger: true,
             }

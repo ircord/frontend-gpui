@@ -99,6 +99,7 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
     let vanished = w.e2ee.passkeys_vanished;
     let too_large = w.e2ee.record_too_large;
     let notices = w.e2ee.notices.clone();
+    let only_device = w.e2ee.only_device();
     drop(w);
     let mut page = div()
         .id("encryption-settings")
@@ -136,6 +137,17 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
         device_control(&ctx.session, &state, &theme),
         &theme,
     ));
+    if only_device {
+        page = page.child(
+            div()
+                .id("encryption-settings-second-device")
+                .test_support()
+                .role(Role::Note)
+                .text_sm()
+                .text_color(theme.muted)
+                .child(t!("encryption-settings-second-device")),
+        );
+    }
     for n in &notices {
         page = page.child(notice(&ctx.session, n, &theme));
     }
@@ -248,7 +260,7 @@ fn render(ctx: &SettingsCtx, window: &mut Window, cx: &mut App) -> AnyElement {
             t!("encryption-passkey-title"),
             passkeys_block(
                 &ctx.session,
-                client.api().server().origin(),
+                client.api().server().add_passkey_page().to_string(),
                 &PasskeyRows::new(
                     account_passkeys.as_deref(),
                     &passkeys,
@@ -862,10 +874,11 @@ fn use_passkey(session: &Entity<Session>, cx: &mut App) {
             Ok(Err(BrowserSignInError::Cancelled | BrowserSignInError::TimedOut)) => {
                 engine.unlock_failed(None)
             }
-            // An answer that does not open is no passkey of this app's key.
-            Ok(Err(BrowserSignInError::Unlock(_))) => {
-                engine.unlock_failed(Some(UnlockFailure::NoResult))
-            }
+            // A passkey that gave no secret never comes back: the page says
+            // so. An answer that does not open was broken on the way.
+            Ok(Err(BrowserSignInError::Unlock(_))) => engine.unlock_failed(Some(
+                UnlockFailure::Other(t!("encryption-passkey-unreadable").into()),
+            )),
             Ok(Err(e)) => engine.unlock_failed(Some(UnlockFailure::Other(e.to_string()))),
             // Stopped here: Cancel already said so.
             Err(e) if e.is_cancelled() => {}
@@ -930,7 +943,7 @@ fn cancel_passkey(session: &Entity<Session>, cx: &mut App) {
 /// each with a switch that lets it add devices, and what that costs.
 fn passkeys_block(
     session: &Entity<Session>,
-    origin: String,
+    add_page: String,
     passkeys: &PasskeyRows,
     too_large: bool,
     theme: &Theme,
@@ -1022,14 +1035,10 @@ fn passkeys_block(
             )
             .child(
                 div().child(
-                    Button::new("encryption-passkey-open-web")
+                    Button::new("encryption-passkey-add")
                         .small()
-                        .label(t!("encryption-passkey-open-web"))
-                        .on_click(move |_, _, cx| {
-                            if !origin.is_empty() {
-                                cx.open_url(&origin);
-                            }
-                        }),
+                        .label(t!("encryption-passkey-add"))
+                        .on_click(move |_, _, cx| cx.open_url(&add_page)),
                 ),
             )
         })

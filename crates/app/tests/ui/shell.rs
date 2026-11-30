@@ -149,6 +149,9 @@ fn signing_out_returns_to_the_sign_in_screen(cx: &mut TestAppContext) {
     bootstrap(&f, cx);
     click(&f, cx, "self-menu");
     click_label(&f, cx, "Log out");
+    // It asks first, as every log-out does.
+    cx.update(|cx| assert!(matches!(f.session.read(cx).phase, Phase::SignedIn { .. })));
+    click(&f, cx, "ok");
     cx.update(|cx| {
         assert!(matches!(f.session.read(cx).phase, Phase::SignIn { .. }));
         assert!(matches!(f.view.read(cx).screen(), Screen::SignIn(_)));

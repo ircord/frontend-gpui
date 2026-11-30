@@ -150,6 +150,25 @@ fn reveal(f: &Fixture, cx: &mut TestAppContext, id: &str) {
     }
 }
 
+/// Scroll `container` until `id` is in view.
+fn reveal_in(f: &Fixture, cx: &mut TestAppContext, container: &'static str, id: &str) {
+    for _ in 0..30 {
+        if shown(f, cx, id) {
+            return;
+        }
+        cx.update_window(f.window, |_, window, cx| {
+            let down = gpui_kit::ScrollDelta::Pixels(gpui_kit::point(
+                gpui_kit::px(0.),
+                gpui_kit::px(-120.),
+            ));
+            window.scroll(container, down, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+}
+
 fn present(f: &Fixture, cx: &mut TestAppContext, id: &str) -> bool {
     let id: &'static str = Box::leak(id.to_string().into_boxed_str());
     let mut seen = false;
@@ -310,6 +329,21 @@ fn an_encrypted_chat_through_the_lock_the_composer_and_the_panel(cx: &mut TestAp
     wait_until(&bob.client, WAIT, "bob sees it off", |w| {
         !w.e2ee.is_on("d-me")
     });
+
+    // This is the account's only device, with an encrypted chat: logging
+    // out says so (and keeps the keys here), as the web client warns.
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    click(&f, cx, "settings-log-out");
+    let body = label(&f, cx, "confirm-body");
+    assert!(
+        body.starts_with(
+            "IRCord signs out on this device and returns to the sign-in screen. \
+             This is your only device that can read your encrypted chats. \
+             Its keys stay on this computer when you log out"
+        ),
+        "{body}"
+    );
 }
 
 #[gpui_kit::test]
@@ -1153,9 +1187,12 @@ fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
     let session = f.session.clone();
     cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
     draw(&f, cx);
-    // No passkey yet: where to add one.
+    // No passkey yet: where to add one, which opens the web client there.
     assert!(present(&f, cx, "encryption-passkey-none"));
     assert!(!present(&f, cx, "encryption-passkey-browser"));
+    click(&f, cx, "encryption-passkey-add");
+    let add = opened_page(cx, "/?settings=add-passkey", None);
+    assert_eq!(add.origin(), f.server.address().url().origin());
     // One added in the browser shows while Settings is open.
     backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
     for _ in 0..200 {
@@ -1379,6 +1416,124 @@ fn removing_a_passkey_while_a_sync_holds_the_engine_is_not_reported_as_vanished(
     std::thread::sleep(Duration::from_millis(2500));
     draw(&f, cx);
     assert!(!app(&f, cx, |w| w.e2ee.passkeys_vanished));
+}
+
+const LOG_OUT: &str = "IRCord signs out on this device and returns to the sign-in screen.";
+const ONLY_IDENTITY: &str = "No other device or passkey holds your encryption identity: \
+    if this device's keys are lost, your encrypted chats start fresh. Approve a second \
+    device, or let a passkey add devices, in Settings → Encryption.";
+
+/// The Log out prompt's text, after `open` asks, then Cancel.
+fn log_out_says(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    open: impl Fn(&mut TestAppContext),
+) -> String {
+    open(cx);
+    draw(f, cx);
+    assert!(present(f, cx, "dialog"), "asks first");
+    let body = label(f, cx, "confirm-body");
+    click(f, cx, "cancel");
+    assert!(!present(f, cx, "dialog"));
+    cx.update(|cx| {
+        assert!(matches!(
+            f.session.read(cx).phase,
+            ircord_app::session::Phase::SignedIn { .. }
+        ))
+    });
+    body
+}
+
+/// The only device of the account, holding its identity: Settings →
+/// Encryption suggests a second device, and every log-out (the foot of
+/// Settings, Settings → Account, your menu in the sidebar) says that no
+/// other device or passkey holds the identity, until a passkey can add
+/// devices.
+#[gpui_kit::test]
+fn logging_out_of_the_only_device_says_what_it_alone_holds(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+        server.route(
+            "GET",
+            "/api/v1/auth/devices",
+            200,
+            serde_json::json!({"devices": [
+                {"id": "d-here", "current": true, "name": "", "browser": "IRCord-GPUI",
+                 "os": "Linux", "formFactor": "desktop", "signedInAt": "2026-11-21T09:00:00Z",
+                 "status": "connected"}
+            ]}),
+        );
+    });
+    wait(cx, "set up alone, no passkey", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.device == DeviceState::Ready { approver: true }
+                && w.e2ee.devices.len() == 1
+                && w.e2ee.passkeys.as_ref().is_some_and(|p| p.is_empty())
+        })
+    });
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    draw(&f, cx);
+    assert!(present(&f, cx, "encryption-settings-second-device"));
+    audit(&f, cx, "settings on the only device");
+
+    let alone = format!("{LOG_OUT} {ONLY_IDENTITY}");
+    let foot = log_out_says(&f, cx, |cx| click(&f, cx, "settings-log-out"));
+    assert_eq!(foot, alone);
+    cx.update(|cx| ircord_app::settings::open(&session, Some("log-out"), cx));
+    let account = log_out_says(&f, cx, |cx| click(&f, cx, "log-out-button"));
+    assert_eq!(account, alone);
+    let sidebar = log_out_says(&f, cx, |cx| {
+        click(&f, cx, "self-menu");
+        click(&f, cx, "menu-danger-sign-out");
+    });
+    assert_eq!(sidebar, alone);
+    // Signing this device out in the device list says the same.
+    cx.update(|cx| ircord_app::settings::open(&session, Some("device-sessions"), cx));
+    for _ in 0..200 {
+        draw(&f, cx);
+        if present(&f, cx, "sign-out-d-here") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let device_list = log_out_says(&f, cx, |cx| {
+        reveal_in(&f, cx, "settings-content", "sign-out-d-here");
+        click(&f, cx, "sign-out-d-here")
+    });
+    assert_eq!(device_list, alone);
+
+    // A passkey that can add devices holds the identity too.
+    backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
+    backend.put_wrap("me", "pk1", b"sealed");
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
+    wait(cx, "the passkey that adds devices", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            c.read()
+                .e2ee
+                .passkeys
+                .as_ref()
+                .is_some_and(|p| p.len() == 1)
+        })
+    });
+    // The history is still on this device alone.
+    draw(&f, cx);
+    assert!(present(&f, cx, "encryption-settings-second-device"));
+    let with_passkey = log_out_says(&f, cx, |cx| click(&f, cx, "settings-log-out"));
+    assert_eq!(with_passkey, LOG_OUT);
+
+    click(&f, cx, "settings-log-out");
+    click(&f, cx, "ok");
+    wait(cx, "signed out", |cx| {
+        matches!(
+            f.session.read(cx).phase,
+            ircord_app::session::Phase::SignIn { .. }
+        )
+    });
 }
 
 fn this_device(f: &Fixture, cx: &mut TestAppContext) -> DeviceState {

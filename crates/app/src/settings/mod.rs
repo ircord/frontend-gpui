@@ -474,20 +474,7 @@ impl Render for SettingsView {
                     &theme,
                 ))
                 .child(t!("settings-account-log-out"))
-                .on_click(move |_, window, cx| {
-                    let session = session.clone();
-                    ui::confirm::confirm(
-                        window,
-                        cx,
-                        ui::confirm::Confirm {
-                            title: t!("settings-account-log-out-title").into(),
-                            body: t!("settings-account-log-out-body").into(),
-                            ok: t!("settings-account-log-out").into(),
-                            danger: true,
-                        },
-                        move |_, cx| session.update(cx, |s, cx| s.sign_out(cx)),
-                    );
-                }),
+                .on_click(move |_, window, cx| account::confirm_log_out(&session, window, cx)),
         );
 
         let content = if !query.trim().is_empty() {

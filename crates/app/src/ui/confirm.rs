@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use gpui_kit::TestSupportExt;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::*;
@@ -27,7 +28,14 @@ pub fn confirm(
         let on_ok = on_ok.clone();
         let alert = alert
             .title(confirm.title.clone())
-            .description(confirm.body.clone())
+            .description(
+                div()
+                    .id("confirm-body")
+                    .test_support()
+                    .role(Role::Note)
+                    .aria_label(confirm.body.clone())
+                    .child(confirm.body.clone()),
+            )
             .ok_text(confirm.ok.clone())
             .cancel_text(crate::t!("core-cancel"))
             .show_cancel(true)

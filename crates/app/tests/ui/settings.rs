@@ -582,11 +582,17 @@ fn passkeys_are_listed_renamed_removed_and_added_in_the_browser(cx: &mut TestApp
         .wait_for("DELETE", "/api/v1/auth/passkeys/pk1", WAIT);
     shows_label(&f, cx, "passkeys-status", "No passkeys yet.");
 
-    // Adding happens in the web client: the browser opens the server, and
-    // the list is read again when the window is active again.
+    // Adding happens in the web client: the browser opens its Add a
+    // passkey, and the list is read again when the window is active again.
     click(&f, cx, "add-passkey");
     let opened = cx.opened_url().expect("the browser opened");
-    assert_eq!(opened, f.server.address().join("/").to_string());
+    assert_eq!(
+        opened,
+        f.server
+            .address()
+            .join("/?settings=add-passkey")
+            .to_string()
+    );
     shows(&f, cx, "passkeys-notice");
     assert!(
         label(&f, cx, "passkeys-notice")
