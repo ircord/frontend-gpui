@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.13.0 — 2026-11-30
+
 ### New
 
 - Experimental: this app can let a passkey add devices to your encrypted chats itself, with a switch for each of your passkeys in Settings → Encryption, so an account whose only encrypted device is this app no longer has to approve a browser with a code first. Your browser opens for the passkey prompt, and the app seals your identity key under the passkey only when the answer carries a one-time secret that the server gives the page for that passkey. It needs a server and web client updated for it.
