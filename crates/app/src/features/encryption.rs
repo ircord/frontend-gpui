@@ -23,10 +23,13 @@
 //!   is one line, and a message that arrived unencrypted is drawn in red.
 //!
 //! Encrypted groups (starting one, invitations, their details) are in
-//! [`groups`]. Device set-up and approval are in Settings → Encryption
+//! [`groups`]. Scanning a QR code with the camera (the panel's "Scan their
+//! code", approving a device) is [`scan`]. Device set-up and approval are
+//! in Settings → Encryption
 //! (`settings/encryption.rs`). Everything is labelled experimental.
 
 mod groups;
+pub mod scan;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1582,6 +1585,33 @@ impl Render for Details {
                             }
                         }),
                 )
+                .when(!verified, |body| {
+                    body.child(
+                        Button::new("encryption-panel-scan")
+                            .label(t!("encryption-panel-scan"))
+                            .on_click({
+                                let (s, c, name) =
+                                    (session.clone(), conversation.clone(), name.clone());
+                                let this = cx.entity().downgrade();
+                                move |_, window, cx| {
+                                    let Some(peer) = s.read(cx).client().and_then(|client| {
+                                        client.read().e2ee.conversation(&c).map(|c| c.peer.clone())
+                                    }) else {
+                                        return;
+                                    };
+                                    let this = this.clone();
+                                    let current: CurrentCode = Rc::new(move |cx| {
+                                        this.upgrade()?
+                                            .read(cx)
+                                            .code
+                                            .as_ref()
+                                            .map(|code| code.qr.clone())
+                                    });
+                                    scan_their_code(&s, &peer, &name, current, window, cx)
+                                }
+                            }),
+                    )
+                })
                 .child(qr_code(
                     "encryption-panel-qr",
                     &code.qr,
@@ -1636,6 +1666,52 @@ fn tag(text: &'static str, theme: &Theme) -> impl IntoElement {
         .bg(theme.warning.opacity(0.14))
         .child(text)
 }
+
+/// Scan `account`'s security code (`name` is what the panel calls them).
+/// `current` reads the code the panel shows now, which a scan must match:
+/// theirs and ours are the same text when nobody is in between. The engine
+/// compares it again as it marks them, so a key that changed meanwhile is
+/// not verified by the old code.
+pub(crate) fn scan_their_code(
+    session: &Entity<Session>,
+    account: &str,
+    name: &str,
+    current: CurrentCode,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (s, account, who) = (session.clone(), account.to_string(), name.to_string());
+    let check: scan::Check = Rc::new(move |text, _, cx| {
+        if !text.starts_with(SECURITY_CODE_PREFIX) {
+            return scan::Read::Wrong(t!("encryption-panel-scan-other", name = who.clone()).into());
+        }
+        if current(cx).as_deref() != Some(text) {
+            return scan::Read::Wrong(
+                t!("encryption-panel-scan-mismatch", name = who.clone()).into(),
+            );
+        }
+        match engine(&s, cx) {
+            Some(engine) => {
+                engine.verify_scanned(&account, text);
+                scan::Read::Done
+            }
+            None => scan::Read::Wrong(t!("encryption-scan-no-engine").into()),
+        }
+    });
+    scan::open(
+        t!("encryption-panel-scan-title", name = name),
+        check,
+        window,
+        cx,
+    );
+}
+
+/// Reads the security code a panel shows now (its QR text), if any.
+pub(crate) type CurrentCode = Rc<dyn Fn(&App) -> Option<String>>;
+
+/// What every security code's QR text starts with (the core's
+/// `SecurityCode::qr_payload`).
+const SECURITY_CODE_PREFIX: &str = "ircord-e2ee:1:";
 
 /// A QR code, dark on white whatever the theme, with its quiet zone.
 pub fn qr_code(id: &'static str, text: &str, label: &'static str, module: f32) -> impl IntoElement {

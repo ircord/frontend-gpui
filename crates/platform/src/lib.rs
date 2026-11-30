@@ -2,6 +2,7 @@
 #[cfg(target_os = "linux")]
 pub mod appimage;
 pub mod audio;
+pub mod camera;
 pub mod desktop;
 pub mod toast;
 pub mod update;

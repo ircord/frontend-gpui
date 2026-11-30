@@ -162,7 +162,9 @@ Both keys come from the code's ASCII digits:
 `"ircord-e2ee/1 approval request"` for `k_req` and
 `"ircord-e2ee/1 approval handover"` for `k_hand`. Base64 here is the standard
 alphabet with padding, as the backend's JSON carries bytes. The GPUI client
-cannot scan, so it takes the code typed; a known-answer test
+takes the code typed, or scanned with the camera from the QR code
+`ircord-e2ee-approve:2:<digits>` (`approval::normalize` strips the prefix,
+`features/encryption/scan.rs` reads it); a known-answer test
 (`approval::tests::the_web_clients_messages_open`) pins it to bytes the web
 client's own code produced.
 

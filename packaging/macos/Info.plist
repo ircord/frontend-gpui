@@ -40,5 +40,7 @@
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>IRCord uses the camera only while you scan a QR code, to approve a new device or verify someone in an encrypted chat. Nothing it sees is kept or sent.</string>
 </dict>
 </plist>

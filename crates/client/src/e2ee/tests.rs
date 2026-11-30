@@ -502,6 +502,24 @@ fn a_peer_who_starts_fresh_is_shown_and_acknowledged() {
     wait_until(&alice.client, WAIT, "the waiting message", |w| {
         has_text(w, "dm-bob", "after starting fresh")
     });
+    // A QR code scanned from Bob's old identity does not verify the new
+    // one, however late it arrives; his current code does.
+    assert!(!rt.block_on(alice.engine.verify_scanned_now("bob", &code.qr)));
+    assert!(
+        !alice
+            .client
+            .read()
+            .e2ee
+            .conversation("dm-bob")
+            .is_some_and(|c| c.verified)
+    );
+    let now = rt.block_on(alice.engine.code("dm-bob")).unwrap();
+    assert_ne!(now.qr, code.qr);
+    assert!(rt.block_on(alice.engine.verify_scanned_now("bob", &now.qr)));
+    wait_until(&alice.client, WAIT, "the new identity verified", |w| {
+        w.e2ee.conversation("dm-bob").is_some_and(|c| c.verified)
+    });
+    alice.engine.set_verified("dm-bob", false);
     alice.engine.send("dm-bob", "welcome back", None);
     wait_until(&bob.client, WAIT, "bob reads the answer", |w| {
         has_text(w, "dm-alice", "welcome back")

@@ -1468,28 +1468,61 @@ impl Engine {
         let account = account.to_string();
         self.spawn(move |engine| async move {
             let mut inner = engine.shared.inner.lock().await;
-            if let Some(device) = inner.device.as_mut()
-                && let Err(e) = device.set_verified(&account, verified)
-            {
-                log::warn!("e2ee: verify {account}: {e}");
-                return;
-            }
-            engine.note_mark(&inner, &account);
-            let records: Vec<Conversation> = inner
-                .vault
-                .as_ref()
-                .map(|v| {
-                    v.conversations()
-                        .filter(|c| c.peer == account)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            for r in &records {
-                engine.publish_conversation(&inner, r);
-            }
-            engine.publish_groups(&mut inner);
+            engine.mark_verified(&mut inner, &account, verified);
         });
+    }
+
+    /// Mark `account` verified if `scanned`, a QR code's text, is still the
+    /// security code with them (see [`Engine::verify_scanned_now`]).
+    pub fn verify_scanned(&self, account: &str, scanned: &str) {
+        let (account, scanned) = (account.to_string(), scanned.to_string());
+        self.spawn(move |engine| async move {
+            engine.verify_scanned_now(&account, &scanned).await;
+        });
+    }
+
+    /// Mark `account` verified if `scanned`, a QR code's text, is still the
+    /// security code with them. The code is compared under the same lock
+    /// that marks them, so a key that changed after the scanner opened is
+    /// not marked verified on the strength of the old one's code. Whether
+    /// they were marked.
+    pub async fn verify_scanned_now(&self, account: &str, scanned: &str) -> bool {
+        let mut inner = self.shared.inner.lock().await;
+        let current = inner
+            .device
+            .as_ref()
+            .and_then(|d| d.security_code(account).ok())
+            .map(|c| c.qr_payload());
+        if current.as_deref() != Some(scanned) {
+            log::warn!("e2ee: a scanned code is not the current one with {account}");
+            return false;
+        }
+        self.mark_verified(&mut inner, account, true)
+    }
+
+    fn mark_verified(&self, inner: &mut Inner, account: &str, verified: bool) -> bool {
+        if let Some(device) = inner.device.as_mut()
+            && let Err(e) = device.set_verified(account, verified)
+        {
+            log::warn!("e2ee: verify {account}: {e}");
+            return false;
+        }
+        self.note_mark(inner, account);
+        let records: Vec<Conversation> = inner
+            .vault
+            .as_ref()
+            .map(|v| {
+                v.conversations()
+                    .filter(|c| c.peer == account)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for r in &records {
+            self.publish_conversation(inner, r);
+        }
+        self.publish_groups(inner);
+        true
     }
 }
 

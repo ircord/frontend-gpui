@@ -17,8 +17,8 @@ It runs on Windows (cross-built on Linux), Linux, and macOS (built on a Mac).
 crates/contract   types generated from the pinned openapi.json, and the socket envelope
 crates/client     HTTP, the event socket, the state store, persistence. No GPUI.
 crates/app        GPUI views and the `ircord` binary
-crates/platform   what the app asks of the OS besides drawing: sound, video, notifications. No GPUI.
-crates/video-gst  `ircord-video`, the Linux video helper: GStreamer in its own process
+crates/platform   what the app asks of the OS besides drawing: sound, video, the camera, notifications. No GPUI.
+crates/video-gst  `ircord-video`, the Linux video and camera helper: GStreamer in its own process
 xtask/            contract refresh, the build container, builds, integration test, capture
 vendor/           GPUI's Windows backend with the cross-build patch
 tools/            the build container's Dockerfile
