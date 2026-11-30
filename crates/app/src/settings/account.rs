@@ -316,15 +316,16 @@ impl AccountView {
         .detach();
     }
 
-    /// Open the web client, where a passkey is added (Settings → Account →
-    /// Passkeys); the list is read again when this window is active again.
+    /// Open the web client at Add a passkey (`ServerAddress::add_passkey_page`;
+    /// an older one shows its home page); the list is read again when this
+    /// window is active again.
     fn add_passkey(&mut self, cx: &mut Context<Self>) {
         let Some(server) = self.session.read(cx).server().cloned() else {
             return;
         };
         self.passkey_error = None;
         self.passkey_notice = Some(t!("settings-passkeys-add-in-browser").into());
-        cx.open_url(server.join("/").as_str());
+        cx.open_url(server.add_passkey_page().as_str());
         cx.notify();
     }
 
