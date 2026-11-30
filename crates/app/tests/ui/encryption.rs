@@ -1928,3 +1928,342 @@ fn a_withheld_device_list_puts_new_devices_on_hold(cx: &mut TestAppContext) {
     draw(&f, cx);
     assert!(!present(&f, cx, "encryption-banner-held"));
 }
+
+/// A camera for tests: it shows whatever picture the test puts in front of
+/// it, and notes when it is turned off.
+#[derive(Clone)]
+struct FakeCamera {
+    picture: std::rc::Rc<std::cell::RefCell<Option<ircord_platform::camera::Frame>>>,
+    state: std::rc::Rc<std::cell::Cell<ircord_platform::camera::State>>,
+    on: std::rc::Rc<std::cell::Cell<bool>>,
+    /// The one the app opened, whose going away turns the camera off.
+    opened: bool,
+}
+
+impl FakeCamera {
+    fn new(state: ircord_platform::camera::State) -> Self {
+        Self {
+            picture: Default::default(),
+            state: std::rc::Rc::new(std::cell::Cell::new(state)),
+            on: Default::default(),
+            opened: false,
+        }
+    }
+
+    /// Hold up a QR code of `text`.
+    fn show(&self, text: &str) {
+        let serial = self.picture.borrow().as_ref().map_or(0, |p| p.serial) + 1;
+        let mut frame = ircord_platform::camera::qr_picture(text, 3, 320, 240).unwrap();
+        frame.serial = serial;
+        *self.picture.borrow_mut() = Some(frame);
+    }
+
+    /// Opening a camera hands out this one.
+    fn install(&self, cx: &mut TestAppContext) {
+        let fake = self.clone();
+        cx.update(|cx| {
+            cx.set_global(ircord_app::features::encryption::scan::Opener(
+                std::rc::Rc::new(move |_, _| {
+                    fake.on.set(true);
+                    let mut opened = fake.clone();
+                    opened.opened = true;
+                    Ok(Box::new(opened) as Box<dyn ircord_platform::camera::Camera>)
+                }),
+            ))
+        });
+    }
+}
+
+impl ircord_platform::camera::Camera for FakeCamera {
+    fn state(&self) -> ircord_platform::camera::State {
+        self.state.get()
+    }
+    fn frame(&self, after: u64) -> Option<ircord_platform::camera::Frame> {
+        self.picture
+            .borrow()
+            .as_ref()
+            .filter(|p| p.serial > after)
+            .cloned()
+    }
+}
+
+impl Drop for FakeCamera {
+    fn drop(&mut self) {
+        if self.opened {
+            self.on.set(false);
+        }
+    }
+}
+
+/// Draw until `condition`, so that the scanner reads what the camera shows.
+fn draw_until(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    what: &str,
+    condition: impl Fn(&mut gpui_kit::App) -> bool,
+) {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        draw(f, cx);
+        if cx.update(|cx| condition(cx)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Approving with the camera: Scan QR code opens the scanner, a QR code
+/// that is no approval code is named as such and scanning goes on, and the
+/// new device's QR code approves it, closes the scanner and turns the
+/// camera off. Typing the code stays beside it.
+#[gpui_kit::test]
+fn this_device_approves_a_new_one_by_scanning_its_qr_code(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    let camera = FakeCamera::new(ircord_platform::camera::State::Running);
+    camera.install(cx);
+    wait(cx, "this device set up", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.device.ready())
+    });
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve_device(&server, "me");
+    let laptop = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("me", "d-bob", "m-bob", "bob"),
+        "d-bob",
+    );
+    wait_until(&laptop.client, WAIT, "the laptop to wait", |w| {
+        matches!(w.e2ee.device, DeviceState::Waiting { .. })
+    });
+    let DeviceState::Waiting { qr, .. } = laptop.client.read().e2ee.device.clone() else {
+        unreachable!()
+    };
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    draw(&f, cx);
+    assert!(shown(&f, cx, "encryption-approve-code"), "typing stays");
+    click(&f, cx, "encryption-approve-scan");
+    assert!(camera.on.get(), "the camera is on while the scanner is");
+    assert_eq!(
+        label(&f, cx, "encryption-scan-status"),
+        "Hold the QR code up to the camera."
+    );
+    let problems = cx
+        .update_window(f.window, |_, window, cx| {
+            crate::audit::audit_dialog("the QR scanner", window, cx)
+        })
+        .unwrap();
+    assert!(problems.is_empty(), "{problems:#?}");
+
+    camera.show("https://ircord.com");
+    for _ in 0..200 {
+        if present(&f, cx, "encryption-scan-wrong") {
+            break;
+        }
+        draw(&f, cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        label(&f, cx, "encryption-scan-wrong"),
+        "This QR code is not an approval code. Hold up the one Settings → Encryption shows on the new device."
+    );
+    assert!(app(&f, cx, |w| w.e2ee.approving
+        == ircord_client::store::e2ee::Approving::Idle));
+
+    camera.show(&qr);
+    draw_until(&f, cx, "approved here", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.approving == ircord_client::store::e2ee::Approving::Done)
+    });
+    draw(&f, cx);
+    assert!(
+        !present(&f, cx, "encryption-scan-preview"),
+        "the scanner closed"
+    );
+    assert!(!camera.on.get(), "the camera is off");
+    for _ in 0..200 {
+        laptop.engine.poke();
+        std::thread::sleep(Duration::from_millis(25));
+        if laptop.client.read().e2ee.device.ready() {
+            break;
+        }
+    }
+    assert!(
+        laptop.client.read().e2ee.device.ready(),
+        "the laptop is approved"
+    );
+    assert_eq!(
+        label(&f, cx, "encryption-approve-outcome"),
+        "The device is approved."
+    );
+}
+
+/// A camera that is missing or refused says so, and Cancel closes the
+/// scanner and turns the camera off.
+#[gpui_kit::test]
+fn the_scanner_says_why_the_camera_cannot_be_used(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    wait(cx, "this device set up", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.device.ready())
+    });
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-device"), cx));
+    use ircord_platform::camera::State;
+    for (state, text) in [
+        (
+            State::Denied,
+            "This app may not use the camera. Allow it in your system's privacy settings, or type the code instead.",
+        ),
+        (
+            State::NoCamera,
+            "No camera was found. Type the code instead.",
+        ),
+        (
+            State::Failed,
+            "The camera could not be used. Type the code instead.",
+        ),
+        (State::Starting, "Turning the camera on…"),
+    ] {
+        let camera = FakeCamera::new(state);
+        camera.install(cx);
+        draw(&f, cx);
+        click(&f, cx, "encryption-approve-scan");
+        assert_eq!(label(&f, cx, "encryption-scan-status"), text);
+        click(&f, cx, "encryption-scan-cancel");
+        draw(&f, cx);
+        assert!(
+            !present(&f, cx, "encryption-scan-preview"),
+            "{state:?}: closed"
+        );
+        assert!(!camera.on.get(), "{state:?}: the camera is off");
+    }
+    // No camera backend at all: the same as one that failed.
+    cx.update(|cx| {
+        cx.set_global(ircord_app::features::encryption::scan::Opener(
+            std::rc::Rc::new(|_, _| Err("no camera backend in this build".into())),
+        ))
+    });
+    click(&f, cx, "encryption-approve-scan");
+    assert_eq!(
+        label(&f, cx, "encryption-scan-status"),
+        "The camera could not be used. Type the code instead."
+    );
+}
+
+/// Verifying with the camera: in an encrypted chat the panel's Scan their
+/// code reads the other person's QR code; another chat's code is named a
+/// mismatch and does not verify, and theirs verifies them.
+#[gpui_kit::test]
+fn scanning_their_security_code_verifies_them(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+    });
+    let camera = FakeCamera::new(ircord_platform::camera::State::Running);
+    camera.install(cx);
+    let rt = ircord_client::client::runtime().unwrap();
+    let server = CannedServer::start(&rt);
+    backend.serve(&server, "bob", "d-me", "m-me", "me");
+    let bob = start_peer(
+        &rt,
+        server,
+        &e2ee_snapshot("bob", "d-me", "m-me", "me"),
+        "d-me",
+    );
+    wait_until(&bob.client, WAIT, "bob set up", |w| w.e2ee.device.ready());
+    wait(cx, "this device set up", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.device.ready())
+    });
+    f.session
+        .update(cx, |s, cx| s.select_conversation("d-bob", cx));
+    draw(&f, cx);
+    click(&f, cx, "encryption-lock");
+    wait(cx, "the panel", |cx| {
+        f.session.read(cx).panel.as_deref() == Some(ircord_app::features::encryption::PANEL)
+    });
+    click(&f, cx, "encryption-panel-start");
+    wait(cx, "encryption on", |cx| {
+        f.session
+            .read(cx)
+            .client()
+            .is_some_and(|c| c.read().e2ee.is_on("d-bob"))
+    });
+    wait_until(&bob.client, WAIT, "bob's side on", |w| w.e2ee.is_on("d-me"));
+    let mut theirs = None;
+    for _ in 0..400 {
+        theirs = rt.block_on(bob.engine.code("d-me"));
+        if theirs.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let theirs = theirs.expect("bob's security code").qr;
+    reveal(&f, cx, "encryption-panel-scan");
+    click(&f, cx, "encryption-panel-scan");
+    assert!(camera.on.get());
+
+    camera.show("ircord-e2ee:1:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
+    for _ in 0..400 {
+        if present(&f, cx, "encryption-scan-wrong") {
+            break;
+        }
+        draw(&f, cx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        label(&f, cx, "encryption-scan-wrong"),
+        "This security code does not match yours. Do not mark bob as verified: it may be another chat's code, or someone may be in between."
+    );
+    assert!(!app(&f, cx, |w| w
+        .e2ee
+        .conversation("d-bob")
+        .is_some_and(|c| c.verified)));
+
+    camera.show(&theirs);
+    draw_until(&f, cx, "verified", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            c.read()
+                .e2ee
+                .conversation("d-bob")
+                .is_some_and(|c| c.verified)
+        })
+    });
+    draw(&f, cx);
+    assert!(
+        !present(&f, cx, "encryption-scan-preview"),
+        "the scanner closed"
+    );
+    assert!(!camera.on.get(), "the camera is off");
+    assert_eq!(
+        label(&f, cx, "encryption-lock"),
+        "End-to-end encrypted, bob verified (experimental)"
+    );
+}

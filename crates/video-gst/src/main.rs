@@ -12,6 +12,12 @@
 //! In (text lines): `play`, `pause`, `seek <ms>`, `volume <0..1>`,
 //! `mute <0|1>`. End of input ends the program.
 //!
+//! `ircord-video --camera <width> <height>` turns on the first camera
+//! (`v4l2src`) and writes its pictures the same way, with the same `S`
+//! messages (position and duration 0) and two states of its own: 5, there
+//! is no camera; 6, the system does not let this user open it. It stops at
+//! the end of its input, or after a failure.
+//!
 //! `ircord-video --probe` exits 0 when GStreamer has what this needs, and
 //! otherwise 1 after naming each missing part on its own line of stdout:
 //! `gstreamer` (it does not start), `base`, `good` or `libav` (its plugins
@@ -80,6 +86,22 @@ mod linux {
             }
             return if missing.is_empty() { 0 } else { 1 };
         }
+        if args.first().map(String::as_str) == Some("--camera") {
+            let (Some(width), Some(height)) = (
+                args.get(1).and_then(|a| a.parse::<u32>().ok()),
+                args.get(2).and_then(|a| a.parse::<u32>().ok()),
+            ) else {
+                eprintln!("usage: ircord-video --camera <width> <height>");
+                return 2;
+            };
+            return match camera(width.max(2), height.max(2)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("ircord-video: {e}");
+                    1
+                }
+            };
+        }
         let (Some(url), Some(width), Some(height)) = (
             args.first(),
             args.get(1).and_then(|a| a.parse::<u32>().ok()),
@@ -100,21 +122,13 @@ mod linux {
         }
     }
 
-    fn play(url: &str, width: u32, height: u32) -> Result<(), String> {
-        let description = format!(
-            "videoconvert ! videoscale ! appsink name=pictures max-buffers=2 drop=true \
-             caps=video/x-raw,format=BGRA,width=[1,{width}],height=[1,{height}],pixel-aspect-ratio=1/1"
-        );
-        let bin =
-            gst::parse::bin_from_description(&description, true).map_err(|e| e.to_string())?;
-        let appsink = bin
-            .by_name("pictures")
-            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
-            .ok_or("no appsink")?;
-        let out = Arc::new(Mutex::new(std::io::stdout()));
-        let gone = Arc::new(AtomicBool::new(false));
-
-        let (writer, closed) = (out.clone(), gone.clone());
+    /// Write each picture `appsink` takes to stdout (`writer`); note in
+    /// `closed` when the app stopped reading.
+    fn send_pictures(
+        appsink: &gst_app::AppSink,
+        writer: Arc<Mutex<std::io::Stdout>>,
+        closed: Arc<AtomicBool>,
+    ) {
         appsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -145,6 +159,105 @@ mod linux {
                 })
                 .build(),
         );
+    }
+
+    /// An `S` message: `state`, position and duration.
+    fn status(out: &Mutex<std::io::Stdout>, state: u8, position: u64, duration: u64) -> bool {
+        let mut message = vec![b'S', state];
+        message.extend_from_slice(&position.to_le_bytes());
+        message.extend_from_slice(&duration.to_le_bytes());
+        let mut out = out.lock().unwrap();
+        out.write_all(&message).and_then(|()| out.flush()).is_ok()
+    }
+
+    /// The camera's state for an error from it: 5, no camera; 6, not
+    /// allowed; 4, anything else.
+    fn camera_failure(error: &gst::glib::Error) -> u8 {
+        let text = error.to_string().to_lowercase();
+        if error.matches(gst::ResourceError::NotFound) || text.contains("no such file") {
+            5
+        } else if error.matches(gst::ResourceError::NotAuthorized)
+            || text.contains("permission denied")
+        {
+            6
+        } else {
+            4
+        }
+    }
+
+    fn camera(width: u32, height: u32) -> Result<(), String> {
+        let out = Arc::new(Mutex::new(std::io::stdout()));
+        for name in ["v4l2src", "videoconvert", "videoscale", "appsink"] {
+            if gst::init().is_err() || gst::ElementFactory::find(name).is_none() {
+                status(&out, 4, 0, 0);
+                return Err(format!("GStreamer has no {name}"));
+            }
+        }
+        let description = format!(
+            "v4l2src ! videoconvert ! videoscale ! appsink name=pictures max-buffers=2 drop=true sync=false \
+             caps=video/x-raw,format=BGRA,width=[1,{width}],height=[1,{height}],pixel-aspect-ratio=1/1"
+        );
+        let pipeline = gst::parse::launch(&description)
+            .map_err(|e| e.to_string())?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| "not a pipeline")?;
+        let appsink = pipeline
+            .by_name("pictures")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("no appsink")?;
+        let gone = Arc::new(AtomicBool::new(false));
+        send_pictures(&appsink, out.clone(), gone.clone());
+        // The app closing its end of stdin turns the camera off.
+        let closed = gone.clone();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                if line.is_err() {
+                    break;
+                }
+            }
+            closed.store(true, Ordering::Relaxed);
+        });
+        let started = pipeline.set_state(gst::State::Playing);
+        let bus = pipeline.bus().ok_or("no bus")?;
+        let mut failed = None;
+        while !gone.load(Ordering::Relaxed) && failed.is_none() {
+            while let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
+                match message.view() {
+                    gst::MessageView::Error(e) => {
+                        eprintln!("ircord-video: {}", e.error());
+                        failed = Some(camera_failure(&e.error()));
+                    }
+                    gst::MessageView::Eos(_) => failed = Some(4),
+                    _ => {}
+                }
+            }
+            if failed.is_none() && started.is_err() {
+                failed = Some(4);
+            }
+            let (_, current, _) = pipeline.state(gst::ClockTime::ZERO);
+            let state = failed.unwrap_or(u8::from(current == gst::State::Playing));
+            if !status(&out, state, 0, 0) {
+                break;
+            }
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        Ok(())
+    }
+
+    fn play(url: &str, width: u32, height: u32) -> Result<(), String> {
+        let description = format!(
+            "videoconvert ! videoscale ! appsink name=pictures max-buffers=2 drop=true \
+             caps=video/x-raw,format=BGRA,width=[1,{width}],height=[1,{height}],pixel-aspect-ratio=1/1"
+        );
+        let bin =
+            gst::parse::bin_from_description(&description, true).map_err(|e| e.to_string())?;
+        let appsink = bin
+            .by_name("pictures")
+            .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
+            .ok_or("no appsink")?;
+        let out = Arc::new(Mutex::new(std::io::stdout()));
+        let gone = Arc::new(AtomicBool::new(false));
+        send_pictures(&appsink, out.clone(), gone.clone());
 
         let playbin = gst::ElementFactory::make("playbin")
             .property("uri", url)

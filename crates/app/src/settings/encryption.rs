@@ -2,7 +2,8 @@
 //! encryption. A device set up shows the account's fingerprint, its devices
 //! and, when it can approve others, a field for the approval code a new
 //! device shows and how many wait; a new device shows that code, as text and
-//! as a QR code, as the web client does. Starting fresh is here too, behind
+//! as a QR code, as the web client does. The approving device types the
+//! code or scans the QR code with its camera (`features::encryption::scan`). Starting fresh is here too, behind
 //! a confirmation that says what follows. There is no recovery key: the page
 //! says so.
 //!
@@ -19,6 +20,7 @@
 
 use gpui_kit::TestSupportExt;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -30,13 +32,14 @@ use ircord_client::api::ApiError;
 use ircord_client::browser_sign_in::{
     BrowserSignInError, BrowserTurnOn, BrowserUnlock, ReturnPage,
 };
+use ircord_client::e2ee::approval;
 use ircord_client::store::e2ee::{
     AccountPasskey, AddedWith, ApprovalFailure, Approving, DeviceNotice, DeviceState,
     TurnOnFailure, TurningOn, UnlockFailure, Unlocking, WrappedPasskey,
 };
 
 use super::{block, row};
-use crate::features::encryption::{engine, qr_code};
+use crate::features::encryption::{engine, qr_code, scan};
 use crate::registry::{self, SettingsCtx, SettingsGroup, SettingsRow, SettingsSection};
 use crate::session::Session;
 use crate::theme::{self, Theme};
@@ -556,7 +559,37 @@ impl Render for ApproveForm {
                     .disabled(empty)
                     .on_click(cx.listener(|this, _, window, cx| this.approve(window, cx))),
             )
+            .child(
+                Button::new("encryption-approve-scan")
+                    .small()
+                    .label(t!("encryption-settings-approve-scan"))
+                    .on_click({
+                        let session = self.session.clone();
+                        move |_, window, cx| scan_to_approve(&session, window, cx)
+                    }),
+            )
     }
+}
+
+/// Scan the new device's QR code with the camera, and approve the device
+/// whose approval code it holds.
+fn scan_to_approve(session: &Entity<Session>, window: &mut Window, cx: &mut App) {
+    let session = session.clone();
+    let check: scan::Check = Rc::new(move |text, _, cx| {
+        if approval::normalize(text).is_none() {
+            return scan::Read::Wrong(t!("encryption-settings-approve-scan-other").into());
+        }
+        if let Some(engine) = engine(&session, cx) {
+            engine.approve(text);
+        }
+        scan::Read::Done
+    });
+    scan::open(
+        t!("encryption-settings-approve-scan-title"),
+        check,
+        window,
+        cx,
+    );
 }
 
 #[derive(Default)]

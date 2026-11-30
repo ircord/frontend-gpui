@@ -23,7 +23,7 @@ client; it never speaks IRC itself. Layout and commands are in
 - A theme change fades in over 200 ms (`theme::fade`): `theme::get` holds in-between colours meanwhile, so a UI test that reads colours after an edit, or after the account's look arrives, waits for `!theme::fade::active(cx)`; `theme::set` snaps. Anything costly per colour set (diagrams, the ambient light) reads `theme::settled`, the final colours.
 - `crates/client` must not depend on GPUI: everything except drawing is
   tested there, without a window.
-- Anything that calls the operating system for sound, video or
+- Anything that calls the operating system for sound, video, the camera or
   notifications lives in `crates/platform` (no GPUI). The ladder clippies it
   for macOS and Windows too, the only compile gate for code nobody here can
   run. Linux video is the `ircord-video` helper (`crates/video-gst`), so the
@@ -31,7 +31,9 @@ client; it never speaks IRC itself. Layout and commands are in
   `LD_LIBRARY_PATH`, GStreamer's plugin path and more into the image;
   `main` gives the process the system's back
   (`appimage::restore_system_env`) before anything starts a program. A UI test that needs sound calls
-  `media::sound::use_null`; the fixture opens no device.
+  `media::sound::use_null`; the fixture opens no device. One that needs the
+  camera installs `features::encryption::scan::Opener` with a fake that
+  shows `camera::qr_picture`.
 - `crates/contract/src/generated.rs` is generated from every schema in the
   pinned contract; change it only through `xtask/src/contract.rs` and
   `cargo xtask contract`. The socket envelope in `crates/contract/src/event.rs`

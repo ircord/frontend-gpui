@@ -1,6 +1,6 @@
 [package]
 name = "ircord-platform"
-description = "What IRCord asks of the operating system besides drawing: sound out, video decoding, notifications, message boxes. No GPUI."
+description = "What IRCord asks of the operating system besides drawing: sound out, video decoding, the camera, notifications, message boxes. No GPUI."
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 log = "0.4"
+# Making (tests, the fake camera) and reading QR codes in camera pictures.
+qrcode = { version = "0.14", default-features = false }
+rqrr = "0.10"
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "vorbis", "flac", "wav"] }
 semver = "1"
 url = "2"
@@ -37,16 +40,18 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
     "Win32_System_WinRT_Direct3D11",
     "Data_Xml_Dom", "UI_Notifications",
+    "Win32_Media_MediaFoundation", "Win32_System_Com",
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-registry = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", features = ["NSString", "NSURL", "NSDictionary", "NSValue", "NSArray", "NSError"] }
-objc2-av-foundation = { version = "0.3.2", features = ["AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVAsset", "objc2-core-media", "objc2-core-video"] }
-objc2-core-media = { version = "0.3.2", features = ["CMTime"] }
+objc2-av-foundation = { version = "0.3.2", features = ["AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "AVAsset", "objc2-core-media", "objc2-core-video", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput", "AVMediaFormat", "block2", "dispatch2"] }
+objc2-core-media = { version = "0.3.2", features = ["CMTime", "CMSampleBuffer", "objc2-core-video"] }
 objc2-core-video = { version = "0.3.2", features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 objc2-core-foundation = "0.3.2"
 objc2-user-notifications = { version = "0.3.2", features = ["std", "block2", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSound", "UNNotificationAttachment", "UNUserNotificationCenter", "UNNotificationTrigger", "UNNotification"] }

@@ -12,6 +12,9 @@ use super::{Frame, Part, Probe, State, Video};
 struct Shared {
     frame: Option<Frame>,
     state: State,
+    /// The helper's last state byte, as sent (the camera has states of its
+    /// own).
+    raw: u8,
     position: Duration,
     duration: Option<Duration>,
 }
@@ -23,7 +26,7 @@ pub struct HelperVideo {
 }
 
 /// `IRCORD_VIDEO_HELPER`, or `ircord-video` in the app's own folder.
-fn helper() -> Option<PathBuf> {
+pub(crate) fn helper() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("IRCORD_VIDEO_HELPER") {
         return Some(PathBuf::from(path));
     }
@@ -84,11 +87,16 @@ pub(super) fn parts(out: &str) -> Vec<Part> {
 }
 
 pub fn open(url: &str, width: u32, height: u32) -> Result<HelperVideo, String> {
+    spawn(&[url, &width.to_string(), &height.to_string()])
+}
+
+/// Start the helper with `args` and read what it sends.
+pub(crate) fn spawn(args: &[&str]) -> Result<HelperVideo, String> {
     let path = helper().ok_or("the video helper is not installed")?;
     let mut command = Command::new(path);
     crate::appimage::system_env(&mut command);
     let mut child = command
-        .args([url, &width.to_string(), &height.to_string()])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -99,6 +107,7 @@ pub fn open(url: &str, width: u32, height: u32) -> Result<HelperVideo, String> {
     let shared = Arc::new(Mutex::new(Shared {
         frame: None,
         state: State::Loading,
+        raw: 0,
         position: Duration::ZERO,
         duration: None,
     }));
@@ -144,11 +153,12 @@ pub fn open(url: &str, width: u32, height: u32) -> Result<HelperVideo, String> {
                         let position = u64::from_le_bytes(body[1..9].try_into().unwrap());
                         let duration = u64::from_le_bytes(body[9..].try_into().unwrap());
                         let mut shared = slot.lock().unwrap();
+                        shared.raw = body[0];
                         shared.state = match body[0] {
                             1 => State::Playing,
                             2 => State::Paused,
                             3 => State::Ended,
-                            4 => State::Failed,
+                            4..=6 => State::Failed,
                             _ => State::Loading,
                         };
                         shared.position = Duration::from_millis(position);
@@ -173,6 +183,22 @@ pub fn open(url: &str, width: u32, height: u32) -> Result<HelperVideo, String> {
 }
 
 impl HelperVideo {
+    /// The helper's last state byte; 0 before it sent one, 4 once it has
+    /// gone away.
+    pub(crate) fn raw_state(&self) -> u8 {
+        let shared = self.shared.lock().unwrap();
+        if shared.state == State::Failed && shared.raw < 4 {
+            4
+        } else {
+            shared.raw
+        }
+    }
+
+    /// Whether a picture has arrived.
+    pub(crate) fn has_picture(&self) -> bool {
+        self.shared.lock().unwrap().frame.is_some()
+    }
+
     fn send(&self, command: &str) {
         let mut stdin = self.stdin.lock().unwrap();
         let _ = writeln!(stdin, "{command}").and_then(|()| stdin.flush());

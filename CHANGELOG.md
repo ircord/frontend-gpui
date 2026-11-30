@@ -6,6 +6,8 @@
 
 - Settings → Account lists your passkeys (name, when it was added and last used), renames and removes them, and warns before you remove your last one, as the web client does. Add a passkey opens Add a passkey in the web client in your browser (an older web client shows its home page, with directions here), and the new one shows when you come back to the app.
 - Experimental: Log out says when this is your only device that can read your encrypted chats, or when no other device or passkey holds your encryption identity (Log out in your menu now asks first too, as in Settings), and Settings → Encryption suggests approving a second device while this is the only one, as the web client does. Add a passkey in Settings → Encryption opens Add a passkey in the web client (it needs a web client updated for it).
+- Settings → Account lists your passkeys (name, when it was added and last used), renames and removes them, and warns before you remove your last one, as the web client does. Add a passkey opens IRCord in your browser, where passkeys are created, and the new one shows when you come back to the app.
+- Experimental: scan a QR code with the camera in encrypted chats. Settings → Encryption → Approve a device has Scan QR code for the new device's code, and an encrypted chat's panel has Scan their code, which verifies the other person when their security code matches yours and warns when it does not. Typing the code still works. On Linux the camera goes through GStreamer (`v4l2src`, part of its good plugins). Windows uses Media Foundation and macOS AVFoundation, which asks you for the camera the first time.
 
 ## v0.13.0 — 2026-11-30
 
