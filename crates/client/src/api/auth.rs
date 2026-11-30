@@ -156,6 +156,34 @@ impl Api {
         Ok(())
     }
 
+    // ---- Passkeys (Settings → Account) ----
+    //
+    // The list is `Api::passkeys`. Adding one needs WebAuthn on the server's
+    // own site, so the app sends the person to the web client for that.
+
+    /// Rename one of your passkeys; the server's copy comes back. The name is
+    /// cut to [`PASSKEY_NAME_LIMIT`] characters, as the web client does.
+    /// 404: it was removed; 422: the name is empty or more than one line.
+    pub async fn rename_passkey(&self, id: &str, name: &str) -> Result<c::Passkey, ApiError> {
+        let body = c::PasskeyRename {
+            name: passkey_name(name),
+        };
+        let path = format!("/api/v1/auth/passkeys/{}", segment(id));
+        self.call(Method::PATCH, &path, &body).await
+    }
+
+    /// Remove one of your passkeys: it can no longer sign in, and its wrap of
+    /// the encryption identity key goes with it. `Ok(false)` when it was
+    /// already removed (404).
+    pub async fn remove_passkey(&self, id: &str) -> Result<bool, ApiError> {
+        let path = format!("/api/v1/auth/passkeys/{}", segment(id));
+        match self.delete(&path).await {
+            Ok(()) => Ok(true),
+            Err(ApiError::Http { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     // ---- Sign-up and onboarding (S4) ----
 
     /// `GET /auth/registration`: whether this server takes new accounts and
@@ -251,6 +279,17 @@ pub fn profile_saved(w: &mut Workspace, network: Option<&str>, member: c::Member
     let mut changes = people::put_member(w, member);
     changes.sidebar = true;
     changes
+}
+
+// ---- Passkey names ----
+
+/// The longest passkey name the server keeps, in characters.
+pub const PASSKEY_NAME_LIMIT: usize = 64;
+
+/// A typed passkey name as it is sent: trimmed and cut to
+/// [`PASSKEY_NAME_LIMIT`] characters.
+pub fn passkey_name(name: &str) -> String {
+    name.trim().chars().take(PASSKEY_NAME_LIMIT).collect()
 }
 
 // ---- Sign-up checks ----
@@ -564,5 +603,41 @@ mod tests {
         rt.block_on(api.complete_onboarding()).unwrap();
         let done = server.requests_to("POST", "/api/v1/auth/onboarding/complete");
         assert_eq!(done[0].header("cookie"), Some("ircord_session=fresh"));
+    }
+
+    #[test]
+    fn lists_renames_and_removes_passkeys() {
+        use crate::client::runtime;
+        use crate::testing::{CannedServer, Reply};
+        let rt = runtime().unwrap();
+        let server = CannedServer::start(&rt);
+        server.route(
+            "GET",
+            "/api/v1/auth/passkeys",
+            200,
+            json!({"passkeys": [{"id": "pk1", "name": "Laptop", "createdAt": "2026-11-01T10:00:00Z",
+                "synced": true, "encryption": false}]}),
+        );
+        server.route_fn("PATCH", "/api/v1/auth/passkeys/pk1", |r| {
+            Reply::json(
+                200,
+                json!({"id": "pk1", "name": r.json()["name"], "createdAt": "2026-11-01T10:00:00Z"}),
+            )
+        });
+        server.route_reply("DELETE", "/api/v1/auth/passkeys/pk1", Reply::empty());
+        server.route_reply(
+            "DELETE",
+            "/api/v1/auth/passkeys/gone",
+            Reply::problem(404, "not found"),
+        );
+        let api = server.api();
+        let list = rt.block_on(api.passkeys()).unwrap();
+        assert_eq!(list.passkeys[0].name, "Laptop");
+        assert!(list.passkeys[0].last_used_at.is_none());
+        let long = format!("  {}  ", "x".repeat(70));
+        let renamed = rt.block_on(api.rename_passkey("pk1", &long)).unwrap();
+        assert_eq!(renamed.name, "x".repeat(super::PASSKEY_NAME_LIMIT));
+        assert!(rt.block_on(api.remove_passkey("pk1")).unwrap());
+        assert!(!rt.block_on(api.remove_passkey("gone")).unwrap());
     }
 }

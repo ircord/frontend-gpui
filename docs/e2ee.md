@@ -176,6 +176,10 @@ Encryption here, on a device that holds the identity key, lists every
 passkey of the account (`GET /api/v1/auth/passkeys`) with a switch: on when
 it has a wrap (`GET /api/v1/e2ee/passkey-wraps`); turning it off removes the
 wrap (`DELETE /api/v1/e2ee/passkey-wraps/{id}`).
+Removing the passkey itself (Settings → Account, here or in the web
+client) removes its wrap with it on the server; the app lets the wrap go
+first, as turning it off does, so that removal is not reported as the
+passkeys vanishing.
 
 ### Turning a passkey on here
 

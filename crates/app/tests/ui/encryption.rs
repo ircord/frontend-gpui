@@ -1269,6 +1269,61 @@ fn this_device_turns_a_passkey_on_through_the_browser(cx: &mut TestAppContext) {
     assert!(backend.wrap("me", "pk1").is_none());
 }
 
+#[gpui_kit::test]
+fn removing_a_passkey_in_account_takes_its_encryption_with_it(cx: &mut TestAppContext) {
+    let backend = E2eeBackend::new();
+    let shared = backend.clone();
+    let f = open_with(cx, true, move |server| {
+        shared.serve(server, "me", "d-bob", "m-bob", "bob");
+        server.snapshot(&e2ee_snapshot("me", "d-bob", "m-bob", "bob"));
+        server.route(
+            "GET",
+            "/api/v1/auth/registration",
+            200,
+            serde_json::json!({"registrationEnabled": true, "passkeys": true}),
+        );
+    });
+    backend.add_passkey("me", "pk1", "YubiKey", b"yubikey");
+    backend.put_wrap("me", "pk1", b"sealed");
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("encryption-passkeys"), cx));
+    wait(cx, "the passkey that adds devices", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.device == DeviceState::Ready { approver: true }
+                && w.e2ee.passkeys.as_ref().is_some_and(|p| p.len() == 1)
+        })
+    });
+    cx.update(|cx| ircord_app::settings::open(&session, Some("passkeys"), cx));
+    for _ in 0..200 {
+        draw(&f, cx);
+        if present(&f, cx, "passkey-pk1-details") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        label(&f, cx, "passkey-pk1-details"),
+        "Added 29 November 2026 · not used yet · syncs between devices · adds devices to encrypted chats"
+    );
+    click(&f, cx, "remove-passkey-pk1");
+    assert!(present(&f, cx, "dialog"), "asks first");
+    click(&f, cx, "ok");
+    wait(cx, "the passkey and its wrap gone", |cx| {
+        f.session.read(cx).client().is_some_and(|c| {
+            let w = c.read();
+            w.e2ee.passkeys.as_ref().is_some_and(|p| p.is_empty())
+                && w.e2ee
+                    .account_passkeys
+                    .as_ref()
+                    .is_some_and(|p| p.is_empty())
+        })
+    });
+    assert!(backend.wrap("me", "pk1").is_none());
+    // Removed on purpose here: no notice that the passkeys vanished.
+    assert!(!app(&f, cx, |w| w.e2ee.passkeys_vanished));
+}
+
 fn this_device(f: &Fixture, cx: &mut TestAppContext) -> DeviceState {
     cx.update(|cx| {
         f.session

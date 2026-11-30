@@ -505,6 +505,8 @@ impl E2eeBackend {
         route("GET", "/api/v1/e2ee/record", get_record);
         route("PUT", "/api/v1/e2ee/record", put_record);
         route("GET", "/api/v1/auth/passkeys", list_passkeys);
+        route("PATCH", "/api/v1/auth/passkeys/*", rename_passkey);
+        route("DELETE", "/api/v1/auth/passkeys/*", remove_passkey);
         route("GET", "/api/v1/e2ee/chats", list_chats);
         route("POST", "/api/v1/e2ee/chats", create_chat);
         route("POST", "/api/v1/e2ee/chats/*/join", join_chat);
@@ -1481,6 +1483,40 @@ fn list_passkeys(s: &mut State, me: &str, _: &Recorded) -> Reply {
         })
         .collect();
     ok(json!({"passkeys": passkeys}))
+}
+
+fn rename_passkey(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let id = segment(r, 4);
+    let name = r.json()["name"].as_str().unwrap_or_default().to_string();
+    let Some(passkey) = s
+        .passkeys
+        .get_mut(me)
+        .and_then(|p| p.iter_mut().find(|(p, _, _)| *p == id))
+    else {
+        return not_found();
+    };
+    passkey.1 = name.clone();
+    let encryption = s.wraps.contains_key(&(me.to_string(), id.clone()));
+    ok(
+        json!({"id": id, "name": name, "createdAt": "2026-11-29T10:00:00Z", "synced": true,
+        "encryption": encryption}),
+    )
+}
+
+/// The passkey can no longer sign in, and its wrap goes with it (the same
+/// row on the real backend).
+fn remove_passkey(s: &mut State, me: &str, r: &Recorded) -> Reply {
+    let id = segment(r, 4);
+    let Some(list) = s.passkeys.get_mut(me) else {
+        return not_found();
+    };
+    let before = list.len();
+    list.retain(|(p, _, _)| *p != id);
+    if list.len() == before {
+        return not_found();
+    }
+    s.wraps.remove(&(me.to_string(), id));
+    Reply::empty()
 }
 
 /// Tell `account`'s clients that their encryption state changed.

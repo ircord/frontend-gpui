@@ -435,3 +435,200 @@ fn log_out_in_the_section_list_asks_first(cx: &mut TestAppContext) {
         matches!(f.session.read(cx).phase, Phase::SignIn { .. })
     });
 }
+
+/// The server's passkeys for the Account page: a list the routes change.
+fn serve_passkeys(
+    f: &Fixture,
+    on: bool,
+) -> std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> {
+    use std::sync::{Arc, Mutex};
+    f.server.route(
+        "GET",
+        "/api/v1/auth/registration",
+        200,
+        json!({"registrationEnabled": true, "passkeys": on}),
+    );
+    let list = Arc::new(Mutex::new(vec![
+        json!({"id": "pk1", "name": "Laptop", "createdAt": "2026-11-01T10:00:00Z",
+            "lastUsedAt": "2026-11-20T10:00:00Z", "synced": true, "encryption": false}),
+        json!({"id": "pk2", "name": "YubiKey", "createdAt": "2026-11-02T10:00:00Z",
+            "synced": false, "encryption": false}),
+    ]));
+    let read = list.clone();
+    f.server.route_fn("GET", "/api/v1/auth/passkeys", move |_| {
+        Reply::json(200, json!({"passkeys": *read.lock().unwrap()}))
+    });
+    let renamed = list.clone();
+    f.server
+        .route_fn("PATCH", "/api/v1/auth/passkeys/*", move |r| {
+            let id = r.path.rsplit('/').next().unwrap_or_default().to_string();
+            let mut list = renamed.lock().unwrap();
+            match list.iter_mut().find(|p| p["id"] == id.as_str()) {
+                Some(p) => {
+                    p["name"] = r.json()["name"].clone();
+                    Reply::json(200, p.clone())
+                }
+                None => Reply::problem(404, "not found"),
+            }
+        });
+    let removed = list.clone();
+    f.server
+        .route_fn("DELETE", "/api/v1/auth/passkeys/*", move |r| {
+            let id = r.path.rsplit('/').next().unwrap_or_default().to_string();
+            removed.lock().unwrap().retain(|p| p["id"] != id.as_str());
+            Reply::empty()
+        });
+    list
+}
+
+/// Whether a dialog is open.
+fn asks(f: &Fixture, cx: &mut TestAppContext) -> bool {
+    present(f, cx, "dialog")
+}
+
+fn present(f: &Fixture, cx: &mut TestAppContext, id: &'static str) -> bool {
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
+}
+
+fn click(f: &Fixture, cx: &mut TestAppContext, id: &'static str) {
+    shows(f, cx, id);
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn passkeys_are_listed_renamed_removed_and_added_in_the_browser(cx: &mut TestAppContext) {
+    let f = signed_in(cx);
+    let list = serve_passkeys(&f, true);
+    open_settings(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| ircord_app::settings::open(&session, Some("passkeys"), cx));
+    shows(&f, cx, "passkey-list");
+    shows_label(&f, cx, "passkey-pk1", "Laptop");
+    assert_eq!(
+        label(&f, cx, "passkey-pk1-details").as_deref(),
+        Some("Added 1 November 2026 · last used 20 November 2026 · syncs between devices")
+    );
+    assert_eq!(
+        label(&f, cx, "passkey-pk2-details").as_deref(),
+        Some("Added 2 November 2026 · not used yet")
+    );
+    // Between the password and the session rows, as on the web.
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y("setting-password") < y("setting-passkeys"));
+        assert!(y("setting-passkeys") < y("setting-log-out"));
+        let problems = crate::audit::audit("account with passkeys", window, cx);
+        assert!(problems.is_empty(), "{problems:#?}");
+    })
+    .unwrap();
+
+    // Rename: the name is trimmed before it is sent.
+    click(&f, cx, "rename-passkey-pk1");
+    cx.update_window(f.window, |_, window, cx| {
+        window.click("prompt-input", cx);
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.input("  Work laptop ", cx);
+        window.render_frame(cx);
+        window.click("ok", cx);
+    })
+    .unwrap();
+    let sent = f
+        .server
+        .wait_for("PATCH", "/api/v1/auth/passkeys/pk1", WAIT);
+    assert_eq!(sent.json(), json!({"name": "Work laptop"}));
+    shows_label(
+        &f,
+        cx,
+        "passkeys-notice",
+        "Passkey renamed to “Work laptop”.",
+    );
+    shows_label(&f, cx, "passkey-pk1", "Work laptop");
+
+    // Remove one, after asking (the warning's words are a unit test of
+    // `passkey_remove_body`).
+    assert!(!present(&f, cx, "passkeys-add-second"));
+    click(&f, cx, "remove-passkey-pk2");
+    assert!(asks(&f, cx));
+    click(&f, cx, "ok");
+    f.server
+        .wait_for("DELETE", "/api/v1/auth/passkeys/pk2", WAIT);
+    shows_label(&f, cx, "passkeys-notice", "Passkey “YubiKey” removed.");
+    let window = f.window;
+    wait(cx, "the list without it", move |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("passkey-pk2").is_none()
+            })
+            .unwrap_or(false)
+    });
+    // One left: the web's hint to add a second.
+    shows(&f, cx, "passkeys-add-second");
+    click(&f, cx, "remove-passkey-pk1");
+    assert!(asks(&f, cx));
+    click(&f, cx, "ok");
+    f.server
+        .wait_for("DELETE", "/api/v1/auth/passkeys/pk1", WAIT);
+    shows_label(&f, cx, "passkeys-status", "No passkeys yet.");
+
+    // Adding happens in the web client: the browser opens the server, and
+    // the list is read again when the window is active again.
+    click(&f, cx, "add-passkey");
+    let opened = cx.opened_url().expect("the browser opened");
+    assert_eq!(opened, f.server.address().join("/").to_string());
+    shows(&f, cx, "passkeys-notice");
+    assert!(
+        label(&f, cx, "passkeys-notice")
+            .unwrap()
+            .contains("Settings → Account → Passkeys")
+    );
+    // The app goes to the background while the browser is in front.
+    cx.update_window(f.window, |_, window, _| window.activate_window())
+        .unwrap();
+    gpui_kit::VisualTestContext::from_window(f.window, cx).deactivate_window();
+    cx.run_until_parked();
+    list.lock().unwrap().push(
+        json!({"id": "pk3", "name": "Phone", "createdAt": "2026-11-30T10:00:00Z",
+            "synced": true, "encryption": false}),
+    );
+    let reads = f.server.requests_to("GET", "/api/v1/auth/passkeys").len();
+    cx.update_window(f.window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    f.server
+        .wait_for_nth("GET", "/api/v1/auth/passkeys", reads + 1, WAIT);
+    shows_label(&f, cx, "passkey-pk3", "Phone");
+}
+
+#[gpui_kit::test]
+fn passkeys_say_when_the_server_has_them_off(cx: &mut TestAppContext) {
+    let f = signed_in(cx);
+    serve_passkeys(&f, false);
+    open_settings(&f, cx);
+    shows_label(
+        &f,
+        cx,
+        "passkeys-status",
+        "This server has passkeys turned off.",
+    );
+    assert!(
+        f.server
+            .requests_to("GET", "/api/v1/auth/passkeys")
+            .is_empty()
+    );
+    cx.update_window(f.window, |_, window, _| {
+        assert!(window.try_find("add-passkey").is_none());
+    })
+    .unwrap();
+}
