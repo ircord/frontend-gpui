@@ -90,8 +90,6 @@ pub struct ComposerView {
     pub input: Entity<TextareaState>,
     /// The highlighted suggestion.
     selected: usize,
-    /// The highlight was moved by hand, so Enter takes it instead of sending.
-    picked: bool,
     /// The text and caret when Escape hid the suggestions; they stay hidden
     /// until either changes.
     dismissed: Option<(String, usize)>,
@@ -131,7 +129,6 @@ impl ComposerView {
                         this.convert_typed(window, cx);
                         state.update(cx, tokenize);
                         this.selected = 0;
-                        this.picked = false;
                         this.tab = None;
                         this.scroll.scroll_to_item(0);
                         let has_text = !state.read(cx).value().is_empty();
@@ -162,7 +159,6 @@ impl ComposerView {
             session,
             input,
             selected: 0,
-            picked: false,
             dismissed: None,
             tab: None,
             emoticon: None,
@@ -301,7 +297,6 @@ impl ComposerView {
         self.set_text_at(&next, caret, window, cx);
         self.input.update(cx, |s, cx| s.focus(window, cx));
         self.selected = 0;
-        self.picked = false;
     }
 
     /// Wrap the selection (or nothing, at the caret) in `marker`, keeping it selected.
@@ -381,24 +376,16 @@ impl ComposerView {
                 "up" | "down" if plain => {
                     let step = if key.key == "down" { 1 } else { count - 1 };
                     self.selected = (selected + step) % count;
-                    self.picked = true;
                     self.scroll.scroll_to_item(self.selected);
                     cx.stop_propagation();
                     cx.notify();
                 }
-                "tab" if plain => {
+                // Enter takes the suggestion even when it is typed out in
+                // full, so `@bob` becomes `@bob ` and the message goes on;
+                // Enter sends only once the list is gone.
+                "tab" | "enter" if plain => {
                     self.apply(&suggestions[selected], window, cx);
                     cx.stop_propagation();
-                }
-                "enter" if plain => {
-                    // A suggestion typed out in full: Enter sends it, unless picked.
-                    let s = &suggestions[selected];
-                    let text = self.text(cx);
-                    let typed = text.get(s.replace.clone()).unwrap_or_default();
-                    if self.picked || typed != s.insert.trim_end() {
-                        self.apply(s, window, cx);
-                        cx.stop_propagation();
-                    }
                 }
                 "escape" if plain => {
                     self.dismissed = Some((self.text(cx), self.caret(cx)));

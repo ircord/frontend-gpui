@@ -168,6 +168,32 @@ fn people_and_channels_complete_with_the_sigil(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn enter_takes_a_nick_typed_out_in_full_instead_of_sending(cx: &mut TestAppContext) {
+    let f = open(cx, snapshot(), |_| {});
+    type_in(&f, cx, "@bob");
+    assert!(shows(&f, cx, "suggestion-person-bob"));
+    press(&f, cx, "enter");
+    assert_eq!(text(&f, cx), "@bob ");
+    assert!(!shows(&f, cx, "composer-suggestions"));
+    let pending = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let session = f.session.read(cx);
+            let client = session.client().unwrap();
+            let w = client.read();
+            w.pending_in("c-general")
+                .iter()
+                .map(|p| p.text.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert!(pending(cx).is_empty(), "nothing is sent yet");
+    type_in(&f, cx, "hello");
+    press(&f, cx, "enter");
+    assert_eq!(pending(cx), ["@bob hello"]);
+    assert_eq!(text(&f, cx), "");
+}
+
+#[gpui_kit::test]
 fn tab_completes_a_nick_and_adds_the_at(cx: &mut TestAppContext) {
     let f = open(cx, snapshot(), |_| {});
     type_in(&f, cx, "ev");
@@ -261,7 +287,10 @@ fn view_commands_go_to_the_view_that_handles_them(cx: &mut TestAppContext) {
     assert_eq!(*seen.borrow(), [("n1".to_string(), "rust".to_string())]);
     assert_eq!(text(&f, cx), "");
     // Nobody handles /banlist yet: it is not available, and the box clears.
+    // The first Enter takes the suggestion, the second sends.
     type_in(&f, cx, "/banlist");
+    press(&f, cx, "enter");
+    assert_eq!(text(&f, cx), "/banlist ");
     press(&f, cx, "enter");
     assert_eq!(text(&f, cx), "");
 }
@@ -287,6 +316,9 @@ fn ignore_edits_the_ignore_list_read_at_start(cx: &mut TestAppContext) {
         w.documents.notification_settings.is_loaded()
     });
     type_in(&f, cx, "/ignore bob");
+    // The first Enter takes `bob` from the list, the second sends.
+    press(&f, cx, "enter");
+    assert_eq!(text(&f, cx), "/ignore bob ");
     press(&f, cx, "enter");
     assert_eq!(text(&f, cx), "");
     let put = f
