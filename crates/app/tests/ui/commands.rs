@@ -194,6 +194,26 @@ fn enter_takes_a_nick_typed_out_in_full_instead_of_sending(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn escape_then_enter_sends_a_nick_typed_in_full(cx: &mut TestAppContext) {
+    let f = open(cx, snapshot(), |_| {});
+    type_in(&f, cx, "@bob");
+    assert!(shows(&f, cx, "suggestion-person-bob"));
+    press(&f, cx, "escape");
+    assert!(!shows(&f, cx, "composer-suggestions"));
+    press(&f, cx, "enter");
+    assert_eq!(text(&f, cx), "");
+    let pending: Vec<String> = cx.update(|cx| {
+        let session = f.session.read(cx);
+        let w = session.client().unwrap().read();
+        w.pending_in("c-general")
+            .iter()
+            .map(|p| p.text.clone())
+            .collect()
+    });
+    assert_eq!(pending, ["@bob"]);
+}
+
+#[gpui_kit::test]
 fn tab_completes_a_nick_and_adds_the_at(cx: &mut TestAppContext) {
     let f = open(cx, snapshot(), |_| {});
     type_in(&f, cx, "ev");

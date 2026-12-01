@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Enter in the message box now takes the highlighted suggestion even when you have typed it out in full, so `@nickname` becomes `@nickname ` and you can go on writing instead of sending just the name. Enter sends once no suggestions are showing.
+- Enter in the message box now takes the highlighted suggestion even when you have typed it out in full, so `@nickname` comes back with a space after it and you can go on writing instead of sending just the name. A `/command` or `#channel` typed out in full now takes Enter twice as well, as in the web client: the first takes it, the second sends. Enter sends once no suggestions are showing.
 
 ## v0.14.0 — 2026-11-30
 
