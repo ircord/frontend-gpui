@@ -430,7 +430,9 @@ pub struct Suggestion {
     pub detail: Option<SharedString>,
     /// The byte range of the composer text to replace…
     pub replace: Range<usize>,
-    /// …and what to put there.
+    /// …and what to put there. It must end the token (a trailing space, or
+    /// the whole `:name:`): Tab and Enter take while the list shows, so an
+    /// `insert` that leaves it open would reopen the list.
     pub insert: String,
     /// The list's heading ("Commands"), read from its first suggestion.
     pub heading: Option<SharedString>,
