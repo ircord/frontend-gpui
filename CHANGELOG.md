@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.15.0 — 2026-12-02
+
 ### New
 
 - Settings has a Bots section. Add a bot with its password, then change its profile, picture and password from your own account, or hand it over to someone else. A bot's profile card shows who manages it, and server owners can assign a bot's owner in Administration. It needs a server updated for it, and confirming with a passkey needs a web client updated for it too.
