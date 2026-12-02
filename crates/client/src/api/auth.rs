@@ -23,7 +23,7 @@ pub enum Proof<'a> {
 
 impl Proof<'_> {
     /// The password and the confirmation, one of them set.
-    fn split(self) -> (Option<String>, Option<String>) {
+    pub(crate) fn split(self) -> (Option<String>, Option<String>) {
         match self {
             Proof::Password(p) => (Some(p.to_string()), None),
             Proof::Passkey(c) => (None, Some(c.to_string())),

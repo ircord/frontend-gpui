@@ -92,6 +92,20 @@ fn action(event: &c::OwnerEvent) -> String {
         "file-delete" => t!("admin-audit-deleted-file"),
         "bot-mark" => t!("admin-audit-marked-bot"),
         "bot-unmark" => t!("admin-audit-unmarked-bot"),
+        "bot-handover" => match event.outcome.as_str() {
+            "offered" => t!("admin-audit-bot-offered"),
+            "cancelled" => t!("admin-audit-bot-offer-cancelled"),
+            "declined" => t!("admin-audit-bot-offer-declined"),
+            "accepted" => t!("admin-audit-bot-accepted"),
+            _ => t!("admin-audit-bot-handed-over"),
+        },
+        "bot-password" if event.outcome == "pending" => t!("admin-audit-bot-password-started"),
+        "bot-password" => t!("admin-audit-bot-password"),
+        "bot-link" => t!("admin-audit-bot-linked"),
+        "bot-assign" => t!("admin-audit-bot-assigned"),
+        "bot-unlink" => t!("admin-audit-bot-unlinked"),
+        "bot-profile" => t!("admin-audit-bot-profile"),
+        "bot-delete" => t!("admin-audit-bot-deleted"),
         "channel-guide-save" => t!("admin-audit-saved-guide"),
         "channel-guide-decline" => t!("admin-audit-declined-listing"),
         "emoji-management" => t!("admin-audit-emoji-management"),
@@ -109,7 +123,7 @@ fn action(event: &c::OwnerEvent) -> String {
 }
 
 /// "alice bob made an owner", or "alice tried: bob made an owner (refused)".
-pub(super) fn audit_line(event: &c::OwnerEvent) -> String {
+pub(crate) fn audit_line(event: &c::OwnerEvent) -> String {
     let what = action(event);
     // The mode an encryption change set is part of its action.
     let target = if event.action == "encryption-mode" {

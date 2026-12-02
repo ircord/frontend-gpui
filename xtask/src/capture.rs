@@ -25,6 +25,8 @@
 //! Start encrypted chat on someone in the channel; `CAPTURE_ONLY=admin-locked`
 //! runs the backend with `IRCORD_E2EE` set and captures the section read-only.
 //! `CAPTURE_ONLY=passkeys` captures Settings → Account → Passkeys.
+//! `CAPTURE_ONLY=bots` adds a bot to the account over HTTP and captures Settings → Bots
+//! (the backend needs a home network, so it runs as for `e2ee`).
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
 //! high score table and its credits (point `IRCORD_BACKEND` at a backend with the table).
 //! `CAPTURE_ONLY=appimage` runs `dist/IRCord-GPUI-Linux-x64.AppImage` (from
@@ -70,7 +72,7 @@ COOKIE=$(curl -fsS -D - -o /dev/null -H "Origin: $SERVER" -H 'Content-Type: appl
 [ -n "$COOKIE" ] || { echo "signup set no session"; exit 1; }
 # With encryption on, the account has the home network already.
 NETWORK=yes
-case "${CAPTURE_ONLY:-}" in e2ee|e2ee-group|admin-locked) NETWORK= ;; esac
+case "${CAPTURE_ONLY:-}" in e2ee|e2ee-group|admin-locked|bots) NETWORK= ;; esac
 [ -z "$NETWORK" ] || curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
   -d "{\"name\":\"Test\",\"host\":\"$IRC_HOST\",\"port\":6667,\"tls\":false,\"nick\":\"$USER_NAME\",\"autoJoin\":[\"#capture\"]}" \
   "$SERVER/api/v1/networks"
@@ -291,6 +293,30 @@ if [ "${CAPTURE_ONLY:-}" = passkeys ]; then
   sleep 3
   shot passkeys-1-account
   stop_app passkeys
+  exit 0
+fi
+
+# `CAPTURE_ONLY=bots`: Settings → Bots, reached through the settings search,
+# with one bot (a second account, shown by its password) already managed.
+if [ "${CAPTURE_ONLY:-}" = bots ]; then
+  BOT_NAME="capturebot$(date +%s)"
+  curl -fsS -o /dev/null -H "Origin: $SERVER" -H 'Content-Type: application/json' \
+    -d "{\"username\":\"$BOT_NAME\",\"password\":\"$PASSWORD\"}" "$SERVER/api/v1/auth/signup"
+  curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d "{\"username\":\"$BOT_NAME\",\"password\":\"$PASSWORD\"}" "$SERVER/api/v1/bots" \
+    || echo "note: this backend refused to link a bot"
+  xdotool windowfocus --sync "$WIN"
+  # Skip the profile set-up that a new account on the home network is offered.
+  xdotool mousemove --window "$WIN" 670 620 click 1
+  sleep 1
+  xdotool key ctrl+comma
+  sleep 1
+  xdotool key Tab
+  xdotool type --delay 30 "bots"
+  xdotool key Return
+  sleep 3
+  shot bots-1-settings
+  stop_app bots
   exit 0
 fi
 
@@ -726,7 +752,7 @@ pub fn run(root: &Path) -> Result<()> {
         format!("root:x:0:0::/root:/bin/sh\nircord:x:{uid}:{gid}::/tmp:/bin/sh\n"),
     )?;
     let e2ee = std::env::var("CAPTURE_ONLY")
-        .is_ok_and(|o| o == "e2ee" || o == "e2ee-group" || o == "admin-locked");
+        .is_ok_and(|o| o == "e2ee" || o == "e2ee-group" || o == "admin-locked" || o == "bots");
     let backend = Backend::start_with(root, e2ee)?;
     let mut extra = backend.network_args();
     extra.extend([

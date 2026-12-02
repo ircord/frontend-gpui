@@ -876,7 +876,17 @@ pub fn open(ctx: &MemberCtx, window: &mut Window, cx: &mut App) {
     let Some(network) = network_of(ctx, cx) else {
         return;
     };
-    let (session, member) = (ctx.session.clone(), ctx.member.clone());
+    open_on(ctx.session.clone(), ctx.member.clone(), network, window, cx);
+}
+
+/// Open the profile card for a member of `network`.
+fn open_on(
+    session: Entity<Session>,
+    member: String,
+    network: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let card = cx.new(|cx| ProfileCard::new(session, member, network, cx));
     let title = card.read(cx).title(cx);
     ui::dialog::open(window, cx, title, move |dialog, _, _| {
@@ -1427,6 +1437,65 @@ impl Render for ProfileCard {
                 details,
                 &theme,
             ));
+        }
+
+        // Who manages a bot: a link to their card.
+        if let Some(manager) = found.and_then(|d| d.managed_by.clone()) {
+            let value: AnyElement = match manager.member.clone() {
+                Some(owner) => {
+                    let name = people::name(&owner).to_string();
+                    let (session, network) = (self.session.clone(), self.network.clone());
+                    div()
+                        .id("profile-managed-by")
+                        .test_support()
+                        .role(Role::Link)
+                        .reachable(&theme)
+                        .aria_label(t!("people-profile-managed-by-open", name = &name))
+                        .text_sm()
+                        .text_color(theme.link)
+                        .cursor_pointer()
+                        .child(name)
+                        .on_click(move |_, window, cx| {
+                            // The owner may be nobody the workspace has met yet.
+                            if let Some(client) = session.read(cx).client().cloned() {
+                                client.change(|w| people::adopt_member(w, owner.clone()));
+                            }
+                            ui::dialog::close(window, cx);
+                            open_on(
+                                session.clone(),
+                                owner.id.clone(),
+                                network.clone(),
+                                window,
+                                cx,
+                            );
+                        })
+                        .into_any_element()
+                }
+                None => div()
+                    .id("profile-managed-by")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(format!("@{}", manager.username))
+                    .text_sm()
+                    .text_color(theme.text)
+                    .child(format!("@{}", manager.username))
+                    .into_any_element(),
+            };
+            card = card.child(
+                div()
+                    .id("profile-managed-by-row")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted)
+                            .child(t!("people-profile-managed-by")),
+                    )
+                    .child(value),
+            );
         }
 
         // What the server says.

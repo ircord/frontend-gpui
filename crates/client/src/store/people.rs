@@ -175,6 +175,18 @@ pub fn put_member(w: &mut Workspace, member: Member) -> Changes {
     }
 }
 
+/// Put a member the server named (a bot's owner) into the workspace, unless it is known already.
+pub fn adopt_member(w: &mut Workspace, member: Member) -> Changes {
+    if member.id == w.user.id || member.id == SELF_ID || w.members.contains_key(&member.id) {
+        return Changes::default();
+    }
+    w.members.insert(member.id.clone(), member);
+    Changes {
+        members: true,
+        ..Changes::topic(TOPIC)
+    }
+}
+
 // ---- Who is who ----
 
 /// You on a network: your profile there, else the account's member.
@@ -803,6 +815,26 @@ mod tests {
             .with_conversation(|c| c.member_ids = vec!["m-eve".into()])
             .direct("d-eve", "m-eve")
             .workspace()
+    }
+
+    #[test]
+    fn a_named_member_is_adopted_once_and_never_replaces_one() {
+        let mut w = workspace();
+        let zed = member("m-zed", "zed");
+        let changes = adopt_member(&mut w, zed.clone());
+        assert!(changes.members);
+        assert_eq!(w.members["m-zed"].nick, "zed");
+
+        let mut renamed = zed;
+        renamed.nick = "other".into();
+        assert_eq!(adopt_member(&mut w, renamed), Changes::default());
+        assert_eq!(
+            w.members["m-zed"].nick, "zed",
+            "a known member is left alone"
+        );
+
+        let mine = w.user.clone();
+        assert_eq!(adopt_member(&mut w, mine), Changes::default());
     }
 
     #[test]

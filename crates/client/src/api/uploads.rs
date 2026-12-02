@@ -317,6 +317,21 @@ impl Api {
         progress: &Progress,
         stall: Duration,
     ) -> Result<c::Upload, UploadError> {
+        let mut query = vec![("networkId", network)];
+        query.extend(purpose.marker().map(|m| ("use", m)));
+        self.upload_to("/api/v1/uploads", &query, file, progress, stall)
+            .await
+    }
+
+    /// `POST path?query` with `file` as multipart form data. See [`Api::upload_file`].
+    pub(crate) async fn upload_to(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        file: &FileData,
+        progress: &Progress,
+        stall: Duration,
+    ) -> Result<c::Upload, UploadError> {
         progress.reset();
         let boundary = format!("ircord-{}", crate::client::random_id());
         let head = format!(
@@ -346,11 +361,9 @@ impl Api {
             })
         };
 
-        let mut query = vec![("networkId", network)];
-        query.extend(purpose.marker().map(|m| ("use", m)));
         let request = self
-            .request(Method::POST, "/api/v1/uploads")
-            .query(&query)
+            .request(Method::POST, path)
+            .query(query)
             .header(
                 header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),

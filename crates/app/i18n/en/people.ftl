@@ -136,3 +136,7 @@ people-status-save = Save
 people-status-error-controls = Remove control characters from the status.
 people-status-error-text = The status is longer than 200 bytes.
 people-status-error-emoji = The emoji is longer than 64 bytes.
+
+# A bot's card names who manages it
+people-profile-managed-by = Managed by
+people-profile-managed-by-open = Open the profile of { $name }, who manages this bot

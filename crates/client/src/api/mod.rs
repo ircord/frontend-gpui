@@ -22,6 +22,7 @@ pub mod admin;
 mod app_data;
 pub mod auth;
 mod backdrop;
+mod bots;
 pub mod channels;
 mod conversations;
 mod devices;

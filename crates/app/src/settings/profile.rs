@@ -23,7 +23,7 @@ use gpui_kit::*;
 use ircord_client::api::ApiError;
 use ircord_client::api::auth::{self, DefaultAvatar};
 use ircord_client::api::uploads::{self, FileData, Progress};
-use ircord_client::contract::{Member, ProfileUpdate};
+use ircord_client::contract::{BotAccount, Member, ProfileUpdate};
 use ircord_client::store::people;
 
 use super::{block, row};
@@ -697,9 +697,20 @@ impl Problem {
     }
 }
 
+/// Whose profile the editor shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Subject {
+    /// Your own profile, on the chosen server.
+    Own,
+    /// A bot you manage: its account ID and its connection to the associated server.
+    Bot { id: String, network: String },
+}
+
 pub struct ProfileView {
     session: Entity<Session>,
     ctx: Option<SettingsCtx>,
+    /// Whose profile the editor shows.
+    subject: Subject,
     /// The server whose profile shows; `None` edits the account's own.
     network: Option<String>,
     /// What is saved, once read.
@@ -723,7 +734,16 @@ pub struct ProfileView {
 }
 
 impl ProfileView {
-    fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn build(
+        session: Entity<Session>,
+        subject: Subject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let network = match &subject {
+            Subject::Bot { network, .. } => Some(network.clone()),
+            Subject::Own => None,
+        };
         let mut subscriptions = Vec::new();
         let mut inputs = Vec::new();
         for field in Field::ALL {
@@ -748,20 +768,27 @@ impl ProfileView {
         subscriptions.push(cx.subscribe_in(
             &session,
             window,
-            |this: &mut Self, _, event: &SessionEvent, window, cx| match event {
-                SessionEvent::Changed(changes) if changes.members || changes.reset => {
-                    if !this.dirty(cx) && !this.saving {
-                        this.reload(window, cx);
-                    }
+            |this: &mut Self, _, event: &SessionEvent, window, cx| {
+                // A bot's editor is not refreshed from the workspace and never picks a network.
+                if this.subject != Subject::Own {
+                    return;
                 }
-                SessionEvent::Phase => this.pick_network(None, window, cx),
-                _ => {}
+                match event {
+                    SessionEvent::Changed(changes) if changes.members || changes.reset => {
+                        if !this.dirty(cx) && !this.saving {
+                            this.reload(window, cx);
+                        }
+                    }
+                    SessionEvent::Phase => this.pick_network(None, window, cx),
+                    _ => {}
+                }
             },
         ));
-        let mut view = Self {
+        Self {
             session,
             ctx: None,
-            network: None,
+            subject,
+            network,
             saved: None,
             loading: false,
             load_error: None,
@@ -779,9 +806,84 @@ impl ProfileView {
             problem: None,
             done: false,
             _subscriptions: subscriptions,
-        };
+        }
+    }
+
+    fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::build(session, Subject::Own, window, cx);
         view.pick_network(None, window, cx);
         view
+    }
+
+    /// The editor for a bot the signed-in account manages.
+    pub(super) fn for_bot(
+        session: Entity<Session>,
+        bot: &BotAccount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subject = Subject::Bot {
+            id: bot.id.clone(),
+            network: bot.network_id.clone().unwrap_or_default(),
+        };
+        let mut view = Self::build(session, subject, window, cx);
+        if let Some(profile) = bot.profile.clone() {
+            view.fill(profile, window, cx);
+        }
+        view.load_bot(window, cx);
+        view
+    }
+
+    /// The settings page the editor is drawn in.
+    pub(super) fn show_in(&mut self, ctx: &SettingsCtx) {
+        self.ctx = Some(ctx.clone());
+    }
+
+    /// Read the bot's profile from the server, which knows it fresher than the list did.
+    fn load_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Subject::Bot { id, .. } = self.subject.clone() else {
+            return;
+        };
+        let Some(client) = self.session.read(cx).client().cloned() else {
+            return;
+        };
+        self.load_error = None;
+        self.loading = self.saved.is_none();
+        let subject = self.subject.clone();
+        let task = client.handle().request({
+            let id = id.clone();
+            move |api| async move { api.bot_profile(&id).await }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await.map_err(|e| e.to_string());
+            this.update_in(cx, |this, window, cx| {
+                if this.subject != subject {
+                    return;
+                }
+                this.loading = false;
+                match result {
+                    // Not auth::profile_saved: the bot is not you.
+                    Ok(Ok(member)) => {
+                        if !this.dirty(cx) {
+                            this.fill(member, window, cx);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if this.saved.is_none() {
+                            this.load_error = Some(error_text(&e));
+                        }
+                    }
+                    Err(e) => {
+                        if this.saved.is_none() {
+                            this.load_error = Some(e);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn input(&self, field: Field) -> &Entity<InputState> {
@@ -865,6 +967,9 @@ impl ProfileView {
 
     /// Read the saved profile again from the workspace.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.subject != Subject::Own {
+            return;
+        }
         let member = {
             let session = self.session.read(cx);
             let Some(client) = session.client() else {
@@ -1038,10 +1143,12 @@ impl ProfileView {
         cx.notify();
         let network = self.network.clone();
         let target = network.clone();
+        let subject = self.subject.clone();
         let task = client.handle().request(move |api| async move {
-            match target {
-                Some(n) => api.update_network_profile(&n, &update).await,
-                None => api.update_profile(&update).await,
+            match (subject, target) {
+                (Subject::Bot { id, .. }, _) => api.update_bot_profile(&id, &update).await,
+                (Subject::Own, Some(n)) => api.update_network_profile(&n, &update).await,
+                (Subject::Own, None) => api.update_profile(&update).await,
             }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1050,8 +1157,11 @@ impl ProfileView {
                 this.saving = false;
                 match result {
                     Ok(Ok(member)) => {
-                        client
-                            .change(|w| auth::profile_saved(w, network.as_deref(), member.clone()));
+                        if this.subject == Subject::Own {
+                            client.change(|w| {
+                                auth::profile_saved(w, network.as_deref(), member.clone())
+                            });
+                        }
                         if this.network == network {
                             this.fill(member, window, cx);
                             this.done = true;
@@ -1075,6 +1185,7 @@ impl ProfileView {
         let Some(client) = self.session.read(cx).client().cloned() else {
             return;
         };
+        let subject = self.subject.clone();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1119,15 +1230,29 @@ impl ProfileView {
                 })
                 .ok();
                 let task = client.handle().request(move |api| async move {
-                    api.upload_file(
-                        &network,
-                        uploads::UploadUse::Other,
-                        &file,
-                        &Progress::default(),
-                        uploads::STALL,
-                    )
-                    .await
-                    .map_err(|e| ApiError::Http {
+                    let sent = match subject {
+                        Subject::Bot { id, network } => {
+                            api.upload_bot_file(
+                                &id,
+                                &network,
+                                &file,
+                                &Progress::default(),
+                                uploads::STALL,
+                            )
+                            .await
+                        }
+                        Subject::Own => {
+                            api.upload_file(
+                                &network,
+                                uploads::UploadUse::Other,
+                                &file,
+                                &Progress::default(),
+                                uploads::STALL,
+                            )
+                            .await
+                        }
+                    };
+                    sent.map_err(|e| ApiError::Http {
                         status: 0,
                         detail: e.to_string(),
                     })
@@ -1183,7 +1308,7 @@ impl ProfileView {
 }
 
 /// A row of choices, each `{id}-{key}`; `picked` is selected.
-fn choices(
+pub(super) fn choices(
     id: &str,
     label: SharedString,
     options: Vec<(String, SharedString)>,
@@ -1255,7 +1380,7 @@ impl Render for ProfileView {
         let mut page = div().flex().flex_col().gap_3();
 
         // The server.
-        if networks.len() > 1 {
+        if networks.len() > 1 && self.subject == Subject::Own {
             let e = entity.clone();
             page = page.child(row(
                 &ctx,
@@ -1275,7 +1400,7 @@ impl Render for ProfileView {
                 ),
                 &theme,
             ));
-        } else if networks.is_empty() {
+        } else if networks.is_empty() && self.subject == Subject::Own {
             page = page.child(
                 div()
                     .text_sm()

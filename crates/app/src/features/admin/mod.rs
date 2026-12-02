@@ -1,11 +1,12 @@
 //! Administration (package AD1), after `AdministrationDialog.vue` in the web
 //! client: a page for IRCord server owners, not a settings section. It has
-//! six sections, each in its own file beside this one:
+//! seven sections, each in its own file beside this one:
 //!
 //! - Overview (`status.rs`): the backend's health, IRCord's totals, the IRC
 //!   server's, and recent Administration actions.
 //! - Database (`database.rs`): space, configuration and connection waits.
 //! - Users (`users.rs`): every account; add and remove owners.
+//! - Bots (`bots.rs`): every managed bot; assign, change or remove its owner.
 //! - Welcome (`welcome.rs`): the channel guide new members pick from, and
 //!   channel operators' requests to be listed in it.
 //! - Emoji (`emoji.rs`): who may manage the emoji catalog.
@@ -19,6 +20,7 @@
 //! does to anyone who stopped being an owner; the page then says so.
 //! Marking someone as a bot lives with the people menus (`profile.rs`).
 
+mod bots;
 mod database;
 mod emoji;
 mod encryption;
@@ -26,6 +28,8 @@ mod picker;
 mod status;
 mod users;
 mod welcome;
+
+pub(crate) use status::audit_line;
 
 use crate::menu_order;
 use crate::ui::focus::Reachable;
@@ -48,6 +52,7 @@ use crate::theme::{self, Theme};
 use crate::ui;
 use crate::ui::icon::IconName;
 
+pub use bots::BotsPanel;
 pub use database::DatabasePanel;
 pub use emoji::EmojiPanel;
 pub use encryption::EncryptionPanel;
@@ -275,16 +280,18 @@ pub enum Section {
     Status,
     Database,
     Users,
+    Bots,
     Welcome,
     Emoji,
     Encryption,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::Status,
         Section::Database,
         Section::Users,
+        Section::Bots,
         Section::Welcome,
         Section::Emoji,
         Section::Encryption,
@@ -295,6 +302,7 @@ impl Section {
             Section::Status => "status",
             Section::Database => "database",
             Section::Users => "users",
+            Section::Bots => "bots",
             Section::Welcome => "welcome",
             Section::Emoji => "emoji",
             Section::Encryption => "encryption",
@@ -306,6 +314,7 @@ impl Section {
             Section::Status => t!("admin-section-status"),
             Section::Database => t!("admin-section-database"),
             Section::Users => t!("admin-section-users"),
+            Section::Bots => t!("admin-section-bots"),
             Section::Welcome => t!("admin-section-welcome"),
             Section::Emoji => t!("admin-section-emoji"),
             Section::Encryption => t!("admin-section-encryption"),
@@ -334,6 +343,7 @@ pub struct AdminView {
     status: Option<Entity<StatusPanel>>,
     database: Option<Entity<DatabasePanel>>,
     users: Option<Entity<UsersPanel>>,
+    bots: Option<Entity<BotsPanel>>,
     welcome: Option<Entity<WelcomePanel>>,
     emoji: Option<Entity<EmojiPanel>>,
     encryption: Option<Entity<EncryptionPanel>>,
@@ -365,6 +375,7 @@ impl AdminView {
             status: None,
             database: None,
             users: None,
+            bots: None,
             welcome: None,
             emoji: None,
             encryption: None,
@@ -402,6 +413,11 @@ impl AdminView {
                     p.update(cx, |p, cx| p.load(false, cx));
                 }
             }
+            Section::Bots => {
+                if let Some(p) = &self.bots {
+                    p.update(cx, |p, cx| p.load(cx));
+                }
+            }
             Section::Welcome => {}
             Section::Emoji => {
                 if let Some(p) = &self.emoji {
@@ -431,6 +447,7 @@ impl AdminView {
             Section::Status => panel!(status, StatusPanel),
             Section::Database => panel!(database, DatabasePanel),
             Section::Users => panel!(users, UsersPanel),
+            Section::Bots => panel!(bots, BotsPanel),
             Section::Welcome => panel!(welcome, WelcomePanel),
             Section::Emoji => panel!(emoji, EmojiPanel),
             Section::Encryption => panel!(encryption, EncryptionPanel),

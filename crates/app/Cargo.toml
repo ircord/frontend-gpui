@@ -24,6 +24,8 @@ url.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 env_logger = "0.11"
 futures = "0.3"
+# The typed password and the passkey secret of Settings → Bots are wiped when dropped.
+zeroize = "1"
 gpui-kit = "=0.10.0"
 # Match gpui-kit's snapshot so Cargo enables hot-patching on the same GPUI.
 gpui-pre = { version = "=0.3.12", default-features = false, optional = true }

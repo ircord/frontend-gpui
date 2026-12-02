@@ -19,6 +19,7 @@
 pub mod about;
 pub mod account;
 pub mod appearance;
+pub mod bots;
 pub mod device;
 pub mod emotes;
 pub mod encryption;
@@ -55,6 +56,7 @@ pub fn init(cx: &mut App) {
     about::init(cx);
     account::init(cx);
     appearance::init(cx);
+    bots::init(cx);
     device::init(cx);
     emotes::init(cx);
     encryption::init(cx);
@@ -176,6 +178,7 @@ fn section_icon(id: &str, theme: &Theme) -> (ui::icon::IconName, Hsla) {
     match id {
         "profile" => (I::User, theme.accent),
         "account" => (I::Settings2, theme.warning),
+        "bots" => (I::Bot, theme.accent),
         "networks" => (I::Globe, theme.online),
         "appearance" => (I::Palette, theme.danger),
         "messages" => (I::Inbox, theme.online),
