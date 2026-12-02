@@ -69,7 +69,17 @@ fn serve(server: &CannedServer) {
             {"action": "bot-mark", "actor": "me", "target": "eve", "outcome": "refused",
              "at": "2026-11-21T09:30:00Z"},
             {"action": "encryption-mode", "actor": "me", "target": "experimental",
-             "outcome": "saved", "at": "2026-11-21T09:45:00Z"}
+             "outcome": "saved", "at": "2026-11-21T09:45:00Z"},
+            {"action": "bot-link", "actor": "me", "target": "robo", "outcome": "linked",
+             "at": "2026-11-21T09:50:00Z"},
+            {"action": "bot-handover", "actor": "me", "target": "robo", "outcome": "offered",
+             "at": "2026-11-21T09:51:00Z", "reason": "to: bob"},
+            {"action": "bot-password", "actor": "me", "target": "robo", "outcome": "refused",
+             "at": "2026-11-21T09:52:00Z"},
+            {"action": "bot-assign", "actor": "me", "target": "robo", "outcome": "assigned",
+             "at": "2026-11-21T09:53:00Z"},
+            {"action": "bot-unlink", "actor": "me", "target": "robo", "outcome": "removed",
+             "at": "2026-11-21T09:54:00Z"}
         ]}),
     );
     server.route(
@@ -252,6 +262,22 @@ fn the_overview_shows_the_backend_ircord_and_the_irc_server(cx: &mut TestAppCont
         "admin-audit-2",
         "me: encrypted direct messages set to Experimental",
     );
+    // What happens to a bot's owner reads as it does for the other actions.
+    reads(&f, cx, "admin-audit-3", "me robo linked to an owner");
+    reads(
+        &f,
+        cx,
+        "admin-audit-4",
+        "me robo offered to a new owner — to: bob",
+    );
+    reads(
+        &f,
+        cx,
+        "admin-audit-5",
+        "me tried: robo bot password changed (refused)",
+    );
+    reads(&f, cx, "admin-audit-6", "me robo owner assigned");
+    reads(&f, cx, "admin-audit-7", "me robo owner removed");
 
     // Refresh reads both again.
     let before = f
@@ -434,6 +460,130 @@ fn owners_are_added_and_removed_with_a_reason(cx: &mut TestAppContext) {
             .iter()
             .any(|r| r.query_param("query").as_deref() == Some("bo"))
     });
+}
+
+fn bot(id: &str, name: &str, owner: &str, extra: Value) -> Value {
+    let mut b = json!({"id": id, "username": name, "createdAt": "2026-11-01T10:00:00Z",
+                       "sessions": 0,
+                       "owner": {"id": format!("a-{owner}"), "username": owner,
+                                 "source": "password", "grantedAt": "2026-11-01T10:00:00Z"}});
+    for (k, v) in extra.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    b
+}
+
+#[gpui_kit::test]
+fn bots_are_listed_and_an_owner_is_assigned_changed_and_removed(cx: &mut TestAppContext) {
+    let f = open(cx, |server| {
+        server.route(
+            "GET",
+            "/api/v1/administration/bots",
+            200,
+            json!({"items": [
+                bot("b1", "robo", "bob", json!({
+                    "offer": {"id": "a-eve", "username": "eve",
+                              "offeredAt": "2026-11-30T10:00:00Z",
+                              "expiresAt": "2026-12-07T10:00:00Z"}})),
+                bot("b2", "maia", "zed", json!({
+                    "owner": {"id": "a-zed", "username": "zed", "source": "admin",
+                              "grantedBy": "me", "grantedAt": "2026-11-02T10:00:00Z"}}))
+            ]}),
+        );
+        server.route(
+            "POST",
+            "/api/v1/administration/bots",
+            200,
+            bot("b3", "kit", "bob", json!({})),
+        );
+        server.route_reply(
+            "DELETE",
+            "/api/v1/administration/bots/*/owner",
+            Reply::empty(),
+        );
+    });
+    page(&f, cx);
+    click(&f, cx, "admin-tab-bots");
+    reads(
+        &f,
+        cx,
+        "admin-bot-0",
+        "robo. Managed by bob · added with the password · Offered to eve",
+    );
+    reads(
+        &f,
+        cx,
+        "admin-bot-1",
+        "maia. Managed by zed · assigned by me",
+    );
+
+    // Assign an owner from the form, with a reason.
+    type_into(&f, cx, "admin-bots-bot", "robo");
+    type_into(&f, cx, "admin-bots-owner", "bob");
+    type_into(&f, cx, "admin-bots-reason", "asked");
+    click(&f, cx, "admin-bots-assign");
+    let sent = f
+        .server
+        .wait_for("POST", "/api/v1/administration/bots", WAIT);
+    assert_eq!(
+        sent.json(),
+        json!({"bot": "robo", "owner": "bob", "reason": "asked"})
+    );
+    reads(&f, cx, "admin-bots-notice", "bob now manages robo.");
+
+    // Change an owner: the prompt asks for the new one.
+    click(&f, cx, "admin-bot-0-change");
+    type_into(&f, cx, "prompt-input", "eve");
+    click(&f, cx, "ok");
+    let sent = f
+        .server
+        .wait_for_nth("POST", "/api/v1/administration/bots", 2, WAIT);
+    assert_eq!(sent.json(), json!({"bot": "robo", "owner": "eve"}));
+
+    // Remove an owner, with a reason.
+    click(&f, cx, "admin-bot-0-remove");
+    type_into(&f, cx, "prompt-input", "left the team");
+    click(&f, cx, "ok");
+    let sent = f
+        .server
+        .wait_for("DELETE", "/api/v1/administration/bots/*/owner", WAIT);
+    assert_eq!(sent.path, "/api/v1/administration/bots/b1/owner");
+    assert_eq!(sent.query_param("reason").as_deref(), Some("left the team"));
+    reads(&f, cx, "admin-bots-notice", "robo has no owner now.");
+}
+
+#[gpui_kit::test]
+fn an_account_in_use_is_refused(cx: &mut TestAppContext) {
+    let f = open(cx, |server| {
+        server.route(
+            "GET",
+            "/api/v1/administration/bots",
+            200,
+            json!({"items": []}),
+        );
+        server.route_reply(
+            "POST",
+            "/api/v1/administration/bots",
+            Reply::problem(
+                409,
+                "Someone uses this account: it is signed in or has a passkey. They can add it as a bot themselves, with its password.",
+            ),
+        );
+    });
+    page(&f, cx);
+    click(&f, cx, "admin-tab-bots");
+    shows(&f, cx, "admin-bots-empty");
+    type_into(&f, cx, "admin-bots-bot", "alice");
+    type_into(&f, cx, "admin-bots-owner", "bob");
+    click(&f, cx, "admin-bots-assign");
+    reads(
+        &f,
+        cx,
+        "admin-bots-error",
+        "Someone uses this account: it is signed in or has a passkey. They can add it as a bot themselves, with its password.",
+    );
+    // The form keeps what was typed, so it can be corrected.
+    assert!(!gone(&f, cx, "admin-bots-bot"));
 }
 
 fn guide() -> Value {

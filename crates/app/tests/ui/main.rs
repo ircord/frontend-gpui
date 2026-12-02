@@ -14,6 +14,7 @@ mod audio_card;
 mod audit;
 mod avatar_frames;
 mod backdrop;
+mod bots;
 mod channel_settings;
 mod channels;
 mod commands;

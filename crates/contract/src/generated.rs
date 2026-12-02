@@ -571,6 +571,162 @@ pub struct BackendChangelog {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct BotAccount {
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    pub id: String,
+    /// The bot's connection to the associated IRC server, for its profile and uploads. Absent when it has none.
+    #[serde(rename = "networkId", skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    /// A hand-over the owner offered that is not answered yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offer: Option<BotOffer>,
+    pub owner: BotOwner,
+    /// The bot's profile on the associated IRC server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Member>,
+    /// IRCord sign-ins of the bot account that are still valid.
+    pub sessions: i64,
+    /// State of that connection, as in Network.status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotAssignment {
+    /// Username of the bot account. It must have an account on this server.
+    pub bot: String,
+    /// Username of the account that should manage the bot.
+    pub owner: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotCapability {
+    /// Whether adding a bot may create an account that doesn't exist yet: sign-up is on and needs no registration key, or the account is a server owner.
+    #[serde(rename = "canCreate")]
+    pub can_create: bool,
+    /// How many bots one account can manage.
+    #[serde(rename = "maxBots")]
+    pub max_bots: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotDeletion {
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser for the bot-delete action, in place of your password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// Your own current password. Needed unless confirmation is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotHandover {
+    /// A passkey confirmation, or one a desktop app collected from a browser for the bot-handover action, in place of your password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// Your own current password. Needed unless confirmation is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// Username of the account that should manage the bot.
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotLink {
+    /// The bot account's current password.
+    pub password: String,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotManager {
+    /// The owner as a member of this network in your workspace, so a client can open their profile. Absent when your connection can't name them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<Member>,
+    /// The owner's IRCord username.
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotOffer {
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    /// The account the bot is offered to.
+    pub id: String,
+    #[serde(rename = "offeredAt")]
+    pub offered_at: String,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotOfferView {
+    #[serde(rename = "botId")]
+    pub bot_id: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    /// Username of the current owner.
+    pub from: String,
+    #[serde(rename = "offeredAt")]
+    pub offered_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Member>,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotOwner {
+    #[serde(rename = "grantedAt")]
+    pub granted_at: String,
+    /// Username of the account that made the link: the owner, the former owner after a hand-over, or the server owner who assigned the owner.
+    #[serde(rename = "grantedBy", skip_serializing_if = "Option::is_none")]
+    pub granted_by: Option<String>,
+    pub id: String,
+    pub source: BotOwnerSource,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BotOwnerSource {
+    #[serde(rename = "password")]
+    Password,
+    #[serde(rename = "handover")]
+    Handover,
+    #[serde(rename = "admin")]
+    Admin,
+    /// A value this client does not know yet.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotPasswordChange {
+    /// A passkey confirmation from POST /api/v1/auth/passkeys/confirmation, or one a desktop app collected from a browser for the bot-password action, in place of your password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// Your own current password. Needed unless confirmation is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    /// The bot's new password.
+    pub password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrowserSubscription {
     pub endpoint: String,
     #[serde(rename = "expirationTime", skip_serializing_if = "Option::is_none")]
@@ -607,6 +763,9 @@ pub enum CTCPReplyCommand {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capabilities {
+    /// Present when the signed-in account can manage bot accounts on this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bots: Option<BotCapability>,
     /// Present while end-to-end encryption, an experimental feature, is on for this server. Read again after a reconnect: server owners can turn it on or off at any time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption: Option<EncryptionCapability>,
@@ -1105,6 +1264,12 @@ pub enum ConfirmHandoffCompletedAction {
     Password,
     #[serde(rename = "delete-account")]
     DeleteMinusAccount,
+    #[serde(rename = "bot-password")]
+    BotMinusPassword,
+    #[serde(rename = "bot-handover")]
+    BotMinusHandover,
+    #[serde(rename = "bot-delete")]
+    BotMinusDelete,
     /// A value this client does not know yet.
     #[default]
     #[serde(other)]
@@ -1121,17 +1286,23 @@ pub struct ConfirmHandoffCompletion {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfirmHandoffStart {
-    /// password: the confirmation can only change the password. delete-account: it can only delete the account. The browser page reads this action from the server and shows it before the passkey prompt.
+    /// password: the confirmation can only change the password. delete-account: it can only delete the account. bot-password: it can only set a new password for a bot you manage. bot-handover: it can only offer a bot you manage to another account. bot-delete: it can only delete a bot you manage. The browser page reads this action from the server and shows it before the passkey prompt.
     pub action: ConfirmHandoffStartAction,
 }
 
-/// password: the confirmation can only change the password. delete-account: it can only delete the account. The browser page reads this action from the server and shows it before the passkey prompt.
+/// password: the confirmation can only change the password. delete-account: it can only delete the account. bot-password: it can only set a new password for a bot you manage. bot-handover: it can only offer a bot you manage to another account. bot-delete: it can only delete a bot you manage. The browser page reads this action from the server and shows it before the passkey prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ConfirmHandoffStartAction {
     #[serde(rename = "password")]
     Password,
     #[serde(rename = "delete-account")]
     DeleteMinusAccount,
+    #[serde(rename = "bot-password")]
+    BotMinusPassword,
+    #[serde(rename = "bot-handover")]
+    BotMinusHandover,
+    #[serde(rename = "bot-delete")]
+    BotMinusDelete,
     /// A value this client does not know yet.
     #[default]
     #[serde(other)]
@@ -1155,6 +1326,12 @@ pub enum ConfirmHandoffViewAction {
     Password,
     #[serde(rename = "delete-account")]
     DeleteMinusAccount,
+    #[serde(rename = "bot-password")]
+    BotMinusPassword,
+    #[serde(rename = "bot-handover")]
+    BotMinusHandover,
+    #[serde(rename = "bot-delete")]
+    BotMinusDelete,
     /// A value this client does not know yet.
     #[default]
     #[serde(other)]
@@ -3263,6 +3440,18 @@ pub struct ItemsAccessEntry {
 #[serde(default)]
 pub struct ItemsAdminUser {
     pub items: Vec<AdminUser>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemsBotAccount {
+    pub items: Vec<BotAccount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItemsBotOfferView {
+    pub items: Vec<BotOfferView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -6384,6 +6573,9 @@ pub struct WhoisDetails {
     pub host: Option<String>,
     #[serde(rename = "idleSeconds", skip_serializing_if = "Option::is_none")]
     pub idle_seconds: Option<i64>,
+    /// The IRCord account that manages this bot. Set on the associated IRC server only.
+    #[serde(rename = "managedBy", skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<BotManager>,
     pub nickname: String,
     /// An IRC operator (numeric 313).
     pub operator: bool,

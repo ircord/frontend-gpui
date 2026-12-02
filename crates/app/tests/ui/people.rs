@@ -315,6 +315,86 @@ fn the_card_looks_them_up_and_asks_their_client(cx: &mut TestAppContext) {
     assert_eq!(label(&f, cx, "profile-ctcp-2"), "Ping: 42 ms");
 }
 
+/// The server's WHOIS: bob is a bot that zed manages, and zed is nobody the
+/// workspace has met.
+fn serve_managed_bot(server: &CannedServer, owner_member: bool) {
+    server.route_fn("GET", "/api/v1/networks/n1/whois", move |r| {
+        let nick = r.query_param("nick").unwrap_or_default();
+        let mut found = json!({"found": true, "nickname": nick, "channels": [], "secure": false});
+        if nick == "bob" {
+            let mut manager = json!({"username": "zed"});
+            if owner_member {
+                manager["member"] = json!({
+                    "id": "m-zed", "account": "zed", "nick": "zed", "displayName": "Zed",
+                    "nameSource": "profile", "bio": "", "color": "", "role": "member",
+                    "status": "online"});
+            }
+            found["managedBy"] = manager;
+        }
+        Reply::json(200, found)
+    });
+}
+
+#[gpui_kit::test]
+fn a_bots_card_links_to_its_owner(cx: &mut TestAppContext) {
+    let mut s = workspace();
+    for m in &mut s.members {
+        if m.id == "m-bob" {
+            m.role = MemberRole::Bot;
+        }
+    }
+    let f = open(cx, s, |server| serve_managed_bot(server, true));
+    click(&f, cx, "member-m-bob");
+    wait_for(&f, cx, "profile-managed-by");
+    assert_eq!(
+        label(&f, cx, "profile-managed-by"),
+        "Open the profile of Zed, who manages this bot"
+    );
+    // The owner opens as a card of their own, though nobody had met them.
+    click(&f, cx, "profile-managed-by");
+    wait(cx, "the owner's card", |cx| {
+        let session = f.session.read(cx);
+        session
+            .client()
+            .is_some_and(|c| c.read().members.contains_key("m-zed"))
+    });
+    wait_for(&f, cx, "profile-card");
+    assert!(!shows(&f, cx, "profile-missing"));
+    // The card that is open is Zed's: the bot's card closed.
+    wait_for(&f, cx, "profile-name");
+    assert_eq!(label(&f, cx, "profile-name"), "Zed");
+    assert!(
+        !shows(&f, cx, "profile-managed-by"),
+        "the owner is not a bot, and the bot's card is closed"
+    );
+}
+
+#[gpui_kit::test]
+fn an_owner_the_server_could_not_name_is_shown_as_text(cx: &mut TestAppContext) {
+    let f = open(cx, workspace(), |server| serve_managed_bot(server, false));
+    click(&f, cx, "member-m-bob");
+    wait_for(&f, cx, "profile-managed-by");
+    assert_eq!(label(&f, cx, "profile-managed-by"), "@zed");
+}
+
+#[gpui_kit::test]
+fn a_card_without_an_owner_has_no_owner_row(cx: &mut TestAppContext) {
+    let f = open(cx, workspace(), |server| {
+        server.route(
+            "GET",
+            "/api/v1/networks/n1/whois",
+            200,
+            json!({"found": true, "nickname": "bob", "channels": [], "secure": false,
+                   "username": "b", "host": "example.org"}),
+        );
+    });
+    click(&f, cx, "member-m-bob");
+    f.server.wait_for("GET", "/api/v1/networks/n1/whois", WAIT);
+    wait_for(&f, cx, "profile-whois-0");
+    assert!(!shows(&f, cx, "profile-managed-by"));
+    assert!(!shows(&f, cx, "profile-managed-by-row"));
+}
+
 #[gpui_kit::test]
 fn a_cached_copy_shows_a_picture_hosted_elsewhere(cx: &mut TestAppContext) {
     let mut s = workspace();

@@ -578,9 +578,11 @@ impl AccountView {
             ticket,
             wait: Some(task.abort_handle()),
         });
+        // The account view starts only its own two purposes.
         match purpose {
             ConfirmFor::Password => self.password_error = None,
             ConfirmFor::DeleteAccount => self.delete_error = None,
+            _ => {}
         }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -609,6 +611,7 @@ impl AccountView {
                 match purpose {
                     ConfirmFor::Password => this.changing = true,
                     ConfirmFor::DeleteAccount => this.deleting = true,
+                    _ => {}
                 }
                 cx.notify();
                 Some(runtime.spawn(async move {
@@ -665,6 +668,7 @@ impl AccountView {
                         }
                     }
                     ConfirmFor::DeleteAccount => self.session.update(cx, |s, cx| s.sign_out(cx)),
+                    _ => {}
                 }
                 None
             }
@@ -673,6 +677,7 @@ impl AccountView {
         match purpose {
             ConfirmFor::Password => self.password_error = error,
             ConfirmFor::DeleteAccount => self.delete_error = error,
+            _ => {}
         }
         cx.notify();
     }
@@ -1280,6 +1285,7 @@ impl AccountView {
         let (note_id, cancel_id) = match purpose {
             ConfirmFor::Password => ("password-passkey-waiting", "password-passkey-cancel"),
             ConfirmFor::DeleteAccount => ("delete-passkey-waiting", "delete-passkey-cancel"),
+            _ => ("password-passkey-waiting", "password-passkey-cancel"),
         };
         div()
             .flex()

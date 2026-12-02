@@ -60,7 +60,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ServerAddress;
 use crate::api::{Api, ApiError};
 use crate::e2ee::core::{AuthenticatedUnlock, HandoffKey, PasskeyUnlock};
-use zeroize::Zeroizing;
+pub use zeroize::Zeroizing;
 
 /// Where the browser page lives on the server.
 pub const PAGE: &str = "/desktop/sign-in";
@@ -397,6 +397,12 @@ pub enum ConfirmFor {
     Password,
     /// Deleting the account.
     DeleteAccount,
+    /// Changing the password of a bot you manage.
+    BotPassword,
+    /// Offering a bot you manage to another account.
+    BotHandover,
+    /// Deleting a bot you manage.
+    BotDelete,
 }
 
 impl ConfirmFor {
@@ -407,6 +413,9 @@ impl ConfirmFor {
         match self {
             ConfirmFor::Password => A::Password,
             ConfirmFor::DeleteAccount => A::DeleteMinusAccount,
+            ConfirmFor::BotPassword => A::BotMinusPassword,
+            ConfirmFor::BotHandover => A::BotMinusHandover,
+            ConfirmFor::BotDelete => A::BotMinusDelete,
         }
     }
 
@@ -414,6 +423,9 @@ impl ConfirmFor {
         match self {
             ConfirmFor::Password => "password",
             ConfirmFor::DeleteAccount => "delete-account",
+            ConfirmFor::BotPassword => "bot-password",
+            ConfirmFor::BotHandover => "bot-handover",
+            ConfirmFor::BotDelete => "bot-delete",
         }
     }
 }
@@ -1161,6 +1173,25 @@ mod tests {
         // The server binds the confirmation to the action named here.
         assert_eq!(started[0].json(), json!({"action": "delete-account"}));
         assert_eq!(server.requests_to("POST", COLLECT).len(), 1);
+    }
+
+    #[test]
+    fn a_bot_confirmation_names_its_action_to_the_page_and_the_server() {
+        let rt = runtime().unwrap();
+        for (purpose, action) in [
+            (ConfirmFor::BotPassword, "bot-password"),
+            (ConfirmFor::BotHandover, "bot-handover"),
+            (ConfirmFor::BotDelete, "bot-delete"),
+        ] {
+            let server = confirm_server(&rt, confirmed("c0nf"));
+            let api = Api::new(server.address());
+            let confirm = rt.block_on(BrowserConfirm::start(&api, purpose)).unwrap();
+            let page = url::Url::parse(confirm.page()).unwrap();
+            let query: std::collections::HashMap<_, _> = page.query_pairs().into_owned().collect();
+            assert_eq!(query["action"], action);
+            let started = server.requests_to("POST", HANDOFFS);
+            assert_eq!(started[0].json(), json!({"action": action}));
+        }
     }
 
     #[test]
