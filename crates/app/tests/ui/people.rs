@@ -375,6 +375,11 @@ fn an_owner_the_server_could_not_name_is_shown_as_text(cx: &mut TestAppContext) 
     click(&f, cx, "member-m-bob");
     wait_for(&f, cx, "profile-managed-by");
     assert_eq!(label(&f, cx, "profile-managed-by"), "@zed");
+    // The text is drawn, not only named: an empty one has no width.
+    frame(&f, cx, |window, _| {
+        let width = window.find("profile-managed-by").bounds().size.width;
+        assert!(width > px(20.), "the owner's name takes {width:?}");
+    });
 }
 
 #[gpui_kit::test]

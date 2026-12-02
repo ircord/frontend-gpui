@@ -79,7 +79,19 @@ fn serve(server: &CannedServer) {
             {"action": "bot-assign", "actor": "me", "target": "robo", "outcome": "assigned",
              "at": "2026-11-21T09:53:00Z"},
             {"action": "bot-unlink", "actor": "me", "target": "robo", "outcome": "removed",
-             "at": "2026-11-21T09:54:00Z"}
+             "at": "2026-11-21T09:54:00Z"},
+            {"action": "bot-handover", "actor": "me", "target": "robo", "outcome": "cancelled",
+             "at": "2026-11-21T09:55:00Z"},
+            {"action": "bot-handover", "actor": "me", "target": "robo", "outcome": "declined",
+             "at": "2026-11-21T09:56:00Z"},
+            {"action": "bot-handover", "actor": "bob", "target": "robo", "outcome": "accepted",
+             "at": "2026-11-21T09:57:00Z"},
+            {"action": "bot-password", "actor": "me", "target": "robo", "outcome": "pending",
+             "at": "2026-11-21T09:58:00Z"},
+            {"action": "bot-profile", "actor": "me", "target": "robo", "outcome": "saved",
+             "at": "2026-11-21T09:59:00Z"},
+            {"action": "bot-delete", "actor": "me", "target": "robo", "outcome": "deleted",
+             "at": "2026-11-21T10:00:00Z"}
         ]}),
     );
     server.route(
@@ -278,6 +290,18 @@ fn the_overview_shows_the_backend_ircord_and_the_irc_server(cx: &mut TestAppCont
     );
     reads(&f, cx, "admin-audit-6", "me robo owner assigned");
     reads(&f, cx, "admin-audit-7", "me robo owner removed");
+    reads(&f, cx, "admin-audit-8", "me robo offer cancelled");
+    reads(&f, cx, "admin-audit-9", "me robo offer declined");
+    // The new owner's act, not the old one's.
+    reads(&f, cx, "admin-audit-10", "bob robo took the bot over");
+    reads(
+        &f,
+        cx,
+        "admin-audit-11",
+        "me robo bot password change started",
+    );
+    reads(&f, cx, "admin-audit-12", "me robo bot profile changed");
+    reads(&f, cx, "admin-audit-13", "me robo bot deleted");
 
     // Refresh reads both again.
     let before = f
@@ -583,7 +607,10 @@ fn an_account_in_use_is_refused(cx: &mut TestAppContext) {
         "Someone uses this account: it is signed in or has a passkey. They can add it as a bot themselves, with its password.",
     );
     // The form keeps what was typed, so it can be corrected.
-    assert!(!gone(&f, cx, "admin-bots-bot"));
+    frame(&f, cx, |window, _| {
+        assert_eq!(window.find("admin-bots-bot").value(), Some("alice"));
+        assert_eq!(window.find("admin-bots-owner").value(), Some("bob"));
+    });
 }
 
 fn guide() -> Value {

@@ -440,15 +440,37 @@ fn deletes_a_bot(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_section_passes_the_accessibility_audit(cx: &mut TestAppContext) {
-    let f = with_bots(cx, |_| {});
+    let f = with_bots(cx, |server| {
+        server.route(
+            "GET",
+            "/api/v1/bots/*/activity",
+            200,
+            json!({"items": [{"action": "bot-link", "actor": "me", "target": "robo",
+                              "outcome": "linked", "at": "2026-11-21T09:50:00Z"}]}),
+        );
+    });
     listed(&f, cx);
     shows(&f, cx, "profile-name-input");
-    cx.update_window(f.window, |_, window, cx| {
-        window.render_frame(cx);
-        let problems = crate::audit::audit("bots", window, cx);
-        assert!(problems.is_empty(), "{problems:#?}");
-    })
-    .unwrap();
+    // The audit passes over what is out of view, so look at each block in turn.
+    let mut problems = Vec::new();
+    for block in [
+        "bots-current",
+        "bots-change-password",
+        "bots-offer",
+        "bots-activity-0",
+        "bots-delete",
+        "bots-add-submit",
+    ] {
+        reveal(&f, cx, block);
+        cx.update_window(f.window, |_, window, cx| {
+            window.render_frame(cx);
+            problems.extend(crate::audit::audit("bots", window, cx));
+        })
+        .unwrap();
+    }
+    problems.sort();
+    problems.dedup();
+    assert!(problems.is_empty(), "{problems:#?}");
 }
 
 // ---- A passkey in place of the password ----
@@ -603,13 +625,11 @@ fn a_bot_that_has_an_owner_is_refused(cx: &mut TestAppContext) {
         Some("This bot already has an owner. Ask them to hand it over.")
     );
     // What was typed stays, so it can be fixed.
-    let typed = cx
-        .update_window(f.window, |_, window, cx| {
-            window.render_frame(cx);
-            window.find("bots-add-username").label().map(str::to_string)
-        })
-        .unwrap();
-    assert!(typed.is_some());
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("bots-add-username").value(), Some("maia"));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

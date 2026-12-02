@@ -249,6 +249,7 @@ admin-audit-bot-unlinked = owner removed
 admin-audit-bot-offered = offered to a new owner
 admin-audit-bot-offer-cancelled = offer cancelled
 admin-audit-bot-offer-declined = offer declined
+admin-audit-bot-accepted = took the bot over
 admin-audit-bot-handed-over = handed over
 admin-audit-bot-profile = bot profile changed
 admin-audit-bot-password = bot password changed

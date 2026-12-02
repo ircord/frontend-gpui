@@ -21,10 +21,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ircord_client::api::ApiError;
 use ircord_client::api::auth::Proof;
-use ircord_client::browser_sign_in::{
-    BrowserConfirm, BrowserSignInError, ConfirmFor, ReturnPage, Zeroizing,
-};
+use ircord_client::browser_sign_in::{BrowserConfirm, BrowserSignInError, ConfirmFor, ReturnPage};
 use ircord_client::contract as c;
+use zeroize::Zeroizing;
 
 use super::account::password_problem;
 use super::block;
@@ -133,7 +132,7 @@ enum Done {
 /// A passkey confirmation that is waiting for the browser.
 struct Confirm {
     ticket: u64,
-    /// Stops the wait for the browser; `None` once it has confirmed.
+    /// Stops the wait for the browser; dropped when the confirmation runs or is cancelled.
     wait: Option<tokio::task::AbortHandle>,
 }
 
@@ -200,9 +199,13 @@ impl BotsView {
             &session,
             |this: &mut Self, session, event: &SessionEvent, cx| match event {
                 SessionEvent::Route if session.read(cx).route() == Some(Route::Settings) => {
-                    this.load(cx)
+                    this.load(cx);
+                    this.load_passkeys(cx);
                 }
-                SessionEvent::Phase => this.load(cx),
+                SessionEvent::Phase => {
+                    this.load(cx);
+                    this.load_passkeys(cx);
+                }
                 // The workspace was replaced (a reconnect): the server's offer may have changed.
                 SessionEvent::Changed(changes) if changes.reset => {
                     this.load(cx);
@@ -703,10 +706,15 @@ impl BotsView {
         let (Some(client), Some(id)) = (self.client(cx), self.selected.clone()) else {
             return;
         };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
         let task = client.request(move |api| async move { api.cancel_bot_offer(&id).await });
         cx.spawn(async move |this, cx| {
             let result = joined(task.await);
             let _ = this.update(cx, |this, cx| {
+                this.busy = false;
                 if let Err(e) = result {
                     this.error = Some(e);
                 }
@@ -744,6 +752,10 @@ impl BotsView {
         let Some(client) = self.client(cx) else {
             return;
         };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
         self.error = None;
         self.notice = None;
         let bot = id.clone();
@@ -751,6 +763,7 @@ impl BotsView {
         cx.spawn(async move |this, cx| {
             let result = joined(task.await);
             let _ = this.update(cx, |this, cx| {
+                this.busy = false;
                 match result {
                     Ok(()) => {
                         if this.selected.as_deref() == Some(id.as_str()) {
@@ -773,12 +786,17 @@ impl BotsView {
         let Some(client) = self.client(cx) else {
             return;
         };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
         self.error = None;
         self.notice = None;
         let task = client.request(move |api| async move { api.accept_bot_offer(&bot).await });
         cx.spawn(async move |this, cx| {
             let result = joined(task.await);
             let _ = this.update(cx, |this, cx| {
+                this.busy = false;
                 match result {
                     Ok(bot) => {
                         this.notice =
@@ -800,11 +818,16 @@ impl BotsView {
         let Some(client) = self.client(cx) else {
             return;
         };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
         self.error = None;
         let task = client.request(move |api| async move { api.decline_bot_offer(&bot).await });
         cx.spawn(async move |this, cx| {
             let result = joined(task.await);
             let _ = this.update(cx, |this, cx| {
+                this.busy = false;
                 if let Err(e) = result {
                     this.error = Some(e);
                 }
@@ -836,7 +859,14 @@ impl BotsView {
     // ---- Drawing ----
 
     fn offers_block(&self, ctx: &SettingsCtx, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div().flex().flex_col().gap_2();
+        let mut list = div()
+            .id("bots-offers-list")
+            .test_support()
+            .role(Role::List)
+            .aria_label(t!("settings-bots-offers"))
+            .flex()
+            .flex_col()
+            .gap_2();
         for (i, offer) in self.offers.iter().enumerate() {
             let text = t!(
                 "settings-bots-offer",
@@ -866,6 +896,7 @@ impl BotsView {
                                 .primary()
                                 .small()
                                 .label(t!("settings-bots-accept"))
+                                .disabled(self.busy)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| this.accept(accept.clone(), cx),
                                 )),
@@ -876,6 +907,7 @@ impl BotsView {
                                 ))
                                 .small()
                                 .label(t!("settings-bots-decline"))
+                                .disabled(self.busy)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| this.decline(decline.clone(), cx),
                                 )),
@@ -1038,6 +1070,7 @@ impl BotsView {
                             Button::new("bots-offer-cancel")
                                 .small()
                                 .label(t!("settings-bots-offer-cancel"))
+                                .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_offer(cx))),
                         ),
                     );

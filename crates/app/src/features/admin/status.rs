@@ -96,6 +96,7 @@ fn action(event: &c::OwnerEvent) -> String {
             "offered" => t!("admin-audit-bot-offered"),
             "cancelled" => t!("admin-audit-bot-offer-cancelled"),
             "declined" => t!("admin-audit-bot-offer-declined"),
+            "accepted" => t!("admin-audit-bot-accepted"),
             _ => t!("admin-audit-bot-handed-over"),
         },
         "bot-password" if event.outcome == "pending" => t!("admin-audit-bot-password-started"),

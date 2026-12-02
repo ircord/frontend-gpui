@@ -1,11 +1,12 @@
 //! Administration (package AD1), after `AdministrationDialog.vue` in the web
 //! client: a page for IRCord server owners, not a settings section. It has
-//! six sections, each in its own file beside this one:
+//! seven sections, each in its own file beside this one:
 //!
 //! - Overview (`status.rs`): the backend's health, IRCord's totals, the IRC
 //!   server's, and recent Administration actions.
 //! - Database (`database.rs`): space, configuration and connection waits.
 //! - Users (`users.rs`): every account; add and remove owners.
+//! - Bots (`bots.rs`): every managed bot; assign, change or remove its owner.
 //! - Welcome (`welcome.rs`): the channel guide new members pick from, and
 //!   channel operators' requests to be listed in it.
 //! - Emoji (`emoji.rs`): who may manage the emoji catalog.

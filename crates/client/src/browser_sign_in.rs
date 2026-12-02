@@ -60,7 +60,7 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ServerAddress;
 use crate::api::{Api, ApiError};
 use crate::e2ee::core::{AuthenticatedUnlock, HandoffKey, PasskeyUnlock};
-pub use zeroize::Zeroizing;
+use zeroize::Zeroizing;
 
 /// Where the browser page lives on the server.
 pub const PAGE: &str = "/desktop/sign-in";
