@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{AppContext, ElementId, Role, TestAppContext, Window};
 use ircord_app::Screen;
-use ircord_app::features::{admin, network_form};
+use ircord_app::features::{admin, gallery, network_form};
 use ircord_app::route::Route;
 use ircord_client::testing::frame;
 
@@ -146,6 +146,7 @@ fn tab_reaches_every_control_in_every_view(cx: &mut TestAppContext) {
             Route::Page(network_form::SETUP_PAGE.into()),
         ),
         ("administration", Route::Page(admin::PAGE.into())),
+        ("gallery", Route::Page(gallery::PAGE.into())),
     ] {
         problems.extend(audit_route(&f, cx, view, route));
     }

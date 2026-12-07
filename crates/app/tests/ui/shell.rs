@@ -7,6 +7,7 @@ use std::time::Duration;
 use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{AppContext, MouseButton, SystemNotificationResponse, TestAppContext, Window};
 use ircord_app::Screen;
+use ircord_app::features::gallery;
 use ircord_app::route::Route;
 use ircord_app::session::Phase;
 use ircord_client::contract::*;
@@ -246,6 +247,7 @@ fn the_sidebar_opens_with_search_and_its_pages(cx: &mut TestAppContext) {
             "open-inbox",
             "open-saved",
             "sidebar-links",
+            "sidebar-gallery",
             "sidebar-server",
             "sidebar-unread-only",
             "conversation-list",
@@ -268,6 +270,7 @@ fn the_sidebar_opens_with_search_and_its_pages(cx: &mut TestAppContext) {
         ("open-inbox", Route::Inbox),
         ("open-saved", Route::Saved),
         ("sidebar-links", Route::Links(None)),
+        ("sidebar-gallery", Route::Page(gallery::PAGE.into())),
         ("sidebar-server", Route::ServerWindow("n1".into())),
     ] {
         click(&f, cx, id);

@@ -1,7 +1,7 @@
 //! Tests for package FD3: the links view and the channel gallery, against
 //! the canned server.
 
-use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
+use gpui_kit::test::{TestEventExt, TestWindowExt};
 use gpui_kit::{AppContext, TestAppContext};
 use ircord_app::features::{gallery, links};
 use ircord_app::route::Route;
@@ -307,7 +307,11 @@ fn a_channel_opens_its_own_links_and_its_gallery(cx: &mut TestAppContext) {
     cx.update(|cx| session.update(cx, |s, cx| s.select_conversation("c-general", cx)));
     click(&f, cx, "conversation-menu");
     frame(&f, cx, |window, cx| {
-        let at = window.find_by_label("Gallery").bounds().center();
+        let at = window
+            .within("popup-menu")
+            .find_by_label("Gallery")
+            .bounds()
+            .center();
         window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
         window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
     });
@@ -626,4 +630,257 @@ fn only_classification_changes_read_the_list_again(cx: &mut TestAppContext) {
         (before.0 + 1, before.1 + 1),
         "one change, one reload"
     );
+}
+
+/// The catalog and the server's channel tags, with Gallery on `#general`
+/// when `tagged`; pictures only from a channel or a tag that has some.
+fn serve_gallery(server: &CannedServer, tagged: bool) {
+    serve_tags(server);
+    let channels: Vec<&str> = if tagged { vec!["c-general"] } else { vec![] };
+    server.route(
+        "GET",
+        "/api/v1/channel-tags",
+        200,
+        json!({"tags": [
+            {"id": "news", "builtIn": true, "conversationIds": []},
+            {"id": "gallery", "builtIn": true, "conversationIds": channels}
+        ]}),
+    );
+    server.route_fn("GET", "/api/v1/links", move |r| {
+        let picture = card(
+            "pic",
+            "image",
+            "https://example.com/cat.png",
+            vec![source(
+                "2",
+                "c-general",
+                "https://example.com/cat.png",
+                false,
+            )],
+            1,
+        );
+        let some = tagged || !param(r, "conversation").is_empty();
+        let items = if some { vec![picture] } else { vec![] };
+        Reply::json(200, json!({"items": items, "indexing": false}))
+    });
+}
+
+/// Wait until the preferences saved the gallery's filters as `want`.
+fn stored_gallery(f: &Fixture, cx: &mut TestAppContext, want: Value) {
+    wait(
+        cx,
+        &format!("the gallery's filters stored as {want}"),
+        |_| {
+            f.server
+                .requests_to("PUT", "/api/v1/app/preferences")
+                .last()
+                .is_some_and(|r| r.json()["preferences"]["contentViews"]["gallery"] == want)
+        },
+    );
+}
+
+/// Wait for a catalog request after the first `before` that `matches`.
+fn listed_after(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    before: usize,
+    what: &str,
+    matches: impl Fn(&Recorded) -> bool,
+) {
+    wait(cx, what, |_| {
+        f.server.requests_to("GET", "/api/v1/links")[before..]
+            .iter()
+            .any(&matches)
+    });
+}
+
+fn requests(f: &Fixture) -> usize {
+    f.server.requests_to("GET", "/api/v1/links").len()
+}
+
+#[gpui_kit::test]
+fn the_gallery_page_shows_pictures_of_gallery_channels(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&f, cx);
+    click(&f, cx, "sidebar-gallery");
+    assert_eq!(route(&f, cx), Some(Route::Page(gallery::PAGE.into())));
+    listed(&f, cx, "the server-wide gallery without NSFW", |r| {
+        param(r, "scope") == ["server"]
+            && param(r, "channelTag") == ["gallery"]
+            && param(r, "kind") == ["image", "gif"]
+            && param(r, "sensitive") == ["exclude"]
+            && param(r, "conversation").is_empty()
+    });
+    reads(&f, cx, "gallery-page-meta", "1 picture");
+
+    // The picture's channel settings are unknown, so it is covered until
+    // shown; then it opens the viewer.
+    shows(&f, cx, "gallery-page-item-0-cover");
+    starts(&f, cx, "gallery-page-item-0", "Picture posted by bob");
+    click(&f, cx, "gallery-page-item-0-show");
+    assert!(gone(&f, cx, "gallery-page-item-0-cover"));
+    starts(
+        &f,
+        cx,
+        "gallery-page-item-0",
+        "Open picture 1 of 1, posted by bob in #general ",
+    );
+    reads(
+        &f,
+        cx,
+        "gallery-page-item-0-source",
+        "Jump to the message: bob in #general",
+    );
+
+    // Include NSFW asks again and is kept with the account.
+    let before = requests(&f);
+    click(&f, cx, "gallery-include-nsfw");
+    listed_after(&f, cx, before, "the gallery with NSFW", |r| {
+        param(r, "scope") == ["server"] && param(r, "sensitive") == ["include"]
+    });
+    stored_gallery(&f, cx, json!({"channelTags": [], "includeNsfw": true}));
+
+    // A gallery channel chosen above the wall is its own view: everything
+    // you hold there, without server scope or the switch.
+    reads(&f, cx, "gallery-page-channel-0", "#general");
+    click(&f, cx, "gallery-page-channel-0");
+    listed(&f, cx, "#general's pictures", |r| {
+        param(r, "conversation") == ["c-general"]
+            && param(r, "kind") == ["image", "gif"]
+            && param(r, "scope").is_empty()
+            && param(r, "channelTag").is_empty()
+    });
+    assert!(gone(&f, cx, "gallery-include-nsfw"));
+    let before = requests(&f);
+    click(&f, cx, "gallery-page-all");
+    listed_after(&f, cx, before, "the server-wide gallery again", |r| {
+        param(r, "scope") == ["server"] && param(r, "sensitive") == ["include"]
+    });
+
+    // The line under a picture jumps to its post.
+    click(&f, cx, "gallery-page-item-0-source");
+    wait(cx, "the conversation", |cx| {
+        f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
+    });
+}
+
+#[gpui_kit::test]
+fn the_gallery_page_says_when_no_channel_is_tagged_gallery(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, false));
+    bootstrap(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| gallery::open(&session, cx));
+    reads(
+        &f,
+        cx,
+        "gallery-page-empty",
+        "None of your channels is tagged Gallery yet.",
+    );
+    assert!(gone(&f, cx, "gallery-page-all"), "no channel to choose");
+
+    // Once #general is tagged Gallery, the page says it has no pictures yet
+    // and why some channels may be missing.
+    f.server.route_fn("GET", "/api/v1/links", |_| {
+        Reply::json(200, json!({"items": [], "indexing": false}))
+    });
+    f.server.route(
+        "GET",
+        "/api/v1/channel-tags",
+        200,
+        json!({"tags": [{"id": "gallery", "builtIn": true, "conversationIds": ["c-general"]}]}),
+    );
+    let mut general = snapshot()
+        .conversations
+        .into_iter()
+        .find(|c| c.id == "c-general")
+        .unwrap();
+    general.channel_settings = Some(ircord_client::contract::ChannelSettings {
+        tags: vec!["gallery".into()],
+        ..Default::default()
+    });
+    f.server.push(ircord_client::testing::frame(
+        4,
+        "conversation.updated",
+        &general,
+    ));
+    starts(
+        &f,
+        cx,
+        "gallery-page-empty",
+        "No pictures have been posted in your gallery channels yet.",
+    );
+}
+
+#[gpui_kit::test]
+fn the_channel_gallery_opens_the_gallery_page_and_escape_leaves_it(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| session.update(cx, |s, cx| s.select_conversation("c-general", cx)));
+    cx.update(|cx| gallery::toggle(&session, true, cx));
+    reads(&f, cx, "gallery-meta", "1 picture");
+    click(&f, cx, "gallery-open-page");
+    assert_eq!(route(&f, cx), Some(Route::Page(gallery::PAGE.into())));
+    reads(&f, cx, "gallery-page-meta", "1 picture");
+    frame(&f, cx, |window, cx| window.press("escape", cx));
+    wait(cx, "back in the conversation", |cx| {
+        f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
+    });
+}
+
+#[gpui_kit::test]
+fn the_gallery_page_with_pictures_passes_the_audit(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| gallery::open(&session, cx));
+    // The pills, a covered tile's Show and its line all draw first.
+    shows(&f, cx, "gallery-page-channel-0");
+    shows(&f, cx, "gallery-page-item-0-show");
+    shows(&f, cx, "gallery-page-item-0-source");
+    let problems = cx
+        .update_window(f.window, |_, window, cx| {
+            crate::audit::audit("gallery", window, cx)
+        })
+        .unwrap();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[gpui_kit::test]
+fn the_gallery_page_follows_include_nsfw_from_another_device(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| gallery::open(&session, cx));
+    listed(&f, cx, "the gallery without NSFW", |r| {
+        param(r, "sensitive") == ["exclude"]
+    });
+    // Another device turns Include NSFW on: the page reads its pictures
+    // again with NSFW channels, and the switch shows it.
+    let before = requests(&f);
+    f.server.route(
+        "GET",
+        "/api/v1/app/preferences",
+        200,
+        json!({"preferences": {"contentViews": {"gallery": {"channelTags": [], "includeNsfw": true}}}}),
+    );
+    f.server.push(ircord_client::testing::frame(
+        4,
+        "client-preferences.updated",
+        &json!({"revision": "r2"}),
+    ));
+    listed_after(&f, cx, before, "the gallery with NSFW", |r| {
+        param(r, "scope") == ["server"] && param(r, "sensitive") == ["include"]
+    });
+    let window = f.window;
+    wait(cx, "the switch on", move |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find("gallery-include-nsfw")
+                    .is_some_and(|e| e.checked() == Some(true))
+            })
+            .unwrap_or(false)
+    });
 }

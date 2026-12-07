@@ -5,6 +5,7 @@
 ### New
 
 - Channel tags and server-wide views, as in the web client. Channel settings → Overview lets operators tag a channel as News or Gallery and choose whether it takes part in server-wide views (Auto, Include or Exclude); members see both read-only, with a line saying whether your server-wide views include the channel. Links without chosen channels is now the server-wide view: secret, private, invite-only and password-protected channels stay out unless their operators include them, and NSFW channels stay out until you turn on Include NSFW. `channel-tag:` narrows Links and search to tagged channels, Links keeps its tag filter and Include NSFW in your account's preferences, and the channel guide shows each channel's tags. Open views follow a channel's tags, NSFW mark, participation, hiding modes and membership as they change. It needs a server updated for it.
+- A Gallery page: the pictures and GIFs posted in your server-wide channels tagged Gallery, newest first, or in the gallery channels you choose above them. Channels marked NSFW stay out until you turn on Include NSFW, which is kept in your account's preferences, and sensitive pictures stay covered until you show them. It opens from Gallery in the sidebar, under Links, and from a channel's own gallery; a picture opens in the viewer, and the line under it jumps to its post.
 
 ### Fixed
 

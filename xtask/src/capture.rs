@@ -29,6 +29,7 @@
 //! tag picker, Server-wide views and what they mean), the server-wide Links
 //! view with a `channel-tag:` filter, a tag no channel has, and the view
 //! following the channel's operators excluding it.
+//! `CAPTURE_ONLY=gallery` tags two channels Gallery (one NSFW), posts picture links and captures the Gallery page, with Include NSFW and with no tagged channel.
 //! `CAPTURE_ONLY=bots` adds a bot to the account over HTTP and captures Settings → Bots
 //! (the backend needs a home network, so it runs as for `e2ee`).
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
@@ -376,6 +377,79 @@ print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "captur
   sleep 3
   shot tags-6-links-excluded
   stop_app tags
+  exit 0
+fi
+
+# `CAPTURE_ONLY=gallery`: the Gallery page. #capture is tagged Gallery and
+# gets three picture links over HTTP; #capture-nsfw (joined with /join) is
+# tagged Gallery and marked NSFW and gets one. The page (the sidebar row
+# under Links) shows #capture's pictures; Include NSFW, turned on in the
+# account's preferences over HTTP as another device would, adds the NSFW
+# channel's picture under its cover, which Show then uncovers; with both
+# channels untagged the page says no channel is tagged Gallery. The
+# pictures are public images the backend reads over the internet.
+if [ "${CAPTURE_ONLY:-}" = gallery ]; then
+  channel_id() {
+    curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/bootstrap" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == sys.argv[1]][0]["id"])' "$1"
+  }
+  settings() {
+    curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "$2" "$SERVER/api/v1/conversations/$1/channel-settings" \
+      || echo "note: the backend refused the channel settings $2"
+  }
+  post() {
+    curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "{\"clientId\":\"capture-gallery-$3\",\"text\":\"$2\"}" "$SERVER/api/v1/conversations/$1/messages"
+  }
+  RAW=https://raw.githubusercontent.com/github/explore/main/topics
+  CAPTURE_ID=$(channel_id capture)
+  settings "$CAPTURE_ID" '{"tags":["gallery"]}'
+  post "$CAPTURE_ID" "Rust $RAW/rust/rust.png" 1
+  post "$CAPTURE_ID" "Python $RAW/python/python.png" 2
+  post "$CAPTURE_ID" "Go $RAW/go/go.png" 3
+  xdotool windowfocus --sync "$WIN"
+  # A command typed out in full takes Enter twice: the first takes it.
+  xdotool type --delay 30 "/join #capture-nsfw"
+  xdotool key Return
+  sleep 0.5
+  xdotool key Return
+  sleep 4
+  NSFW_ID=$(channel_id capture-nsfw)
+  settings "$NSFW_ID" '{"tags":["gallery"],"nsfw":true}'
+  post "$NSFW_ID" "Ruby $RAW/ruby/ruby.png" 4
+  sleep 3
+  xdotool mousemove --window "$WIN" ${GALLERY_X:-57} ${GALLERY_Y:-228} click 1
+  sleep 6
+  shot gallery-1-server-wide
+  # What the link-media service made of the first picture, if it shows none.
+  curl -sS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/links?conversation=$CAPTURE_ID&kind=image" \
+    >"$OUT/gallery-links.json" || true
+  python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1]))["items"][0]["sources"][0]
+print(s["conversationId"], s["messageId"], s["url"])' "$OUT/gallery-links.json" | {
+    read -r conv msg url
+    curl -sS -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "{\"url\":\"$url\"}" "$SERVER/api/v1/conversations/$conv/messages/$msg/link-media" \
+      >"$OUT/gallery-link-media.json" || true
+  }
+  curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d '{"preferences":{"contentViews":{"gallery":{"channelTags":[],"includeNsfw":true}}}}' \
+    "$SERVER/api/v1/app/preferences" || echo "note: the backend refused the preferences"
+  sleep 5
+  shot gallery-2-include-nsfw
+  # The NSFW channel's picture is the newest, the first tile: its Show.
+  xdotool mousemove --window "$WIN" ${SHOW_X:-314} ${SHOW_Y:-310} click 1
+  sleep 3
+  shot gallery-3-shown
+  settings "$CAPTURE_ID" '{"tags":[]}'
+  settings "$NSFW_ID" '{"tags":[]}'
+  sleep 4
+  shot gallery-4-no-channels
+  stop_app gallery
   exit 0
 fi
 
@@ -812,7 +886,9 @@ pub fn run(root: &Path) -> Result<()> {
     )?;
     let e2ee = std::env::var("CAPTURE_ONLY")
         .is_ok_and(|o| o == "e2ee" || o == "e2ee-group" || o == "admin-locked" || o == "bots");
-    let backend = Backend::start_with(root, e2ee)?;
+    // The gallery needs pictures in its link previews.
+    let media = std::env::var("CAPTURE_ONLY").is_ok_and(|o| o == "gallery");
+    let backend = Backend::start_with_media(root, e2ee, media)?;
     let mut extra = backend.network_args();
     extra.extend([
         "-v".into(),
