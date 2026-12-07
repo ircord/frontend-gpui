@@ -19,6 +19,9 @@ pub enum Route {
     Drafts,
     /// Links shared in a conversation, or everywhere when `None`.
     Links(Option<String>),
+    /// Links from channels tagged news: one channel's, or every server-wide
+    /// news channel's when `None`.
+    News(Option<String>),
     Settings,
     /// A page a feature defines beyond the ones above.
     Page(SharedString),
@@ -33,6 +36,7 @@ pub enum PaneKind {
     Saved,
     Drafts,
     Links,
+    News,
     Settings,
     Page(SharedString),
 }
@@ -49,6 +53,7 @@ impl Route {
             Route::Saved => PaneKind::Saved,
             Route::Drafts => PaneKind::Drafts,
             Route::Links(_) => PaneKind::Links,
+            Route::News(_) => PaneKind::News,
             Route::Settings => PaneKind::Settings,
             Route::Page(id) => PaneKind::Page(id.clone()),
         })
@@ -172,6 +177,7 @@ mod tests {
     fn panes() {
         assert_eq!(conv("a").pane(), None);
         assert_eq!(Route::Links(None).pane(), Some(PaneKind::Links));
+        assert_eq!(Route::News(None).pane(), Some(PaneKind::News));
         assert_eq!(conv("a").conversation(), Some("a"));
     }
 }

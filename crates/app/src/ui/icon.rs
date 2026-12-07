@@ -11,6 +11,7 @@ gpui_kit::assets::icon_assets!(
     [
         Lock,
         LockOpen,
+        Newspaper,
         Paperclip,
         Send,
         ShieldAlert,

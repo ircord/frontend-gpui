@@ -30,6 +30,10 @@
 //! view with a `channel-tag:` filter, a tag no channel has, and the view
 //! following the channel's operators excluding it.
 //! `CAPTURE_ONLY=gallery` tags two channels Gallery (one NSFW), posts picture links and captures the Gallery page, with Include NSFW and with no tagged channel.
+//! `CAPTURE_ONLY=news-view` tags `#capture` as News, shares three links in
+//! it and captures News: the server-wide feed, the channel's own News from
+//! its pill, its stories hidden once the channel is marked NSFW, and the
+//! feed after the tag is taken off again.
 //! `CAPTURE_ONLY=bots` adds a bot to the account over HTTP and captures Settings → Bots
 //! (the backend needs a home network, so it runs as for `e2ee`).
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
@@ -450,6 +454,52 @@ print(s["conversationId"], s["messageId"], s["url"])' "$OUT/gallery-links.json" 
   sleep 4
   shot gallery-4-no-channels
   stop_app gallery
+  exit 0
+fi
+
+# `CAPTURE_ONLY=news-view`: News. The account opened #capture, so it is its
+# operator: the channel gets the News tag and three links over HTTP. News
+# (the sidebar row under Links) shows the server-wide feed, then the
+# channel's own News from its pill, then its stories hidden behind their
+# notice once the channel is marked NSFW over HTTP; last the tag comes off
+# and the open view follows to its empty state.
+if [ "${CAPTURE_ONLY:-}" = news-view ]; then
+  CONVERSATION=$(curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/bootstrap" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "capture"][0]["id"])')
+  settings() {
+    curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "$1" "$SERVER/api/v1/conversations/$CONVERSATION/channel-settings" \
+      || echo "note: the backend refused the channel settings $1"
+  }
+  say() {
+    curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "{\"clientId\":\"capture-news-$1\",\"text\":\"$2\"}" \
+      "$SERVER/api/v1/conversations/$CONVERSATION/messages"
+  }
+  settings '{"tags":["news"]}'
+  say 1 "Release notes: https://ircord.com"
+  say 2 "the spec, for reference https://www.rfc-editor.org/rfc/rfc1459"
+  say 3 "worth a read https://github.com/ircord"
+  say 4 "again: https://ircord.com"
+  sleep 3
+  xdotool windowfocus --sync "$WIN"
+  xdotool mousemove --window "$WIN" ${NEWS_X:-57} ${NEWS_Y:-228} click 1
+  sleep 4
+  shot news-view-1-server-wide
+  xdotool mousemove --window "$WIN" ${PILL_X:-470} ${PILL_Y:-150} click 1
+  sleep 3
+  shot news-view-2-channel
+  settings '{"nsfw":true}'
+  sleep 3
+  shot news-view-3-nsfw-hidden
+  xdotool mousemove --window "$WIN" ${ALL_X:-380} ${ALL_Y:-150} click 1
+  sleep 2
+  settings '{"tags":[],"nsfw":false}'
+  sleep 3
+  shot news-view-4-untagged
+  stop_app news-view
   exit 0
 fi
 
