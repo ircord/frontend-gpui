@@ -48,6 +48,7 @@ pub const CATALOGS: &[(&str, &str)] = &[
         "link_previews",
         include_str!("../../i18n/en/link_previews.ftl"),
     ),
+    ("link_cards", include_str!("../../i18n/en/link_cards.ftl")),
     ("emoji", include_str!("../../i18n/en/emoji.ftl")),
     ("drafts", include_str!("../../i18n/en/drafts.ftl")),
     (

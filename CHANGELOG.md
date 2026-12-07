@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Settings → Experimental, with "Play YouTube here" (off by default): YouTube links play inside the message, one at a time, paused when scrolled away, with IRCord's own web engine instead of opening the browser; whatever the engine cannot play opens in the browser as before. It stays unavailable until a version of IRCord includes the engine.
+
 ## v0.16.0 — 2026-12-07
 
 ### New

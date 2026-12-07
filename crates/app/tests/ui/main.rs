@@ -56,3 +56,4 @@ mod timeline;
 mod updates;
 mod uploads;
 mod video;
+mod web_player;
