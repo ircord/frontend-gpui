@@ -27,6 +27,7 @@ pub mod message_actions;
 pub mod mode_lists;
 pub mod moderation;
 pub mod network_form;
+pub mod news;
 pub mod onboarding;
 pub mod parties;
 pub mod profile;
@@ -75,6 +76,7 @@ pub fn init(cx: &mut App) {
     desktop::init(cx);
     links::init(cx);
     gallery::init(cx);
+    news::init(cx);
     audio_card::init(cx);
     video::init(cx);
     updates::init(cx);

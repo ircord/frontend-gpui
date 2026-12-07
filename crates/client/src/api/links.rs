@@ -140,6 +140,21 @@ impl LinkFilter {
         }
     }
 
+    /// The News view (after the web's core News): the links of channels
+    /// tagged [`NEWS_TAG`], of every kind. Without chosen `conversations` it
+    /// is the server-wide News, without sensitive channels unless
+    /// `include_nsfw`; chosen ones are their own News, which keeps only
+    /// those still tagged news.
+    pub fn news(conversations: Vec<String>, include_nsfw: bool) -> Self {
+        let include_nsfw = include_nsfw && conversations.is_empty();
+        Self {
+            conversations,
+            channel_tags: vec![NEWS_TAG.to_string()],
+            include_nsfw,
+            ..Self::default()
+        }
+    }
+
     /// Whether this is the server-wide view: no channel is chosen. It lists
     /// the channels that take part in server-wide views (see
     /// `inServerViews`), without sensitive ones unless Include NSFW is on.
@@ -216,6 +231,10 @@ pub const LINKS_VIEW: &str = "links";
 pub const GALLERY_VIEW: &str = "gallery";
 /// The built-in channel tag whose channels fill the gallery page.
 pub const GALLERY_TAG: &str = "gallery";
+/// The built-in channel tag whose channels' links make up News.
+pub const NEWS_TAG: &str = "news";
+/// The view name News stores its Include NSFW switch under in `contentViews`.
+pub const NEWS_VIEW: &str = "news";
 /// The account's preferences keep at most this many views.
 const MAX_VIEWS: usize = 20;
 
@@ -342,6 +361,14 @@ pub fn channels_with(list: &[ChannelTagUse], ids: &[String]) -> BTreeSet<String>
 /// Only known once the server's list is read.
 pub fn no_tagged_channel(list: Option<&[ChannelTagUse]>, active: &[String]) -> bool {
     list.is_some_and(|list| !active.is_empty() && channels_with(list, active).is_empty())
+}
+
+/// Your joined channels tagged news, from the server's list, or `None` when
+/// the server offers no news tag (News then has nothing to list).
+pub fn news_channels(list: &[ChannelTagUse]) -> Option<&[String]> {
+    list.iter()
+        .find(|tag| tag.id == NEWS_TAG)
+        .map(|tag| tag.conversation_ids.as_slice())
 }
 
 /// Whether a tag filter is worth offering: some of your channels have a tag.
@@ -873,6 +900,54 @@ fn is_key(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn news_asks_for_the_news_tag_server_wide_or_in_chosen_channels() {
+        let server = LinkFilter::news(Vec::new(), false);
+        assert_eq!(
+            server.query(None, 30),
+            vec![
+                ("scope", "server".to_string()),
+                ("sensitive", "exclude".to_string()),
+                ("channelTag", "news".to_string()),
+                ("limit", "30".to_string()),
+            ],
+            "every kind of link, from server-wide news channels without NSFW"
+        );
+        assert!(
+            LinkFilter::news(Vec::new(), true)
+                .query(None, 30)
+                .contains(&("sensitive", "include".to_string()))
+        );
+        // A channel's own News: no scope or sensitivity, still the tag, so a
+        // channel that loses it lists nothing.
+        let own = LinkFilter::news(vec!["c1".into()], true);
+        assert!(!own.include_nsfw);
+        assert_eq!(
+            own.query(None, 30),
+            vec![
+                ("conversation", "c1".to_string()),
+                ("channelTag", "news".to_string()),
+                ("limit", "30".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn news_channels_come_from_the_news_tag() {
+        let tag = |id: &str, ids: &[&str]| ChannelTagUse {
+            id: id.into(),
+            built_in: true,
+            conversation_ids: ids.iter().map(|s| s.to_string()).collect(),
+        };
+        let list = vec![tag("gallery", &["c2"]), tag("news", &["c1", "c3"])];
+        assert_eq!(
+            news_channels(&list),
+            Some(&["c1".to_string(), "c3".to_string()][..])
+        );
+        assert_eq!(news_channels(&[tag("gallery", &["c2"])]), None);
+        assert_eq!(news_channels(&[tag("news", &[])]), Some(&[][..]));
+    }
 
     #[test]
     fn the_query_repeats_channels_and_kinds() {

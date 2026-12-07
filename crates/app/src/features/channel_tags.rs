@@ -1,5 +1,5 @@
 //! The server's channel tags (`GET /api/v1/channel-tags`), shared by the
-//! links view, search, channel settings, the channel guide and the welcome
+//! links view, News, search, channel settings, the channel guide and the welcome
 //! list, after `useChannelTags.ts` and
 //! `viewsChanged` in the web client.
 //!
@@ -126,6 +126,22 @@ impl ChannelTags {
     /// The server's list, once read.
     pub fn list(&self) -> Option<&[ChannelTagUse]> {
         self.list.as_deref()
+    }
+
+    /// Whether the last read failed and no list is known: the server may not
+    /// offer channel tags.
+    pub fn failed(&self) -> bool {
+        self.list.is_none() && !self.loading && self.failed.is_some()
+    }
+
+    /// Read the list again now, as a person asked.
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
+        self.wanted = true;
+        self.failed = None;
+        if !self.loading {
+            self.load(cx);
+        }
+        cx.notify();
     }
 
     /// The list, or none while it is read.

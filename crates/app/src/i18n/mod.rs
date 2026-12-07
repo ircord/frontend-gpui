@@ -72,6 +72,7 @@ pub const CATALOGS: &[(&str, &str)] = &[
         "channel_tags",
         include_str!("../../i18n/en/channel_tags.ftl"),
     ),
+    ("news_view", include_str!("../../i18n/en/news_view.ftl")),
     ("emotes", include_str!("../../i18n/en/emotes.ftl")),
     ("audit", include_str!("../../i18n/en/audit.ftl")),
     ("media", include_str!("../../i18n/en/media.ftl")),

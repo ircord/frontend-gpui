@@ -141,6 +141,7 @@ fn tab_reaches_every_control_in_every_view(cx: &mut TestAppContext) {
         ("saved", Route::Saved),
         ("drafts", Route::Drafts),
         ("links", Route::Links(None)),
+        ("news", Route::News(None)),
         (
             "network set-up",
             Route::Page(network_form::SETUP_PAGE.into()),

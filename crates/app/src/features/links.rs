@@ -25,8 +25,8 @@
 //! ("Links in this channel") and a key. The list is read again each time
 //! the view opens, so a link posted meanwhile is never missing.
 //!
-//! The channel gallery (`gallery.rs`) shares the list, the previews and the
-//! covers below.
+//! The channel gallery (`gallery.rs`) and News (`news.rs`) share the list,
+//! the previews, the covers and the posts dialog below.
 
 use crate::features::channel_tags::{
     ChannelTags, find as find_tag, get as channel_tags, name as tag_name,
@@ -606,6 +606,105 @@ pub(crate) fn jump(
         &source.message_id,
         window,
         cx,
+    );
+}
+
+/// The dialog listing a card's posts, each jumping to its message.
+pub(crate) fn open_posts(
+    session: &Entity<Session>,
+    card: &LinkCard,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = catalog::link_title(&card.url);
+    let sources = card.sources.clone();
+    let earlier = card.count - card.sources.len() as i64;
+    let session = session.clone();
+    ui::dialog::open(
+        window,
+        cx,
+        t!("links-view-posts-of", title = title),
+        move |dialog, _, cx| {
+            let theme = theme::get(cx).clone();
+            let client = session.read(cx).client().cloned();
+            let Some(client) = client else {
+                return dialog;
+            };
+            let w = client.read();
+            let rows = sources.iter().enumerate().map(|(j, source)| {
+                let (author, place) = (author(&w, source), place(&w, &source.conversation_id));
+                let label = t!(
+                    "links-view-jump",
+                    author = author.clone(),
+                    place = place.clone()
+                );
+                let (session, source) = (session.clone(), source.clone());
+                div()
+                    .id(ElementId::Name(format!("links-post-{j}").into()))
+                    .test_support()
+                    .role(Role::Button)
+                    .reachable(&theme)
+                    .aria_label(SharedString::from(label))
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover({
+                        let hover = theme.hover;
+                        move |d| d.bg(hover)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(author),
+                            )
+                            .child(div().text_color(theme.muted).child(place))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.faint)
+                                    .child(when(&source.posted_at)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted)
+                            .truncate()
+                            .child(source.excerpt.clone()),
+                    )
+                    .on_click(move |_, window, cx| {
+                        ui::dialog::close(window, cx);
+                        jump(&session, &source, window, cx);
+                    })
+            });
+            dialog.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(rows)
+                    .when(earlier > 0, |d| {
+                        d.child(div().px_2().pt_1().text_xs().text_color(theme.muted).child(
+                            if earlier == 1 {
+                                t!("links-view-earlier-post-one").to_string()
+                            } else {
+                                t!("links-view-earlier-posts", count = earlier)
+                            },
+                        ))
+                    }),
+            )
+        },
     );
 }
 
@@ -1222,92 +1321,7 @@ impl LinksView {
     }
 
     fn open_posts(&self, card: &LinkCard, window: &mut Window, cx: &mut App) {
-        let title = catalog::link_title(&card.url);
-        let sources = card.sources.clone();
-        let earlier = card.count - card.sources.len() as i64;
-        let session = self.session.clone();
-        ui::dialog::open(
-            window,
-            cx,
-            t!("links-view-posts-of", title = title),
-            move |dialog, _, cx| {
-                let theme = theme::get(cx).clone();
-                let client = session.read(cx).client().cloned();
-                let Some(client) = client else {
-                    return dialog;
-                };
-                let w = client.read();
-                let rows = sources.iter().enumerate().map(|(j, source)| {
-                    let (author, place) = (author(&w, source), place(&w, &source.conversation_id));
-                    let label = t!(
-                        "links-view-jump",
-                        author = author.clone(),
-                        place = place.clone()
-                    );
-                    let (session, source) = (session.clone(), source.clone());
-                    div()
-                        .id(ElementId::Name(format!("links-post-{j}").into()))
-                        .test_support()
-                        .role(Role::Button)
-                        .reachable(&theme)
-                        .aria_label(SharedString::from(label))
-                        .px_2()
-                        .py_1p5()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover({
-                            let hover = theme.hover;
-                            move |d| d.bg(hover)
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .text_sm()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text)
-                                        .child(author),
-                                )
-                                .child(div().text_color(theme.muted).child(place))
-                                .child(div().flex_1())
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.faint)
-                                        .child(when(&source.posted_at)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted)
-                                .truncate()
-                                .child(source.excerpt.clone()),
-                        )
-                        .on_click(move |_, window, cx| {
-                            ui::dialog::close(window, cx);
-                            jump(&session, &source, window, cx);
-                        })
-                });
-                dialog.child(div().flex().flex_col().gap_0p5().children(rows).when(
-                    earlier > 0,
-                    |d| {
-                        d.child(div().px_2().pt_1().text_xs().text_color(theme.muted).child(
-                            if earlier == 1 {
-                                t!("links-view-earlier-post-one").to_string()
-                            } else {
-                                t!("links-view-earlier-posts", count = earlier)
-                            },
-                        ))
-                    },
-                ))
-            },
-        );
+        open_posts(&self.session, card, window, cx);
     }
 
     #[allow(clippy::too_many_arguments)]

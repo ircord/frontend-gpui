@@ -39,6 +39,8 @@ pub mod conversation {
     /// Only this client: the channel's links and gallery browse its history.
     pub const LINKS: i32 = 302;
     pub const GALLERY: i32 = 303;
+    /// Only this client so far: a channel tagged news reads as a feed.
+    pub const NEWS: i32 = 304;
 
     /// Leave a channel or a group, close a direct conversation.
     pub const LEAVE: i32 = 900;
