@@ -513,7 +513,7 @@ impl JoinView {
         }
         for tag in &channel.tags {
             name = name.child(badge(
-                crate::features::links::tag_name(tag),
+                crate::features::channel_tags::name(tag),
                 theme.muted,
                 theme,
             ));

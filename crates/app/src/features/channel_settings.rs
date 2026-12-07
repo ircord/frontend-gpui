@@ -35,9 +35,9 @@ use ircord_client::format;
 use ircord_client::irc::{ChannelRights, Prefixes, channel_rights_for, channel_target};
 use ircord_client::store::{Changes, Connection, server_log};
 
+use crate::features::channel_tags::{ChannelTags, get as channel_tags, name as tag_name};
 use crate::features::commands;
 use crate::features::create_channel::mode_text;
-use crate::features::links::{ChannelTags, channel_tags, tag_name};
 use crate::features::mode_lists::ModeListView;
 use crate::features::registration::RegistrationView;
 use crate::registry::{self, ConversationCtx, MenuItem};
@@ -346,8 +346,50 @@ pub struct ChannelSettingsView {
     seen_tags: Vec<String>,
     /// Counts tag edits sent, so an older answer never replaces a newer one.
     tag_sent: u64,
+    /// The newest tag edit whose answer was put into the workspace.
+    tag_applied: u64,
+    /// The server-wide views choice and the NSFW mark being sent.
+    views_sending: Sending<c::ChannelSettingsPatchBodyServerViews>,
+    nsfw_sending: Sending<bool>,
     tags: Option<Entity<ChannelTags>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A value sent to the server and not answered yet: it shows in place of
+/// the confirmed one, until the newest edit's answer is in.
+struct Sending<T> {
+    value: Option<T>,
+    sent: u64,
+}
+
+impl<T> Default for Sending<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            sent: 0,
+        }
+    }
+}
+
+impl<T: Copy> Sending<T> {
+    /// `value` is being sent: returns its number.
+    fn start(&mut self, value: T) -> u64 {
+        self.sent += 1;
+        self.value = Some(value);
+        self.sent
+    }
+
+    /// Edit `sent` is answered: the newest one's answer ends the wait.
+    fn done(&mut self, sent: u64) {
+        if sent == self.sent {
+            self.value = None;
+        }
+    }
+
+    /// What to show: the value being sent, else `confirmed`.
+    fn or(&self, confirmed: T) -> T {
+        self.value.unwrap_or(confirmed)
+    }
 }
 
 impl ChannelSettingsView {
@@ -457,6 +499,9 @@ impl ChannelSettingsView {
             tag_edits: TagEdits::default(),
             seen_tags,
             tag_sent: 0,
+            tag_applied: 0,
+            views_sending: Sending::default(),
+            nsfw_sending: Sending::default(),
             tags,
             _subscriptions: subscriptions,
         };
@@ -580,6 +625,78 @@ impl ChannelSettingsView {
         );
     }
 
+    /// Like [`Self::change_shared`], then `done` once the answer is in.
+    fn send_shared(
+        &mut self,
+        body: c::ChannelSettingsPatchBody,
+        done: impl FnOnce(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        let conversation = self.conversation.clone();
+        let request = client
+            .request(move |api| async move { api.channel_settings(&conversation, &body).await });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(conversation)) => client.change(|w| put(w, conversation)),
+                    Ok(Err(e)) => {
+                        let notice = e.to_string();
+                        client.change(|_| Changes {
+                            notices: vec![notice],
+                            ..Default::default()
+                        })
+                    }
+                    Err(e) => {
+                        let notice = e.to_string();
+                        client.change(|_| Changes {
+                            notices: vec![notice],
+                            ..Default::default()
+                        })
+                    }
+                }
+                done(this);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Choose whether the channel takes part in server-wide views.
+    fn set_server_views(
+        &mut self,
+        value: c::ChannelSettingsPatchBodyServerViews,
+        cx: &mut Context<Self>,
+    ) {
+        let sent = self.views_sending.start(value);
+        self.send_shared(
+            c::ChannelSettingsPatchBody {
+                server_views: Some(value),
+                ..Default::default()
+            },
+            move |v| v.views_sending.done(sent),
+            cx,
+        );
+    }
+
+    /// Mark the channel NSFW, or not.
+    fn set_nsfw(&mut self, on: bool, cx: &mut Context<Self>) {
+        let sent = self.nsfw_sending.start(on);
+        self.send_shared(
+            c::ChannelSettingsPatchBody {
+                nsfw: Some(on),
+                ..Default::default()
+            },
+            move |v| v.nsfw_sending.done(sent),
+            cx,
+        );
+    }
+
     /// The channel's tags as the server last confirmed them.
     fn shared_tags(&self, cx: &App) -> Vec<String> {
         self.client(cx)
@@ -621,10 +738,12 @@ impl ChannelSettingsView {
             let result = request.await;
             this.update(cx, |this, cx| {
                 let failed = match result {
-                    // The newest edit's answer holds every earlier one; an
-                    // older answer arriving late would undo it.
+                    // An answer holds every edit before it: one older than
+                    // an answer already put would undo it, but an older
+                    // success still counts when a newer edit failed.
                     Ok(Ok(conversation)) => {
-                        if sent == this.tag_sent {
+                        if sent > this.tag_applied {
+                            this.tag_applied = sent;
                             client.change(|w| put(w, conversation));
                         }
                         false
@@ -1100,16 +1219,22 @@ impl ChannelSettingsView {
                 .ok();
             },
         );
-        let nsfw = shared.as_ref().is_some_and(|s| s.nsfw);
+        // A value being sent shows until it is answered, so a quick second
+        // click builds on it rather than on the last confirmed one.
+        let nsfw = self
+            .nsfw_sending
+            .or(shared.as_ref().is_some_and(|s| s.nsfw));
 
         // Server-wide views and channel tags.
         use c::ChannelSettingsPatchBodyServerViews as PV;
         use c::ChannelSettingsServerViews as SV;
-        let views = match shared.as_ref().map(|s| s.server_views) {
-            Some(SV::Include) => PV::Include,
-            Some(SV::Exclude) => PV::Exclude,
-            _ => PV::Auto,
-        };
+        let views = self
+            .views_sending
+            .or(match shared.as_ref().map(|s| s.server_views) {
+                Some(SV::Include) => PV::Include,
+                Some(SV::Exclude) => PV::Exclude,
+                _ => PV::Auto,
+            });
         let this = cx.entity().downgrade();
         let server_views = choices(
             "channel-settings-server-views",
@@ -1131,16 +1256,7 @@ impl ChannelSettingsView {
                 if value == views {
                     return;
                 }
-                this.update(cx, |v, cx| {
-                    v.change_shared(
-                        c::ChannelSettingsPatchBody {
-                            server_views: Some(value),
-                            ..Default::default()
-                        },
-                        cx,
-                    )
-                })
-                .ok();
+                this.update(cx, |v, cx| v.set_server_views(value, cx)).ok();
             },
         );
         let current_tags = self
@@ -1273,16 +1389,7 @@ impl ChannelSettingsView {
                     .accessibility_label(t!("channel-settings-nsfw"))
                     .on_click(move |on: &bool, _, cx| {
                         let on = *on;
-                        this.update(cx, |v, cx| {
-                            v.change_shared(
-                                c::ChannelSettingsPatchBody {
-                                    nsfw: Some(on),
-                                    ..Default::default()
-                                },
-                                cx,
-                            )
-                        })
-                        .ok();
+                        this.update(cx, |v, cx| v.set_nsfw(on, cx)).ok();
                     })
                     .into_any_element(),
             ))

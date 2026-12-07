@@ -743,6 +743,113 @@ fn operators_tag_the_channel_and_choose_its_server_wide_views(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn an_in_order_success_survives_a_later_refused_edit(cx: &mut TestAppContext) {
+    let f = open(cx, "@", |server| {
+        server.route(
+            "GET",
+            "/api/v1/channel-tags",
+            200,
+            json!({"tags": [
+                {"id": "news", "builtIn": true, "conversationIds": []},
+                {"id": "gallery", "builtIn": true, "conversationIds": []}
+            ]}),
+        );
+        server.route_fn(
+            "PUT",
+            "/api/v1/conversations/c-general/channel-settings",
+            |r| {
+                let body = r.json();
+                let mut c = workspace("@").conversations.remove(0);
+                let s = c.channel_settings.as_mut().unwrap();
+                if let Some(tags) = body["tags"].as_array() {
+                    if tags.len() != 1 {
+                        // The second edit is refused at once.
+                        return Reply::json(403, json!({"error": "operators only"}));
+                    }
+                    // The first succeeds, but its answer is slow.
+                    std::thread::sleep(Duration::from_millis(400));
+                    s.tags = tags
+                        .iter()
+                        .map(|t| t.as_str().unwrap().to_string())
+                        .collect();
+                }
+                Reply::json(200, serde_json::to_value(c).unwrap())
+            },
+        );
+    });
+    open_settings(&f, cx, Tab::Overview);
+    wait_for(&f, cx, "channel-settings-tag-news");
+    click(&f, cx, "channel-settings-tag-news");
+    click(&f, cx, "channel-settings-tag-gallery");
+    let path = "/api/v1/conversations/c-general/channel-settings";
+    f.server.wait_for_nth("PUT", path, 2, WAIT);
+    wait(cx, "the first edit's answer put", |cx| {
+        let session = f.session.read(cx);
+        let w = session.client().unwrap().read();
+        w.conversation("c-general")
+            .and_then(|c| c.channel_settings.as_ref())
+            .is_some_and(|s| s.tags == ["news"])
+    });
+}
+
+#[gpui_kit::test]
+fn quick_second_clicks_build_on_the_value_being_sent(cx: &mut TestAppContext) {
+    let f = open(cx, "@", |server| {
+        server.route("GET", "/api/v1/channel-tags", 200, json!({"tags": []}));
+        server.route_fn(
+            "PUT",
+            "/api/v1/conversations/c-general/channel-settings",
+            |r| {
+                // Every answer is slow, so the second click comes before it.
+                std::thread::sleep(Duration::from_millis(300));
+                let body = r.json();
+                let mut c = workspace("@").conversations.remove(0);
+                let s = c.channel_settings.as_mut().unwrap();
+                if body["serverViews"] == "include" {
+                    s.server_views = ChannelSettingsServerViews::Include;
+                }
+                if body["nsfw"] == true {
+                    s.nsfw = true;
+                }
+                Reply::json(200, serde_json::to_value(c).unwrap())
+            },
+        );
+    });
+    open_settings(&f, cx, Tab::Overview);
+    let path = "/api/v1/conversations/c-general/channel-settings";
+    // Include, then Auto again before Include is answered: both are sent.
+    wait_for(&f, cx, "channel-settings-tags-none");
+    click(&f, cx, "channel-settings-server-views-1");
+    click(&f, cx, "channel-settings-server-views-0");
+    f.server.wait_for_nth("PUT", path, 2, WAIT);
+    let sent: Vec<_> = f
+        .server
+        .requests_to("PUT", path)
+        .iter()
+        .map(|r| r.json())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"serverViews": "include"}),
+            json!({"serverViews": "auto"})
+        ]
+    );
+    // NSFW on, then off again before it is answered.
+    click(&f, cx, "channel-settings-nsfw");
+    click(&f, cx, "channel-settings-nsfw");
+    f.server.wait_for_nth("PUT", path, 4, WAIT);
+    let sent: Vec<_> = f
+        .server
+        .requests_to("PUT", path)
+        .iter()
+        .skip(2)
+        .map(|r| r.json())
+        .collect();
+    assert_eq!(sent, [json!({"nsfw": true}), json!({"nsfw": false})]);
+}
+
+#[gpui_kit::test]
 fn members_see_the_tags_and_server_wide_views_read_only(cx: &mut TestAppContext) {
     let f = open(cx, "", |server| {
         server.route("GET", "/api/v1/channel-tags", 200, json!({"tags": []}));

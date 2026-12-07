@@ -37,8 +37,10 @@ use ircord_client::search_filter::{
 };
 use ircord_client::store::Workspace;
 
+use crate::features::channel_tags::{
+    ChannelTags, find as find_tag, get as channel_tags, name as tag_name,
+};
 use crate::features::inbox;
-use crate::features::links::{ChannelTags, channel_tags, find_tag, tag_name};
 use crate::registry::{self, HeaderCtx, KeyDefault, Pane, Panel, PanelCtx, Slot};
 use crate::route::{PaneKind, Route};
 use crate::session::{Session, SessionEvent};

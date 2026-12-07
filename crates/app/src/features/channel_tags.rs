@@ -1,5 +1,6 @@
 //! The server's channel tags (`GET /api/v1/channel-tags`), shared by the
-//! links view, search and channel settings, after `useChannelTags.ts` and
+//! links view, search, channel settings, the channel guide and the welcome
+//! list, after `useChannelTags.ts` and
 //! `viewsChanged` in the web client.
 //!
 //! One [`ChannelTags`] per signed-in client keeps the tag list and watches
@@ -12,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use ircord_client::Client;
@@ -24,8 +26,8 @@ use crate::session::{Session, SessionEvent};
 /// A channel tag's name: built-in tags are translated, others show their ID.
 pub(crate) fn name(id: &str) -> String {
     match id {
-        "news" => t!("links-view-channel-tag-news").to_string(),
-        "gallery" => t!("links-view-channel-tag-gallery").to_string(),
+        "news" => t!("channel-tags-news").to_string(),
+        "gallery" => t!("channel-tags-gallery").to_string(),
         other => other.to_string(),
     }
 }
@@ -38,7 +40,6 @@ pub(crate) fn find<'a>(list: &'a [ChannelTagUse], typed: &str) -> Option<&'a Cha
 }
 
 pub(crate) struct ChannelTags {
-    session: Entity<Session>,
     client: Weak<Client>,
     /// The server's list; `None` until read, or while it can't be.
     list: Option<Vec<ChannelTagUse>>,
@@ -49,44 +50,67 @@ pub(crate) struct ChannelTags {
     pub generation: u64,
     classes: HashMap<String, ViewClass>,
     request: u64,
+    /// When the last read failed: it is tried again on a later workspace
+    /// change, at most once per [`RETRY`].
+    failed: Option<Instant>,
     _subscription: Subscription,
 }
 
-/// The one for the signed-in client.
-struct Shared(Entity<ChannelTags>);
+/// How long a failed read of the list waits before a later workspace
+/// change tries it again (a new connection tries at once).
+pub const RETRY: Duration = Duration::from_secs(3);
+
+/// One per session, so two windows signed in at once keep their own.
+#[derive(Default)]
+struct Shared(HashMap<EntityId, Entity<ChannelTags>>);
 impl Global for Shared {}
 
 /// The channel tags of `session`'s client, made on first use.
 pub(crate) fn get(session: &Entity<Session>, cx: &mut App) -> Option<Entity<ChannelTags>> {
     let client = session.read(cx).client()?.clone();
-    if let Some(Shared(tags)) = cx.try_global::<Shared>()
-        && tags
-            .read(cx)
-            .client
-            .upgrade()
-            .is_some_and(|c| Rc::ptr_eq(&c, &client))
-        && tags.read(cx).session == *session
-    {
-        return Some(tags.clone());
+    let key = session.entity_id();
+    let found = cx
+        .default_global::<Shared>()
+        .0
+        .get(&key)
+        .cloned()
+        .filter(|tags| {
+            tags.read(cx)
+                .client
+                .upgrade()
+                .is_some_and(|c| Rc::ptr_eq(&c, &client))
+        });
+    if let Some(tags) = found {
+        return Some(tags);
     }
-    let tags = cx.new(|cx| ChannelTags::new(session.clone(), &client, cx));
-    cx.set_global(Shared(tags.clone()));
+    let tags = cx.new(|cx| ChannelTags::new(session, &client, cx));
+    // Drop the ones whose client is gone (signed out, window closed).
+    let mut shared = std::mem::take(cx.default_global::<Shared>());
+    shared.0.retain(|_, t| t.read(cx).client.strong_count() > 0);
+    shared.0.insert(key, tags.clone());
+    cx.set_global(shared);
     Some(tags)
 }
 
 impl ChannelTags {
-    fn new(session: Entity<Session>, client: &Rc<Client>, cx: &mut Context<Self>) -> Self {
+    fn new(session: &Entity<Session>, client: &Rc<Client>, cx: &mut Context<Self>) -> Self {
         let classes = catalog::view_classes(&client.read().conversations);
-        let subscription =
-            cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
-                SessionEvent::Changed(changes) if changes.sidebar || changes.reset => {
-                    this.conversations_changed(cx)
+        let subscription = cx.subscribe(session, |this, _, event: &SessionEvent, cx| match event {
+            SessionEvent::Changed(changes) => {
+                if changes.sidebar || changes.reset {
+                    this.conversations_changed(cx);
                 }
-                SessionEvent::Connection => this.ensure(cx),
-                _ => {}
-            });
+                // A list that could not be read is tried again.
+                this.ensure(cx);
+            }
+            SessionEvent::Connection => {
+                // A new connection tries a failed read again at once.
+                this.failed = None;
+                this.ensure(cx);
+            }
+            _ => {}
+        });
         Self {
-            session,
             client: Rc::downgrade(client),
             list: None,
             loading: false,
@@ -94,6 +118,7 @@ impl ChannelTags {
             generation: 0,
             classes,
             request: 0,
+            failed: None,
             _subscription: subscription,
         }
     }
@@ -115,7 +140,8 @@ impl ChannelTags {
     }
 
     fn ensure(&mut self, cx: &mut Context<Self>) {
-        if self.wanted && self.list.is_none() && !self.loading {
+        let waiting = self.failed.is_some_and(|at| at.elapsed() < RETRY);
+        if self.wanted && self.list.is_none() && !self.loading && !waiting {
             self.load(cx);
         }
     }
@@ -155,8 +181,12 @@ impl ChannelTags {
                 this.loading = false;
                 // A list that can't be read leaves the last one; the server
                 // checks the chosen tags and explains one it doesn't know.
-                if let Ok(Ok(list)) = result {
-                    this.list = Some(list.tags);
+                match result {
+                    Ok(Ok(list)) => {
+                        this.list = Some(list.tags);
+                        this.failed = None;
+                    }
+                    _ => this.failed = Some(Instant::now()),
                 }
                 cx.notify();
             })

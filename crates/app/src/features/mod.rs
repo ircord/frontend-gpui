@@ -8,6 +8,7 @@ use gpui_kit::App;
 pub mod admin;
 pub mod audio_card;
 pub mod channel_settings;
+pub mod channel_tags;
 pub mod commands;
 pub mod connection;
 pub mod create_channel;

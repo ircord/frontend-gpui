@@ -9,6 +9,8 @@
 ### Fixed
 
 - Typing a filter into Links key by key (`in:`, `type:`, `channel-tag:`) no longer searches for the filter's name as text once typing pauses.
+- Text typed into Settings → Emotes → Discover and deleted again before the search starts is no longer searched for.
+- A quick second click on a channel's Mark as NSFW switch turns it back off instead of being lost.
 
 ## v0.15.0 — 2026-12-02
 

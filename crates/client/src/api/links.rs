@@ -90,7 +90,8 @@ impl Api {
 /// What the links view (or the gallery) asks the catalog for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LinkFilter {
-    /// Channels to keep links from; none keeps every channel.
+    /// Channels to keep links from; none is the server-wide view (no
+    /// hidden channels, NSFW only with `include_nsfw`).
     pub conversations: Vec<String>,
     /// A network to keep links from, used only when no channel is chosen.
     pub network: String,
@@ -1149,6 +1150,35 @@ mod tests {
             ["gallery", "links"],
             "a malformed view name is dropped"
         );
+        store_view(&mut prefs, "news", &StoredView::default());
+        assert_eq!(
+            stored_view(Some(&prefs), "news"),
+            StoredView::default(),
+            "a view stored with NSFW left out reads so"
+        );
+    }
+
+    #[test]
+    fn the_view_being_stored_stays_when_there_are_too_many() {
+        let mut prefs = ClientPreferences {
+            content_views: Some(
+                (0..MAX_VIEWS)
+                    .map(|n| (format!("view{n:02}"), ContentView::default()))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        store_view(&mut prefs, "aaa", &StoredView::default());
+        let views = prefs.content_views.as_ref().unwrap();
+        assert_eq!(views.len(), MAX_VIEWS);
+        assert!(views.contains_key("aaa"), "the view being stored stays");
+        let last = format!("view{:02}", MAX_VIEWS - 1);
+        assert!(!views.contains_key(&last), "the last name made room");
+        // Storing a view that comes last by name keeps it, too.
+        store_view(&mut prefs, "zzz", &StoredView::default());
+        let views = prefs.content_views.as_ref().unwrap();
+        assert_eq!(views.len(), MAX_VIEWS);
+        assert!(views.contains_key("zzz") && views.contains_key("aaa"));
     }
 
     fn tag(id: &str, channels: &[&str]) -> ChannelTagUse {
@@ -1326,6 +1356,21 @@ mod tests {
         );
         let mut untoggle = TagEdits::default();
         assert!(untoggle.toggle(&["news".into()], "news").is_empty());
+
+        // Every edit is answered but the channel's tags have not arrived
+        // yet: the sent list stays until they do.
+        let mut waiting = TagEdits::default();
+        let first = waiting.toggle(&shared, "news");
+        let second = waiting.toggle(&shared, "gallery");
+        waiting.settled(&shared, &first, false);
+        waiting.settled(&shared, &second, false);
+        assert_eq!(
+            waiting.current(&shared),
+            ["gallery", "news"],
+            "kept until the server's tags arrive"
+        );
+        waiting.shared_changed();
+        assert!(waiting.current(&shared).is_empty());
     }
 
     #[test]
