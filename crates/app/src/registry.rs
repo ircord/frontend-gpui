@@ -131,6 +131,30 @@ pub struct PlayableCtx {
     pub page: String,
 }
 
+/// A provider's player behind a link (YouTube and others), offered to
+/// [`Registry::embeds`] before the link's player card is drawn.
+#[derive(Clone)]
+pub struct EmbedCtx {
+    pub session: Entity<Session>,
+    pub conversation: String,
+    pub message: String,
+    /// Unique within the window: the element ID prefix to use.
+    pub key: String,
+    /// The link as posted: what "open in the browser" opens.
+    pub page: String,
+    /// The provider's player document (the server's widget URL).
+    pub player: String,
+    pub provider: String,
+    /// The video's title, else the site's.
+    pub title: String,
+    /// The site's name (`youtube.com`).
+    pub site: String,
+    /// A still to show before playing, through the server's cache.
+    pub thumbnail: Option<String>,
+    /// Width divided by height, when the server knows it.
+    pub aspect: Option<f32>,
+}
+
 /// A message in the timeline.
 #[derive(Clone)]
 pub struct MessageCtx {
@@ -892,6 +916,10 @@ pub struct Registry {
     /// player). The first slot that gives an element replaces the file or
     /// link card; with none, the card draws as before.
     pub playables: List<Slot<PlayableCtx>>,
+    /// Draws a provider's player behind a link in the message. The first
+    /// slot that gives an element replaces the link's player card; with
+    /// none, the card draws as before.
+    pub embeds: List<Slot<EmbedCtx>>,
 }
 
 impl Global for Registry {}
@@ -906,6 +934,13 @@ impl Registry {
 /// playable draws it.
 pub fn playable(ctx: &PlayableCtx, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let slots = get(cx).playables.to_vec();
+    slots.iter().find_map(|slot| (slot.render)(ctx, window, cx))
+}
+
+/// The first registered embed's element for `ctx`, or `None` when no
+/// embed draws it.
+pub fn embed(ctx: &EmbedCtx, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let slots = get(cx).embeds.to_vec();
     slots.iter().find_map(|slot| (slot.render)(ctx, window, cx))
 }
 

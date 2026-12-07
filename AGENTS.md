@@ -67,7 +67,9 @@ client; it never speaks IRC itself. Layout and commands are in
   container with `window.scroll` first.
   Composer slots and suggestion providers run while the composer is being
   updated: read its text and caret with `composer::typed`, never
-  `ctx.composer.read`. A view a slash command opens (`/list`, `/server`,
+  `ctx.composer.read`. The composer intercepts printable keys typed
+  anywhere: a focused element that takes keys itself puts `Input` in its
+  key context (`features/link_cards/view.rs`). A view a slash command opens (`/list`, `/server`,
   `/gif`…) is wired with `features::commands::on_view`. Never name the type
   `.test_support()` returns in a signature: it exists only in test builds, so
   the release (`.exe`) build fails; return `Stateful<Div>` or

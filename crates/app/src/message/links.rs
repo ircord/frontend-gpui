@@ -27,7 +27,7 @@ use ircord_client::store::link_media::{self, Linked, Preview};
 
 use crate::features::viewer::Media;
 use crate::message::attachments;
-use crate::registry::{self, MessageCtx, PlayableCtx, PlayableKind};
+use crate::registry::{self, EmbedCtx, MessageCtx, PlayableCtx, PlayableKind};
 use crate::theme::Theme;
 use crate::timeline::rows::{LinkCard, MessageRow};
 use crate::ui;
@@ -133,7 +133,8 @@ fn preview(
         Some(Preview::Ready { response, .. }) => match response.kind {
             LinkMediaResponseKind::Media => media(key, link, &response, ctx, theme, window, cx),
             LinkMediaResponseKind::File => file_card(key, link, &response, theme),
-            LinkMediaResponseKind::Widget => player_card(key, link, &response, theme),
+            LinkMediaResponseKind::Widget => embed(key, link, &response, ctx, window, cx)
+                .unwrap_or_else(|| player_card(key, link, &response, theme)),
             LinkMediaResponseKind::Card | LinkMediaResponseKind::Unknown => {
                 page_card(key, link, Some(&response), Status::Plain, theme)
             }
@@ -728,6 +729,55 @@ fn playable_card(key: &str, link: &LinkCard, r: &LinkMediaResponse, theme: &Them
         t!("link-previews-video").to_string()
     };
     open_card(key, "play", &link.url, &title, &detail, None, theme)
+}
+
+/// A provider's player as a registered embed draws it inline, or `None`
+/// for the card. Covered media is never offered.
+fn embed(
+    key: &str,
+    link: &LinkCard,
+    r: &LinkMediaResponse,
+    ctx: &MessageCtx,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let widget = r.widget.as_ref().filter(|w| w.external)?;
+    if registry::get(cx).embeds.is_empty() || attachments::hidden(ctx, &format!("link-{key}"), cx) {
+        return None;
+    }
+    let card = r.card.as_ref();
+    let site = card
+        .map(|c| c.site.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| link.title.clone());
+    let title = r
+        .title
+        .clone()
+        .or_else(|| card.map(|c| c.title.clone()))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| site.clone());
+    let aspect = widget
+        .aspect_ratio
+        .filter(|a| a.is_finite() && *a > 0.)
+        .map(|a| a as f32);
+    let embed = EmbedCtx {
+        session: ctx.session.clone(),
+        conversation: ctx.conversation.clone(),
+        message: ctx.message.clone(),
+        key: format!("link-{key}"),
+        page: link.url.clone(),
+        player: widget.url.clone(),
+        provider: r.provider.clone(),
+        title,
+        site,
+        thumbnail: widget
+            .thumbnail
+            .as_deref()
+            .or_else(|| card.and_then(|c| c.image.as_deref()))
+            .and_then(link_media::public_url),
+        aspect,
+    };
+    registry::embed(&embed, window, cx)
 }
 
 /// A player (YouTube, Vimeo and some fifty other sites): its picture and
