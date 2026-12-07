@@ -26,10 +26,11 @@ use ircord_client::api::networks;
 use ircord_client::commands::NickError;
 use ircord_client::commands::run::{nickname_error, nickname_limit};
 use ircord_client::contract::{
-    ChannelGuideChannelState, ChannelGuideView, ConversationKind, Member, NetworkUpdate,
-    ProfileUpdate,
+    ChannelGuideChannelState, ChannelGuideView, ChannelTagUse, ConversationKind, Member,
+    NetworkUpdate, ProfileUpdate,
 };
 
+use crate::features::channel_tags::{self, ChannelTags};
 use crate::session::Session;
 use crate::settings::profile::{self as pictures, AvatarChoice, Picture};
 use crate::theme::{self, Theme};
@@ -146,6 +147,9 @@ pub struct Onboarding {
     busy: Option<Busy>,
     nick_touched: bool,
     error: Option<String>,
+    /// The server's channel tags, read only to name an owner's tag the
+    /// guide lists.
+    tags: Option<(Entity<ChannelTags>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -223,6 +227,7 @@ impl Onboarding {
             busy: None,
             nick_touched: false,
             error: None,
+            tags: None,
             _subscriptions: subscriptions,
         };
         if view.profile.is_none() {
@@ -283,6 +288,11 @@ impl Onboarding {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 let first = this.guide.is_none() || matches!(this.guide, Some(Err(_)));
+                if let Ok(Ok(guide)) = &result
+                    && this.tags.is_none()
+                {
+                    this.tags = channel_tags::follow(&this.session, guide, cx);
+                }
                 this.guide = Some(match result {
                     Ok(Ok(guide)) => Ok(guide),
                     Ok(Err(e)) => Err(pictures::error_text(&e)),
@@ -816,6 +826,11 @@ impl Onboarding {
             .and_then(|c| c.read().network(&self.network).map(|n| n.name.clone()))
             .unwrap_or_else(|| "IRCord".into());
         let joined = self.joined(cx);
+        let tags: Vec<ChannelTagUse> = self
+            .tags
+            .as_ref()
+            .map(|(t, _)| t.read(cx).tags().to_vec())
+            .unwrap_or_default();
         let mut body = div()
             .id("onboarding-channels")
             .flex()
@@ -862,7 +877,7 @@ impl Onboarding {
                     .max_h(px(360.))
                     .overflow_y_scroll();
                 for section in channels::guide_sections(&guide.groups, &guide.entries) {
-                    list = list.child(self.section(&section, &joined, busy, &entity, theme));
+                    list = list.child(self.section(&section, &joined, &tags, busy, &entity, theme));
                 }
                 body = body.child(list);
             }
@@ -909,6 +924,7 @@ impl Onboarding {
         &self,
         section: &GuideSection,
         joined: &HashSet<String>,
+        tags: &[ChannelTagUse],
         busy: bool,
         entity: &Entity<Self>,
         theme: &Theme,
@@ -1006,9 +1022,12 @@ impl Onboarding {
                                     .when(channel.nsfw, |d| {
                                         d.child(tag(t!("profile-welcome-nsfw"), theme))
                                     })
-                                    .children(channel.tags.iter().map(|id| {
-                                        tag(&crate::features::channel_tags::name(id), theme)
-                                    })),
+                                    .children(
+                                        channel
+                                            .tags
+                                            .iter()
+                                            .map(|id| tag(&channel_tags::name(id, tags), theme)),
+                                    ),
                             )
                             .when(!about.is_empty(), |d| {
                                 d.child(

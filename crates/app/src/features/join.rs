@@ -28,6 +28,7 @@ use ircord_client::contract as c;
 use ircord_client::documents::PREFERENCES;
 use ircord_client::format;
 
+use crate::features::channel_tags::{self, ChannelTags};
 use crate::features::commands;
 use crate::features::shortcuts::JoinChannel;
 use crate::registry::{self, MenuItem, NetworkCtx, SidebarCtx, Slot};
@@ -130,6 +131,9 @@ pub struct JoinView {
     picked: Vec<String>,
     busy: bool,
     error: Option<SharedString>,
+    /// The server's channel tags, read only to name an owner's tag the
+    /// guide lists.
+    tags: Option<(Entity<ChannelTags>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -168,6 +172,7 @@ impl JoinView {
             picked: Vec::new(),
             busy: false,
             error: None,
+            tags: None,
             _subscriptions: subscriptions,
         };
         view.load_guide(cx);
@@ -201,7 +206,12 @@ impl JoinView {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.guide = match result {
-                    Ok(Ok(guide)) => Load::Ready(guide),
+                    Ok(Ok(guide)) => {
+                        if this.tags.is_none() {
+                            this.tags = channel_tags::follow(&this.session, &guide, cx);
+                        }
+                        Load::Ready(guide)
+                    }
                     Ok(Err(e)) => Load::Failed(e.to_string().into()),
                     Err(e) => Load::Failed(e.to_string().into()),
                 };
@@ -511,12 +521,33 @@ impl JoinView {
         if channel.nsfw {
             name = name.child(badge(t!("channels-guide-nsfw"), theme.danger, theme));
         }
-        for tag in &channel.tags {
-            name = name.child(badge(
-                crate::features::channel_tags::name(tag),
-                theme.muted,
-                theme,
-            ));
+        if !channel.tags.is_empty() {
+            let list = self
+                .tags
+                .as_ref()
+                .map(|(t, _)| t.read(cx).tags())
+                .unwrap_or_default();
+            let names: Vec<String> = channel
+                .tags
+                .iter()
+                .map(|tag| channel_tags::name(tag, list))
+                .collect();
+            name = name.child(
+                div()
+                    .id(ElementId::Name(
+                        format!(
+                            "join-guide-{}-tags",
+                            ch::guide_key(channel.channel.trim_start_matches('#'))
+                        )
+                        .into(),
+                    ))
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(names.join(", "))
+                    .flex()
+                    .gap_1()
+                    .children(names.into_iter().map(|n| badge(n, theme.muted, theme))),
+            );
         }
         div()
             .flex()

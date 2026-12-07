@@ -114,6 +114,46 @@ pub struct AdminChannelGuideInput {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AdminChannelTag {
+    /// The tag ships with IRCord. Owners can't rename or remove it.
+    #[serde(rename = "builtIn")]
+    pub built_in: bool,
+    /// How many channels on this server carry the tag.
+    pub channels: i64,
+    /// Stable tag ID. Channel settings, filters and stored views use it.
+    pub id: String,
+    /// The name an owner gave the tag. Built-in tags have none; clients translate them by ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdminChannelTagCreate {
+    /// Lowercase letters, digits and hyphens, starting with a letter or digit. The IDs nsfw, sfw, all, none and those that start with nsfw- are reserved. The ID can't change later.
+    pub id: String,
+    /// The name people see: visible characters, unique among owner tags ignoring case, and not news, gallery, nsfw, sfw, all or none.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdminChannelTagRename {
+    /// The name people see: visible characters, unique among owner tags ignoring case, and not news, gallery, nsfw, sfw, all or none.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdminChannelTags {
+    /// How many tags owners can add.
+    #[serde(rename = "maxOwnerTags")]
+    pub max_owner_tags: i64,
+    pub tags: Vec<AdminChannelTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AdminOverview {
     pub accounts: i64,
     /// SQLite allocated page bytes, excluding WAL and uploaded files.
@@ -1195,7 +1235,7 @@ pub struct ChannelTagList {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelTagUse {
-    /// The tag ships with IRCord and has a fixed meaning.
+    /// The tag ships with IRCord and has a fixed meaning. Tags that server owners add only filter.
     #[serde(rename = "builtIn")]
     pub built_in: bool,
     /// Your joined channels with this tag. Channels you are not in are never listed.
@@ -1203,6 +1243,9 @@ pub struct ChannelTagUse {
     pub conversation_ids: Vec<String>,
     /// Stable tag ID. Clients translate the names of built-in tags.
     pub id: String,
+    /// The name a server owner gave the tag. Built-in tags have none; clients translate them by ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

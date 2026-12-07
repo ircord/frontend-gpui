@@ -825,6 +825,102 @@ fn emoji_management_is_limited_to_chosen_accounts(cx: &mut TestAppContext) {
     assert_eq!(put.json(), json!({"restricted": true, "managers": []}));
 }
 
+fn tag_list(owner: &[(&str, &str, i64)]) -> Value {
+    let mut tags = vec![
+        json!({"id": "news", "builtIn": true, "channels": 2}),
+        json!({"id": "gallery", "builtIn": true, "channels": 0}),
+    ];
+    for (id, name, channels) in owner {
+        tags.push(json!({"id": id, "name": name, "builtIn": false, "channels": channels}));
+    }
+    json!({"maxOwnerTags": 32, "tags": tags})
+}
+
+#[gpui_kit::test]
+fn channel_tags_are_added_renamed_and_removed(cx: &mut TestAppContext) {
+    let path = "/api/v1/administration/channel-tags";
+    let f = open(cx, |server| {
+        server.route("GET", path, 200, tag_list(&[("food", "Food", 3)]));
+        server.route(
+            "POST",
+            path,
+            201,
+            tag_list(&[("food", "Food", 3), ("retro-games", "Retro Games", 0)]),
+        );
+        server.route_reply(
+            "PATCH",
+            "/api/v1/administration/channel-tags/*",
+            Reply::problem(422, "Another owner tag already has this name."),
+        );
+        server.route(
+            "DELETE",
+            "/api/v1/administration/channel-tags/*",
+            200,
+            tag_list(&[("retro-games", "Retro Games", 0)]),
+        );
+    });
+    page(&f, cx);
+    click(&f, cx, "admin-tab-tags");
+    // Built-in tags by their translated names, read-only.
+    reads(&f, cx, "admin-tag-news", "News (news), 2 channels");
+    reads(
+        &f,
+        cx,
+        "admin-tag-gallery",
+        "Gallery (gallery), No channels",
+    );
+    reads(&f, cx, "admin-tag-food", "Food (food), 3 channels");
+    assert!(gone(&f, cx, "admin-tag-news-rename"));
+    assert!(gone(&f, cx, "admin-tag-news-remove"));
+
+    // The name suggests the ID.
+    type_into(&f, cx, "admin-tags-new-name", "Retro Games");
+    click(&f, cx, "admin-tags-add");
+    let post = f.server.wait_for("POST", path, WAIT);
+    assert_eq!(
+        post.json(),
+        json!({"id": "retro-games", "name": "Retro Games"})
+    );
+    reads(&f, cx, "admin-tags-notice", "Added Retro Games.");
+    reads(
+        &f,
+        cx,
+        "admin-tag-retro-games",
+        "Retro Games (retro-games), No channels",
+    );
+
+    // A refusal shows the backend's reason.
+    type_into(&f, cx, "admin-tag-food-name", "Retro games");
+    click(&f, cx, "admin-tag-food-rename");
+    let patch = f
+        .server
+        .wait_for("PATCH", "/api/v1/administration/channel-tags/*", WAIT);
+    assert_eq!(patch.path, "/api/v1/administration/channel-tags/food");
+    assert_eq!(patch.json(), json!({"name": "Retro games"}));
+    reads(
+        &f,
+        cx,
+        "admin-tags-error",
+        "Another owner tag already has this name.",
+    );
+
+    // Removing asks first, saying how many channels lose the tag.
+    click(&f, cx, "admin-tag-food-remove");
+    reads(
+        &f,
+        cx,
+        "admin-tags-remove-confirm",
+        "Remove Food? It comes off 3 channels too.",
+    );
+    click(&f, cx, "admin-tags-remove-yes");
+    let delete = f
+        .server
+        .wait_for("DELETE", "/api/v1/administration/channel-tags/*", WAIT);
+    assert_eq!(delete.path, "/api/v1/administration/channel-tags/food");
+    reads(&f, cx, "admin-tags-notice", "Removed Food.");
+    assert!(gone(&f, cx, "admin-tag-food"));
+}
+
 #[gpui_kit::test]
 fn a_refused_request_closes_administration(cx: &mut TestAppContext) {
     let f = open(cx, |_| {});

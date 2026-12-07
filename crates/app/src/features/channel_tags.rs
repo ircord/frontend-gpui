@@ -23,20 +23,65 @@ use ircord_client::store::Connection;
 
 use crate::session::{Session, SessionEvent};
 
-/// A channel tag's name: built-in tags are translated, others show their ID.
-pub(crate) fn name(id: &str) -> String {
+/// A channel tag's name: built-in tags are translated, a server owner's
+/// show the name `list` gives them, and a tag the list doesn't name (not
+/// read yet, or just removed) shows its ID.
+pub(crate) fn name(id: &str, list: &[ChannelTagUse]) -> String {
     match id {
         "news" => t!("channel-tags-news").to_string(),
         "gallery" => t!("channel-tags-gallery").to_string(),
-        other => other.to_string(),
+        other => list
+            .iter()
+            .find(|t| t.id == other && !t.built_in)
+            .and_then(|t| t.name.as_deref())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(other)
+            .to_string(),
     }
+}
+
+/// The name Administration shows for a tag on the owners' list.
+pub(crate) fn admin_name(tag: &ircord_client::contract::AdminChannelTag) -> String {
+    let use_ = ChannelTagUse {
+        id: tag.id.clone(),
+        built_in: tag.built_in,
+        name: tag.name.clone(),
+        conversation_ids: Vec::new(),
+    };
+    name(&tag.id, std::slice::from_ref(&use_))
 }
 
 /// The tag a typed value names: its ID or its name, any case.
 pub(crate) fn find<'a>(list: &'a [ChannelTagUse], typed: &str) -> Option<&'a ChannelTagUse> {
     let typed = typed.trim();
-    list.iter()
-        .find(|t| t.id.eq_ignore_ascii_case(typed) || name(&t.id).eq_ignore_ascii_case(typed))
+    list.iter().find(|t| {
+        t.id.eq_ignore_ascii_case(typed) || name(&t.id, list).to_lowercase() == typed.to_lowercase()
+    })
+}
+
+/// Whether showing these tag IDs needs the server's list: some are not
+/// built-in, so only the list has their names.
+pub(crate) fn names_needed<S: AsRef<str>>(ids: &[S]) -> bool {
+    ids.iter()
+        .any(|id| !matches!(id.as_ref(), "news" | "gallery"))
+}
+
+/// For a view that shows the channel guide's tags, which it lists by ID
+/// only: when an owner's tag is among them, read the server's list and
+/// redraw the view when it arrives. Keep both while the view shows them.
+pub(crate) fn follow<V: 'static>(
+    session: &Entity<Session>,
+    guide: &ircord_client::contract::ChannelGuideView,
+    cx: &mut Context<V>,
+) -> Option<(Entity<ChannelTags>, Subscription)> {
+    let ids: Vec<&String> = guide.entries.iter().flat_map(|e| &e.tags).collect();
+    if !names_needed(&ids) {
+        return None;
+    }
+    let tags = get(session, cx)?;
+    tags.update(cx, |t, cx| t.want(cx));
+    let watch = cx.observe(&tags, |_, _, cx| cx.notify());
+    Some((tags, watch))
 }
 
 pub(crate) struct ChannelTags {
@@ -153,6 +198,18 @@ impl ChannelTags {
     pub fn want(&mut self, cx: &mut Context<Self>) {
         self.wanted = true;
         self.ensure(cx);
+    }
+
+    /// Read the list again now: a server owner changed it here (the server
+    /// sends no event for an added or renamed tag). Views ask the server
+    /// again too, since a removed tag no longer filters.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.failed = None;
+        self.generation += 1;
+        if self.wanted {
+            self.load(cx);
+        }
+        cx.notify();
     }
 
     fn ensure(&mut self, cx: &mut Context<Self>) {

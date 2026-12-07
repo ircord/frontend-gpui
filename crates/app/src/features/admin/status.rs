@@ -109,6 +109,9 @@ fn action(event: &c::OwnerEvent) -> String {
         "channel-guide-save" => t!("admin-audit-saved-guide"),
         "channel-guide-decline" => t!("admin-audit-declined-listing"),
         "emoji-management" => t!("admin-audit-emoji-management"),
+        "channel-tag-add" => t!("admin-audit-tag-added"),
+        "channel-tag-rename" => t!("admin-audit-tag-renamed"),
+        "channel-tag-remove" => t!("admin-audit-tag-removed"),
         "encryption-mode" => {
             let mode = match event.target.as_str() {
                 "experimental" => t!("admin-encryption-experimental"),

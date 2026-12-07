@@ -1262,13 +1262,12 @@ impl ChannelSettingsView {
         let current_tags = self
             .tag_edits
             .current(&shared.as_ref().map(|s| s.tags.clone()).unwrap_or_default());
-        let options = catalog::tag_options(
-            self.tags
-                .as_ref()
-                .map(|t| t.read(cx).tags())
-                .unwrap_or_default(),
-            &current_tags,
-        );
+        let list = self
+            .tags
+            .as_ref()
+            .map(|t| t.read(cx).tags().to_vec())
+            .unwrap_or_default();
+        let options = catalog::tag_options(&list, &current_tags);
         let mut tag_row = div()
             .id("channel-settings-tags-group")
             .test_support()
@@ -1279,7 +1278,7 @@ impl ChannelSettingsView {
             .gap_1p5();
         for id in &options {
             let on = current_tags.contains(id);
-            let name = tag_name(id);
+            let name = tag_name(id, &list);
             let label = if on {
                 t!("channel-settings-tag-on", tag = name.clone())
             } else {
