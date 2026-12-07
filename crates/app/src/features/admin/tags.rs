@@ -32,14 +32,27 @@ pub struct TagsPanel {
     new_id: Entity<InputState>,
     /// The ID was typed, so the name no longer suggests one.
     id_typed: bool,
-    /// A field per owner tag's name, with its ID; rebuilt when the list
-    /// changes.
-    names: Vec<(String, Entity<InputState>)>,
+    /// A field per owner tag's name, kept for as long as the tag is on the
+    /// list so focus and unsaved typing survive other rows' changes.
+    names: Vec<NameField>,
     names_stale: bool,
     /// Clear the add form at the next draw (it needs the window).
     clear_form: bool,
-    name_subscriptions: Vec<Subscription>,
+    /// Counts the reads and changes sent: an answer to a read that a later
+    /// read or a change overtook is dropped, so it can't put back an older
+    /// list.
+    request: u64,
     _subscriptions: Vec<Subscription>,
+}
+
+/// One owner tag's name field.
+struct NameField {
+    id: String,
+    /// The name the server last gave the tag; the field is set again only
+    /// when this changes.
+    saved: String,
+    input: Entity<InputState>,
+    _subscription: Subscription,
 }
 
 impl TagsPanel {
@@ -94,7 +107,7 @@ impl TagsPanel {
             names: Vec::new(),
             names_stale: true,
             clear_form: false,
-            name_subscriptions: Vec::new(),
+            request: 0,
             _subscriptions: subscriptions,
         };
         panel.load(cx);
@@ -106,10 +119,15 @@ impl TagsPanel {
             return;
         };
         self.loading = true;
+        self.request += 1;
+        let request = self.request;
         let task = client.request(|api| async move { api.administration_channel_tags().await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.request != request {
+                    return;
+                }
                 this.loading = false;
                 match result {
                     Ok(Ok(list)) => {
@@ -136,12 +154,14 @@ impl TagsPanel {
     }
 
     /// Wait for one change; on success take the list the server answers
-    /// with, say `done`, and have the open views read the tags again. A
-    /// refusal shows the backend's reason.
+    /// with, say `done`, run `succeeded` and have the open views read the
+    /// tags again. A refusal shows the backend's reason and changes nothing
+    /// else, so what was typed stays.
     fn finish(
         &mut self,
         task: tokio::task::JoinHandle<Result<c::AdminChannelTags, ApiError>>,
         done: String,
+        succeeded: impl FnOnce(&mut Self) + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = client(&self.session, cx) else {
@@ -155,11 +175,16 @@ impl TagsPanel {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.busy = false;
+                // The change's answer is the newest list: a read sent
+                // before it may be older.
+                this.request += 1;
+                this.loading = false;
                 match result {
                     Ok(Ok(list)) => {
                         this.adopt(list);
                         this.notice = Some(done);
                         this.removing = None;
+                        succeeded(this);
                         if let Some(tags) = channel_tags::get(&session, cx) {
                             tags.update(cx, |t, cx| t.refresh(cx));
                         }
@@ -191,15 +216,19 @@ impl TagsPanel {
             let (id, name) = (id.clone(), name.clone());
             client.request(move |api| async move { api.add_channel_tag(&id, &name).await })
         };
-        self.clear_form = true;
-        self.finish(task, t!("admin-tags-added", name = name.as_str()), cx);
+        self.finish(
+            task,
+            t!("admin-tags-added", name = name.as_str()),
+            |this| this.clear_form = true,
+            cx,
+        );
     }
 
     fn rename(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some((_, input)) = self.names.iter().find(|(t, _)| t == id) else {
+        let Some(field) = self.names.iter().find(|f| f.id == id) else {
             return;
         };
-        let name = input.read(cx).value().trim().to_string();
+        let name = field.input.read(cx).value().trim().to_string();
         if self.busy || name.is_empty() || Some(name.as_str()) == self.saved_name(id) {
             return;
         }
@@ -210,7 +239,12 @@ impl TagsPanel {
             let (id, name) = (id.to_string(), name.clone());
             client.request(move |api| async move { api.rename_channel_tag(&id, &name).await })
         };
-        self.finish(task, t!("admin-tags-renamed", name = name.as_str()), cx);
+        self.finish(
+            task,
+            t!("admin-tags-renamed", name = name.as_str()),
+            |_| {},
+            cx,
+        );
     }
 
     fn remove(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -225,7 +259,12 @@ impl TagsPanel {
             let id = id.to_string();
             client.request(move |api| async move { api.remove_channel_tag(&id).await })
         };
-        self.finish(task, t!("admin-tags-removed", name = name.as_str()), cx);
+        self.finish(
+            task,
+            t!("admin-tags-removed", name = name.as_str()),
+            |_| {},
+            cx,
+        );
     }
 
     fn ask_remove(&mut self, id: Option<String>, cx: &mut Context<Self>) {
@@ -262,7 +301,6 @@ impl TagsPanel {
         if !std::mem::take(&mut self.names_stale) {
             return;
         }
-        self.name_subscriptions.clear();
         let owned: Vec<(String, String)> = self
             .list
             .as_ref()
@@ -274,27 +312,42 @@ impl TagsPanel {
                     .collect()
             })
             .unwrap_or_default();
-        self.names = owned
-            .into_iter()
-            .map(|(id, name)| {
-                let input = cx.new(|cx| {
-                    let mut s =
-                        InputState::new(window, cx).placeholder(t!("admin-tags-name-placeholder"));
-                    s.set_value(name, window, cx);
-                    s
-                });
-                (id, input)
-            })
-            .collect();
-        for (id, input) in self.names.clone() {
-            self.name_subscriptions.push(cx.subscribe(
+        // Keep the field of every tag still listed, setting it only when
+        // its saved name changed; make fields for new tags, in list order.
+        let mut kept = std::mem::take(&mut self.names);
+        for (id, name) in owned {
+            if let Some(at) = kept.iter().position(|f| f.id == id) {
+                let mut field = kept.remove(at);
+                if field.saved != name {
+                    field
+                        .input
+                        .update(cx, |s, cx| s.set_value(name.clone(), window, cx));
+                    field.saved = name;
+                }
+                self.names.push(field);
+                continue;
+            }
+            let input = cx.new(|cx| {
+                let mut s =
+                    InputState::new(window, cx).placeholder(t!("admin-tags-name-placeholder"));
+                s.set_value(name.clone(), window, cx);
+                s
+            });
+            let rename_id = id.clone();
+            let subscription = cx.subscribe(
                 &input,
                 move |this: &mut Self, _, event: &InputEvent, cx| match event {
                     InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => this.rename(&id, cx),
+                    InputEvent::PressEnter { .. } => this.rename(&rename_id, cx),
                     _ => {}
                 },
-            ));
+            );
+            self.names.push(NameField {
+                id,
+                saved: name,
+                input,
+                _subscription: subscription,
+            });
         }
     }
 
@@ -355,7 +408,12 @@ impl TagsPanel {
                 );
             return row.child(line).into_any_element();
         }
-        let Some((_, input)) = self.names.iter().find(|(t, _)| *t == tag.id) else {
+        let Some(input) = self
+            .names
+            .iter()
+            .find(|f| f.id == tag.id)
+            .map(|f| f.input.clone())
+        else {
             return row.into_any_element();
         };
         let typed = input.read(cx).value().trim().to_string();
@@ -364,7 +422,7 @@ impl TagsPanel {
         line = line
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(input)
+                    Input::new(&input)
                         .id(ElementId::Name(format!("admin-tag-{}-name", tag.id).into()))
                         .aria_label(t!("admin-tags-name-of", id = tag.id.as_str())),
                 ),

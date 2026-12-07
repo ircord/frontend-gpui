@@ -51,12 +51,26 @@ pub(crate) fn admin_name(tag: &ircord_client::contract::AdminChannelTag) -> Stri
     name(&tag.id, std::slice::from_ref(&use_))
 }
 
-/// The tag a typed value names: its ID or its name, any case.
+/// The tag a typed value names, any case: its ID first, which is decisive
+/// (an owner's tag may be named like another tag's ID), then its name, then
+/// its name with hyphens for spaces, since a filter value ends at a space
+/// (`channel-tag:retro-games` for Retro Games).
 pub(crate) fn find<'a>(list: &'a [ChannelTagUse], typed: &str) -> Option<&'a ChannelTagUse> {
-    let typed = typed.trim();
-    list.iter().find(|t| {
-        t.id.eq_ignore_ascii_case(typed) || name(&t.id, list).to_lowercase() == typed.to_lowercase()
-    })
+    let typed = typed.trim().to_lowercase();
+    if typed.is_empty() {
+        return None;
+    }
+    let hyphenated = |name: &str| name.split_whitespace().collect::<Vec<_>>().join("-");
+    list.iter()
+        .find(|t| t.id.to_lowercase() == typed)
+        .or_else(|| {
+            list.iter()
+                .find(|t| name(&t.id, list).to_lowercase() == typed)
+        })
+        .or_else(|| {
+            list.iter()
+                .find(|t| hyphenated(&name(&t.id, list).to_lowercase()) == typed)
+        })
 }
 
 /// Whether showing these tag IDs needs the server's list: some are not
@@ -266,5 +280,48 @@ impl ChannelTags {
             .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find, name};
+    use ircord_client::contract::ChannelTagUse;
+
+    fn tag(id: &str, name: Option<&str>) -> ChannelTagUse {
+        ChannelTagUse {
+            id: id.into(),
+            built_in: name.is_none(),
+            conversation_ids: Vec::new(),
+            name: name.map(str::to_string),
+        }
+    }
+
+    fn found(list: &[ChannelTagUse], typed: &str) -> Option<String> {
+        find(list, typed).map(|t| t.id.clone())
+    }
+
+    #[test]
+    fn an_id_wins_over_a_name() {
+        // Owner tags may cross: one's name is the other's ID.
+        let list = [tag("food", Some("Cooking")), tag("cooking", Some("Food"))];
+        assert_eq!(found(&list, "cooking").as_deref(), Some("cooking"));
+        assert_eq!(found(&list, "FOOD").as_deref(), Some("food"));
+        assert_eq!(name("food", &list), "Cooking");
+    }
+
+    #[test]
+    fn a_name_of_several_words_is_typed_with_hyphens() {
+        let list = [
+            tag("news", None),
+            tag("food", Some("Cooking  Corner")),
+            tag("games", Some("Retro Games")),
+        ];
+        assert_eq!(found(&list, "cooking-corner").as_deref(), Some("food"));
+        assert_eq!(found(&list, "Retro-Games").as_deref(), Some("games"));
+        assert_eq!(found(&list, "retro games").as_deref(), Some("games"));
+        assert_eq!(found(&list, "News").as_deref(), Some("news"));
+        assert_eq!(found(&list, "retro"), None);
+        assert_eq!(found(&list, " "), None);
     }
 }
