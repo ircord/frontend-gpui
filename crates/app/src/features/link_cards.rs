@@ -6,11 +6,11 @@
 //!
 //! Players in the app (experimental, ircord/issues#246, off by default):
 //! with Settings → Experimental → "Play YouTube here" on, a YouTube link's
-//! card becomes a still with a play mark. Playing it starts the app's own
-//! web engine (a child process, `ircord --web-engine`) on the provider's
-//! embedded player and shows the engine's pictures in the message
-//! ([`view::PageView`]), with the pointer, wheel and keys passed through
-//! ([`wire`] is the protocol). Nothing is drawn over the player and
+//! card becomes a still with a play mark. Playing it opens a page in the
+//! app's own web engine on the provider's embedded player and shows the
+//! engine's pictures in the message ([`view::PageView`]), with the pointer,
+//! wheel and keys passed through (the protocol and the connection are
+//! `ircord_platform::web_engine`). Nothing is drawn over the player and
 //! nothing is added to it.
 //!
 //! - One plays at a time: playing claims `media::claim`, and another sound
@@ -19,8 +19,8 @@
 //! - Whatever the engine cannot run, the provider withholding the stream
 //!   included, shows today's card that opens the browser instead, and no
 //!   workaround is tried.
-//! - The engine is installed with [`install`]; a build without it never
-//!   offers the player and says so in the setting.
+//! - The engine is installed with [`install`]. Without it the player is
+//!   never offered and Settings has no Experimental section.
 
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
@@ -45,11 +45,9 @@ use crate::ui;
 use crate::ui::focus::Reachable;
 use crate::ui::icon::IconName;
 
-pub mod engine;
 pub mod view;
-pub mod wire;
 
-pub use engine::Connection;
+pub use ircord_platform::web_engine::{Connection, protocol};
 pub use view::PageView;
 
 /// The page's box is this wide; its height follows the player's shape.
@@ -68,20 +66,25 @@ pub type Launch = Rc<dyn Fn() -> Result<Connection, String>>;
 pub struct Engine(pub Launch);
 impl Global for Engine {}
 
-/// Use `launch` to open engine pages: [`child_process`] in the app, a
-/// stand-in in tests. Without it the player is never offered.
+/// Use `launch` to open engine pages (the engine's child process in the
+/// app, a stand-in in tests), and offer the setting. Without it the player
+/// is never offered.
 pub fn install(launch: Launch, cx: &mut App) {
     cx.set_global(Engine(launch));
+    registry::register(cx, |r| {
+        r.settings_sections.add(
+            SettingsSection::new("experimental", t!("link-cards-experimental"), settings)
+                .group(SettingsGroup::App)
+                .order(65)
+                .keywords(t!("link-cards-keywords").split(", "))
+                .row(
+                    SettingsRow::new("link-cards-inline-player", t!("link-cards-inline-player"))
+                        .description(t!("link-cards-inline-player-help"))
+                        .keywords(t!("link-cards-inline-player-keywords")),
+                ),
+        );
+    });
     cx.refresh_windows();
-}
-
-/// Pages in a child process: this executable started with
-/// [`engine::SWITCH`].
-pub fn child_process() -> Launch {
-    Rc::new(|| {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        Connection::child(&exe).map_err(|e| e.to_string())
-    })
 }
 
 /// Whether this build has a web engine.
@@ -143,17 +146,6 @@ pub fn init(cx: &mut App) {
     cx.default_global::<Failed>();
     registry::register(cx, |r| {
         r.embeds.add(Slot::new("web-engine", render));
-        r.settings_sections.add(
-            SettingsSection::new("experimental", t!("link-cards-experimental"), settings)
-                .group(SettingsGroup::App)
-                .order(65)
-                .keywords(t!("link-cards-keywords").split(", "))
-                .row(
-                    SettingsRow::new("link-cards-inline-player", t!("link-cards-inline-player"))
-                        .description(t!("link-cards-inline-player-help"))
-                        .keywords(t!("link-cards-inline-player-keywords")),
-                ),
-        );
     });
     // Another sound, video or page started: this page closes.
     cx.observe_global::<media::NowPlaying>(|cx| {
@@ -263,17 +255,7 @@ fn play(ctx: &EmbedCtx, window: &mut Window, cx: &mut App) {
     let scale = window.scale_factor();
     let label = SharedString::from(t!("link-cards-page", title = ctx.title.clone()));
     let (key, player) = (ctx.key.clone(), ctx.player.clone());
-    let view = cx.new(|cx| {
-        PageView::new(
-            key,
-            label,
-            connection,
-            &player,
-            (w as u32, h as u32),
-            scale,
-            cx,
-        )
-    });
+    let view = cx.new(|cx| PageView::new(key, label, connection, &player, (w, h), scale, cx));
     window.focus(&view.focus_handle(cx), cx);
     let runtime = ctx.session.read(cx).runtime.clone();
     let tick = ticker(ctx.key.clone(), runtime, cx);
@@ -287,17 +269,25 @@ fn play(ctx: &EmbedCtx, window: &mut Window, cx: &mut App) {
 }
 
 /// Whether `key` still plays; a page that failed is closed for the card.
+/// A new picture is drawn; one nothing draws hides the page.
 fn tick(key: &str, cx: &mut App) -> bool {
     let Some(view) = view_of(key, cx) else {
         return false;
     };
-    match view.read(cx).connection().failed() {
-        Some(why) => {
-            fail(key, &why, cx);
-            false
-        }
-        None => true,
+    let (failed, waiting) = {
+        let c = view.read(cx).connection();
+        (c.failed(), c.waiting())
+    };
+    if let Some(why) = failed {
+        fail(key, &why, cx);
+        return false;
     }
+    match waiting {
+        Some(w) if w > view::UNDRAWN => view.update(cx, |v, _| v.hide()),
+        Some(_) => view.update(cx, |_, cx| cx.notify()),
+        None => {}
+    }
+    true
 }
 
 /// Every [`TICK`] while `key` plays. The sleep runs on the session's
@@ -457,14 +447,8 @@ fn poster(ctx: &EmbedCtx, theme: &Theme) -> impl IntoElement + use<> {
 /// Settings → Experimental.
 fn settings(ctx: &SettingsCtx, _window: &mut Window, cx: &mut App) -> AnyElement {
     let theme = theme::get(cx).clone();
-    let has_engine = available(cx);
-    let on = has_engine && enabled(&ctx.session, cx);
+    let on = enabled(&ctx.session, cx);
     let session = ctx.session.clone();
-    let help = if has_engine {
-        t!("link-cards-inline-player-help")
-    } else {
-        t!("link-cards-inline-player-missing")
-    };
     div()
         .id("experimental-settings")
         .test_support()
@@ -481,10 +465,9 @@ fn settings(ctx: &SettingsCtx, _window: &mut Window, cx: &mut App) -> AnyElement
             ctx,
             "link-cards-inline-player",
             t!("link-cards-inline-player"),
-            Some(help.into()),
+            Some(t!("link-cards-inline-player-help").into()),
             Switch::new("link-cards-inline-player-switch")
                 .checked(on)
-                .disabled(!has_engine)
                 .accessibility_label(t!("link-cards-inline-player"))
                 .on_click(move |on, _, cx| {
                     set_enabled(&session, *on, cx);

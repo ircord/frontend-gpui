@@ -7,3 +7,4 @@ pub mod desktop;
 pub mod toast;
 pub mod update;
 pub mod video;
+pub mod web_engine;
