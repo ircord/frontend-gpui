@@ -1005,7 +1005,10 @@ impl Onboarding {
                                     )
                                     .when(channel.nsfw, |d| {
                                         d.child(tag(t!("profile-welcome-nsfw"), theme))
-                                    }),
+                                    })
+                                    .children(channel.tags.iter().map(|id| {
+                                        tag(&crate::features::links::tag_name(id), theme)
+                                    })),
                             )
                             .when(!about.is_empty(), |d| {
                                 d.child(

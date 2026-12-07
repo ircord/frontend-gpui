@@ -8,7 +8,7 @@ use ircord_app::route::Route;
 use ircord_client::testing::{CannedServer, Recorded, Reply};
 use serde_json::{Value, json};
 
-use crate::fixture::{Fixture, bootstrap, open_with, wait};
+use crate::fixture::{Fixture, bootstrap, open_with, snapshot, wait};
 
 fn source(message: &str, conversation: &str, url: &str, nsfw_known: bool) -> Value {
     json!({
@@ -49,7 +49,7 @@ fn serve(server: &CannedServer) {
                 "indexing": false})
         } else if kinds == ["image", "gif"] || kinds == ["image"] {
             json!({"items": pictures, "indexing": false})
-        } else if param(r, "q") == ["nothing"] {
+        } else if param(r, "q") == ["nothing"] || param(r, "channelTag") == ["gallery"] {
             json!({"items": [], "indexing": false})
         } else {
             json!({
@@ -329,4 +329,159 @@ fn a_channel_opens_its_own_links_and_its_gallery(cx: &mut TestAppContext) {
     // Closing the gallery leaves the channel.
     cx.update(|cx| gallery::toggle(&session, false, cx));
     assert!(gone(&f, cx, "gallery-panel"));
+}
+
+/// The server's channel tags: News on #general, Gallery on none of yours.
+fn serve_tags(server: &CannedServer) {
+    serve(server);
+    server.route(
+        "GET",
+        "/api/v1/channel-tags",
+        200,
+        json!({"tags": [
+            {"id": "news", "builtIn": true, "conversationIds": ["c-general"]},
+            {"id": "gallery", "builtIn": true, "conversationIds": []}
+        ]}),
+    );
+    server.route(
+        "GET",
+        "/api/v1/app/preferences",
+        200,
+        json!({"preferences": {}}),
+    );
+    server.route_fn("PUT", "/api/v1/app/preferences", |r| {
+        Reply::json(200, json!({"preferences": r.json()["preferences"]}))
+    });
+}
+
+/// Wait until the preferences saved `links`' filters as `want`.
+fn stored(f: &Fixture, cx: &mut TestAppContext, want: Value) {
+    wait(cx, &format!("links' filters stored as {want}"), |_| {
+        f.server
+            .requests_to("PUT", "/api/v1/app/preferences")
+            .last()
+            .is_some_and(|r| r.json()["preferences"]["contentViews"]["links"] == want)
+    });
+}
+
+#[gpui_kit::test]
+fn the_server_wide_view_filters_by_tag_and_nsfw_and_keeps_both(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, serve_tags);
+    bootstrap(&f, cx);
+    click(&f, cx, "sidebar-links");
+    listed(&f, cx, "the server-wide view without NSFW", |r| {
+        param(r, "scope") == ["server"]
+            && param(r, "sensitive") == ["exclude"]
+            && param(r, "conversation").is_empty()
+    });
+
+    // Include NSFW asks again and is stored.
+    click(&f, cx, "links-include-nsfw");
+    listed(&f, cx, "the server-wide view with NSFW", |r| {
+        param(r, "sensitive") == ["include"]
+    });
+    stored(&f, cx, json!({"channelTags": [], "includeNsfw": true}));
+
+    // A channel tag, by its name, narrows the list and is stored too.
+    shows(&f, cx, "links-start-channel-tag");
+    click(&f, cx, "links-filter");
+    // Typed key by key: the key before its colon is not searched for.
+    frame(&f, cx, |window, cx| window.input("channel-tag", cx));
+    frame(&f, cx, |window, cx| window.input(":News ", cx));
+    listed(&f, cx, "the news channels", |r| {
+        param(r, "channelTag") == ["news"] && param(r, "sensitive") == ["include"]
+    });
+    reads(
+        &f,
+        cx,
+        "links-chip-0",
+        "Remove the filter Channel tag: News",
+    );
+    stored(
+        &f,
+        cx,
+        json!({"channelTags": ["news"], "includeNsfw": true}),
+    );
+    reads(&f, cx, "links-card-0", "IRCord, the IRC client");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(
+        f.server
+            .requests_to("GET", "/api/v1/links")
+            .iter()
+            .all(|r| param(r, "q").is_empty()),
+        "a filter's key is never searched for"
+    );
+
+    // A tag none of your channels has says so.
+    click(&f, cx, "links-chip-0");
+    click(&f, cx, "links-filter");
+    frame(&f, cx, |window, cx| {
+        window.input("channel-tag:gallery ", cx)
+    });
+    reads(&f, cx, "links-empty", "No channel you’re in has this tag.");
+
+    // A channel's own view lists everything you hold there, without the
+    // stored tags or server scope.
+    let session = f.session.clone();
+    cx.update(|cx| links::open(&session, Some("c-general"), cx));
+    listed(&f, cx, "#general's own links", |r| {
+        param(r, "conversation") == ["c-general"]
+            && param(r, "scope").is_empty()
+            && param(r, "sensitive").is_empty()
+            && param(r, "channelTag").is_empty()
+    });
+    // Back to the server-wide view: its stored tag applies again.
+    click(&f, cx, "links-chip-0");
+    listed(&f, cx, "the server-wide view with its stored tag", |r| {
+        param(r, "scope") == ["server"] && param(r, "channelTag") == ["gallery"]
+    });
+}
+
+#[gpui_kit::test]
+fn only_classification_changes_read_the_list_again(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, serve_tags);
+    bootstrap(&f, cx);
+    click(&f, cx, "sidebar-links");
+    reads(&f, cx, "links-card-0", "IRCord, the IRC client");
+    wait(cx, "the tag list", |_| {
+        !f.server
+            .requests_to("GET", "/api/v1/channel-tags")
+            .is_empty()
+    });
+    let lists = |f: &Fixture| f.server.requests_to("GET", "/api/v1/links").len();
+    let tag_lists = |f: &Fixture| f.server.requests_to("GET", "/api/v1/channel-tags").len();
+    let before = (lists(&f), tag_lists(&f));
+    let mut general = snapshot()
+        .conversations
+        .into_iter()
+        .find(|c| c.id == "c-general")
+        .unwrap();
+    // An unread count is not classification: nothing is read again.
+    general.unread_count = 7;
+    f.server.push(ircord_client::testing::frame(
+        4,
+        "conversation.updated",
+        &general,
+    ));
+    // Its channel tags change: the list and the tags are read again.
+    general.channel_settings = Some(ircord_client::contract::ChannelSettings {
+        tags: vec!["news".into()],
+        ..Default::default()
+    });
+    f.server.push(ircord_client::testing::frame(
+        5,
+        "conversation.updated",
+        &general,
+    ));
+    wait(cx, "the list read again", |_| {
+        lists(&f) > before.0 && tag_lists(&f) > before.1
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(
+        (lists(&f), tag_lists(&f)),
+        (before.0 + 1, before.1 + 1),
+        "one change, one reload"
+    );
 }

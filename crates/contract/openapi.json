@@ -1516,6 +1516,14 @@
             ],
             "type": "string"
           },
+          "tags": {
+            "description": "Channel tags its operators chose from the server's tag list",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
+          },
           "topic": {
             "type": "string"
           }
@@ -1523,7 +1531,8 @@
         "required": [
           "channel",
           "state",
-          "nsfw"
+          "nsfw",
+          "tags"
         ],
         "type": "object"
       },
@@ -1968,6 +1977,23 @@
             "description": "Links from this channel contain sensitive content; false by default.",
             "type": "boolean"
           },
+          "serverViews": {
+            "description": "Whether the channel takes part in server-wide views. auto (default) takes part unless the channel is secret, private, invite-only or has a key; include and exclude override that.",
+            "enum": [
+              "auto",
+              "include",
+              "exclude"
+            ],
+            "type": "string"
+          },
+          "tags": {
+            "description": "Channel tags from the server's tag list (GET /api/v1/channel-tags): what the channel contributes to server-wide views, such as news or gallery.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
+          },
           "updatedAt": {
             "format": "date-time",
             "type": "string"
@@ -1980,7 +2006,9 @@
         "required": [
           "nsfw",
           "notifications",
-          "groupMentions"
+          "groupMentions",
+          "tags",
+          "serverViews"
         ],
         "type": "object"
       },
@@ -2015,8 +2043,75 @@
           },
           "nsfw": {
             "type": "boolean"
+          },
+          "serverViews": {
+            "enum": [
+              "auto",
+              "include",
+              "exclude"
+            ],
+            "type": "string"
+          },
+          "tags": {
+            "description": "Replaces the channel's tags with tags from GET /api/v1/channel-tags; an empty list removes them. An unknown tag rejects the request with 422.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
           }
         },
+        "type": "object"
+      },
+      "ChannelTagList": {
+        "additionalProperties": false,
+        "properties": {
+          "$schema": {
+            "description": "A URL to the JSON Schema for this object.",
+            "examples": [
+              "https://example.com/schemas/ChannelTagList.json"
+            ],
+            "format": "uri",
+            "readOnly": true,
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/ChannelTagUse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tags"
+        ],
+        "type": "object"
+      },
+      "ChannelTagUse": {
+        "additionalProperties": false,
+        "properties": {
+          "builtIn": {
+            "description": "The tag ships with IRCord and has a fixed meaning.",
+            "type": "boolean"
+          },
+          "conversationIds": {
+            "description": "Your joined channels with this tag. Channels you are not in are never listed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Stable tag ID. Clients translate the names of built-in tags.",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,23}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "builtIn",
+          "conversationIds"
+        ],
         "type": "object"
       },
       "ClientEvent": {
@@ -2037,6 +2132,14 @@
           },
           "channelGuideSeen": {
             "type": "boolean"
+          },
+          "contentViews": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ContentView"
+            },
+            "description": "Stored filters of each server-wide view, keyed by view name such as links, gallery or news. The channel selection is not stored.",
+            "maxProperties": 20,
+            "type": "object"
           },
           "events": {
             "enum": [
@@ -2478,6 +2581,27 @@
         ],
         "type": "object"
       },
+      "ContentView": {
+        "additionalProperties": false,
+        "properties": {
+          "channelTags": {
+            "description": "Channel tag IDs the view filters by",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "includeNsfw": {
+            "description": "The view's Include NSFW switch; off by default",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "Conversation": {
         "additionalProperties": false,
         "properties": {
@@ -2502,6 +2626,11 @@
           },
           "id": {
             "type": "string"
+          },
+          "inServerViews": {
+            "description": "The channel takes part in your server-wide views: you are joined, its shared settings are known, and its serverViews setting is include, or auto while the channel is neither secret, private, invite-only nor keyed. Unknown channel modes count as hidden. After a server restart it stays false until the channel is joined again. Always false for direct messages.",
+            "readOnly": true,
+            "type": "boolean"
           },
           "joined": {
             "type": "boolean"
@@ -2577,6 +2706,7 @@
           }
         },
         "required": [
+          "inServerViews",
           "memberModes",
           "modes",
           "id",
@@ -27856,6 +27986,153 @@
         ]
       }
     },
+    "/api/v1/channel-tags": {
+      "get": {
+        "description": "The server's channel tag list. Channel operators choose their channel's tags from it. For each tag, lists your joined channels that have it, for building tag filters and counts.",
+        "operationId": "list-channel-tags",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelTagList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Request failed; see the problem detail."
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "summary": "List channel tags",
+        "tags": [
+          "Chat"
+        ]
+      }
+    },
     "/api/v1/commands/{clientId}": {
       "delete": {
         "operationId": "discard-send",
@@ -30099,7 +30376,7 @@
     },
     "/api/v1/conversations/{id}/channel-settings": {
       "put": {
-        "description": "Changes shared notifications, group mentions and sensitive-content classification. Needs channel operator status or higher; every joined IRCord member receives the new values.",
+        "description": "Changes shared notifications, group mentions, sensitive-content classification, channel tags and participation in server-wide views. Fields the request omits keep their value. Needs channel operator status or higher; every joined IRCord member receives the new values.",
         "operationId": "update-channel-settings",
         "parameters": [
           {
@@ -42358,6 +42635,51 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "description": "all (default) keeps every conversation; server keeps only channels that take part in your server-wide views (see inServerViews)",
+            "explode": false,
+            "in": "query",
+            "name": "scope",
+            "schema": {
+              "description": "all (default) keeps every conversation; server keeps only channels that take part in your server-wide views (see inServerViews)",
+              "enum": [
+                "all",
+                "server"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep your joined channels that have one of these channel tags (repeat the parameter for several). An unknown tag rejects the request with 422.",
+            "explode": true,
+            "in": "query",
+            "name": "channelTag",
+            "schema": {
+              "description": "Keep your joined channels that have one of these channel tags (repeat the parameter for several). An unknown tag rejects the request with 422.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "exclude drops channels marked NSFW and channels whose classification is unknown. Defaults to exclude with scope=server and to include otherwise.",
+            "explode": false,
+            "in": "query",
+            "name": "sensitive",
+            "schema": {
+              "description": "exclude drops channels marked NSFW and channels whose classification is unknown. Defaults to exclude with scope=server and to include otherwise.",
+              "enum": [
+                "include",
+                "exclude"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -51020,6 +51342,51 @@
               "enum": [
                 "retained",
                 "upstream"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "all (default) keeps every conversation; server keeps only channels that take part in your server-wide views (see inServerViews)",
+            "explode": false,
+            "in": "query",
+            "name": "scope",
+            "schema": {
+              "description": "all (default) keeps every conversation; server keeps only channels that take part in your server-wide views (see inServerViews)",
+              "enum": [
+                "all",
+                "server"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Keep your joined channels that have one of these channel tags (repeat the parameter for several). An unknown tag rejects the request with 422.",
+            "explode": true,
+            "in": "query",
+            "name": "channelTag",
+            "schema": {
+              "description": "Keep your joined channels that have one of these channel tags (repeat the parameter for several). An unknown tag rejects the request with 422.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "exclude drops channels marked NSFW and channels whose classification is unknown. Defaults to exclude with scope=server and to include otherwise.",
+            "explode": false,
+            "in": "query",
+            "name": "sensitive",
+            "schema": {
+              "description": "exclude drops channels marked NSFW and channels whose classification is unknown. Defaults to exclude with scope=server and to include otherwise.",
+              "enum": [
+                "include",
+                "exclude"
               ],
               "type": "string"
             }

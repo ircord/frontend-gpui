@@ -10,7 +10,7 @@
 {"v":1,"type":"notification.routing","data":{"revision":"r1","deviceId":"d1","phase":"active","connectionId":"conn-1"}}
 {"v":1,"seq":1,"type":"message.created","data":{"id":"msg-1","conversationId":"c-a","senderId":"m-bob","text":"hello me","createdAt":"2026-11-21T10:00:00Z","kind":"message","reactions":[{"emoji":"👍","memberIds":["m-me"]}]}}
 {"v":1,"seq":2,"type":"message.updated","data":{"id":"msg-1","conversationId":"c-a","senderId":"m-bob","text":"hello me, edited","createdAt":"2026-11-21T10:00:00Z","editedAt":"2026-11-21T10:01:00Z","kind":"message","reactions":[]}}
-{"v":1,"seq":3,"type":"conversation.updated","data":{"id":"c-a","networkId":"n1","kind":"channel","name":"alpha","topic":"Welcome","modes":"nt","memberModes":{"m-me":"@"},"unreadCount":0,"mentionCount":0,"favorite":false,"memberIds":["m-me","m-bob"],"joined":true}}
+{"v":1,"seq":3,"type":"conversation.updated","data":{"id":"c-a","networkId":"n1","kind":"channel","name":"alpha","topic":"Welcome","modes":"nt","memberModes":{"m-me":"@"},"unreadCount":0,"mentionCount":0,"favorite":false,"memberIds":["m-me","m-bob"],"joined":true,"inServerViews":true}}
 {"v":1,"seq":4,"type":"conversation.counts","data":{"id":"c-a","unreadCount":4,"mentionCount":1,"unreadFrom":"msg-1"}}
 {"v":1,"seq":5,"type":"conversation.removed","data":{"id":"c-b"}}
 {"v":1,"seq":6,"type":"channel-services.updated","data":{"conversationId":"c-a"}}

@@ -1,9 +1,10 @@
 //! Message search filters (package FD1), as the web client has them in
 //! `shared/utils/search-filter.ts` and `composables/search/search-source.ts`:
-//! free text plus `from:`, `mentions:`, `in:`, `has:`, `before:`, `after:`,
-//! `on:` and `author:`. People and conversations are kept by ID; dates are
-//! local calendar days (`YYYY-MM-DD`) and become instants at local midnight
-//! only when the server is asked.
+//! free text plus `from:`, `mentions:`, `in:`, `channel-tag:`, `has:`,
+//! `before:`, `after:`, `on:` and `author:`. People and conversations are
+//! kept by ID, channel tags by tag ID; dates are local calendar days
+//! (`YYYY-MM-DD`) and become instants at local midnight only when the server
+//! is asked.
 //!
 //! Also here: the request's query pairs, where results come from (retained
 //! messages or the IRC server's own history), and the recent searches kept
@@ -17,6 +18,7 @@ use ircord_contract as c;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::api::links::{MAX_CHANNEL_TAGS, channel_tag_ids};
 use crate::config::ConfigDir;
 
 /// Kinds of content `has:` picks, in the order the filters list them.
@@ -86,6 +88,10 @@ pub struct Filters {
     /// Conversation IDs.
     #[serde(rename = "in")]
     pub in_: Vec<String>,
+    /// Channel tag IDs (`channel-tag:news`): keeps your joined channels with
+    /// one of them.
+    #[serde(rename = "channelTags", skip_serializing_if = "Vec::is_empty")]
+    pub channel_tags: Vec<String>,
     pub has: Vec<Has>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
@@ -103,6 +109,7 @@ pub enum Key {
     From,
     Mentions,
     In,
+    ChannelTag,
     Has,
     Before,
     After,
@@ -111,10 +118,11 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 8] = [
+    pub const ALL: [Key; 9] = [
         Key::From,
         Key::Mentions,
         Key::In,
+        Key::ChannelTag,
         Key::Has,
         Key::Before,
         Key::After,
@@ -127,6 +135,7 @@ impl Key {
             Key::From => "from",
             Key::Mentions => "mentions",
             Key::In => "in",
+            Key::ChannelTag => "channel-tag",
             Key::Has => "has",
             Key::Before => "before",
             Key::After => "after",
@@ -153,6 +162,7 @@ pub enum Chip {
     From(String),
     Mentions(String),
     In(String),
+    ChannelTag(String),
     Has(Has),
     Before(String),
     After(String),
@@ -166,6 +176,7 @@ impl Chip {
             Chip::From(_) => Key::From,
             Chip::Mentions(_) => Key::Mentions,
             Chip::In(_) => Key::In,
+            Chip::ChannelTag(_) => Key::ChannelTag,
             Chip::Has(_) => Key::Has,
             Chip::Before(_) => Key::Before,
             Chip::After(_) => Key::After,
@@ -180,6 +191,7 @@ impl Chip {
             Chip::From(v)
             | Chip::Mentions(v)
             | Chip::In(v)
+            | Chip::ChannelTag(v)
             | Chip::Before(v)
             | Chip::After(v)
             | Chip::On(v) => v,
@@ -195,6 +207,7 @@ impl Filters {
         self.from.len()
             + self.mentions.len()
             + self.in_.len()
+            + self.channel_tags.len()
             + self.has.len()
             + [&self.before, &self.after, &self.on]
                 .iter()
@@ -213,6 +226,7 @@ impl Filters {
         chips.extend(self.from.iter().cloned().map(Chip::From));
         chips.extend(self.mentions.iter().cloned().map(Chip::Mentions));
         chips.extend(self.in_.iter().cloned().map(Chip::In));
+        chips.extend(self.channel_tags.iter().cloned().map(Chip::ChannelTag));
         chips.extend(self.has.iter().copied().map(Chip::Has));
         chips.extend(self.before.clone().map(Chip::Before));
         chips.extend(self.after.clone().map(Chip::After));
@@ -227,6 +241,7 @@ impl Filters {
             Chip::From(v) => next.from.retain(|x| x != v),
             Chip::Mentions(v) => next.mentions.retain(|x| x != v),
             Chip::In(v) => next.in_.retain(|x| x != v),
+            Chip::ChannelTag(v) => next.channel_tags.retain(|x| x != v),
             Chip::Has(h) => next.has.retain(|x| x != h),
             Chip::Before(_) => next.before = None,
             Chip::After(_) => next.after = None,
@@ -237,13 +252,18 @@ impl Filters {
     }
 
     /// Add `chip`, once. A single day replaces a range and a range replaces
-    /// a single day.
+    /// a single day. At most [`MAX_CHANNEL_TAGS`] channel tags are kept.
     pub fn with(&self, chip: Chip) -> Filters {
         let mut next = self.without(&chip);
         match chip {
             Chip::From(v) => next.from.push(v),
             Chip::Mentions(v) => next.mentions.push(v),
             Chip::In(v) => next.in_.push(v),
+            Chip::ChannelTag(v) => {
+                if next.channel_tags.len() < MAX_CHANNEL_TAGS {
+                    next.channel_tags.push(v);
+                }
+            }
             Chip::Has(h) => next.has.push(h),
             Chip::Author(a) => next.author = Some(a),
             Chip::On(v) => {
@@ -264,12 +284,28 @@ impl Filters {
     }
 
     /// The same filters searching only `conversation` (a conversation's own
-    /// search, where there is no choice of where).
+    /// search, where there is no choice of where, and no channel tag).
     pub fn scoped(&self, conversation: &str) -> Filters {
         Filters {
             in_: vec![conversation.to_string()],
+            channel_tags: Vec::new(),
             ..self.clone()
         }
+    }
+
+    /// Without channel tags the server's list no longer offers (`offered`
+    /// is its tag IDs); `None` when nothing is dropped.
+    pub fn offered_tags_only(&self, offered: &[&str]) -> Option<Filters> {
+        let kept: Vec<String> = self
+            .channel_tags
+            .iter()
+            .filter(|id| offered.contains(&id.as_str()))
+            .cloned()
+            .collect();
+        (kept.len() != self.channel_tags.len()).then(|| Filters {
+            channel_tags: kept,
+            ..self.clone()
+        })
     }
 }
 
@@ -417,6 +453,7 @@ impl Query {
         pairs.extend(f.from.iter().map(|v| ("from", v.clone())));
         pairs.extend(f.mentions.iter().map(|v| ("mentions", v.clone())));
         pairs.extend(f.in_.iter().map(|v| ("conversationId", v.clone())));
+        pairs.extend(f.channel_tags.iter().map(|v| ("channelTag", v.clone())));
         pairs.extend(f.has.iter().map(|v| ("has", v.as_str().to_string())));
         let day = |value: &Option<String>, next: bool| {
             value
@@ -558,6 +595,7 @@ pub fn sanitize_recent(value: &Value) -> Vec<RecentSearch> {
                     from: strings(f.get("from")),
                     mentions: strings(f.get("mentions")),
                     in_: strings(f.get("in")),
+                    channel_tags: channel_tag_ids(&strings(f.get("channelTags"))),
                     has: strings(f.get("has"))
                         .iter()
                         .filter_map(|h| Has::parse(h))
@@ -937,5 +975,65 @@ mod tests {
         assert_eq!(Author::parse("bots"), Some(Author::Bot));
         assert_eq!(Chip::Has(Has::Video).value(), "video");
         assert_eq!(Chip::In("c1".into()).key(), Key::In);
+    }
+
+    #[test]
+    fn channel_tags_filter_a_search() {
+        assert_eq!(Key::parse("channel-tag"), Some(Key::ChannelTag));
+        assert_eq!(
+            active_token("cats channel-tag:ne").map(|t| (t.key, t.value)),
+            Some((Key::ChannelTag, "ne".to_string()))
+        );
+        let f = Filters::default()
+            .with(Chip::In("c1".into()))
+            .with(Chip::ChannelTag("news".into()))
+            .with(Chip::ChannelTag("news".into()));
+        assert_eq!(f.channel_tags, ["news"], "once");
+        assert_eq!(f.count(), 2);
+        assert_eq!(
+            f.chips(),
+            [Chip::In("c1".into()), Chip::ChannelTag("news".into())],
+            "channel tags follow in:"
+        );
+        let q = Query::new("", f.clone(), Source::Retained);
+        assert_eq!(get(&pairs(&q), "channelTag"), ["news"]);
+        assert!(
+            f.scoped("c2").channel_tags.is_empty(),
+            "a conversation's own search has no channel tag"
+        );
+        assert!(
+            f.without(&Chip::ChannelTag("news".into()))
+                .channel_tags
+                .is_empty()
+        );
+        let mut full = Filters::default();
+        for i in 0..MAX_CHANNEL_TAGS + 2 {
+            full = full.with(Chip::ChannelTag(format!("t{i}")));
+        }
+        assert_eq!(full.channel_tags.len(), MAX_CHANNEL_TAGS);
+        assert_eq!(f.offered_tags_only(&["news", "gallery"]), None);
+        assert_eq!(
+            f.offered_tags_only(&["gallery"]).map(|f| f.channel_tags),
+            Some(vec![]),
+            "a tag the server no longer offers is dropped"
+        );
+    }
+
+    #[test]
+    fn recent_searches_keep_only_valid_distinct_tags() {
+        let stored = json!([
+            {"text": "x", "filters": {"channelTags": ["news", "news", "nsfw", "Bad", "gallery", 3]}}
+        ]);
+        assert_eq!(
+            sanitize_recent(&stored)[0].filters.channel_tags,
+            ["news", "gallery"]
+        );
+        let entry = RecentSearch {
+            text: "cats".into(),
+            filters: Filters::default().with(Chip::ChannelTag("news".into())),
+        };
+        let stored = serde_json::to_value(vec![entry.clone()]).unwrap();
+        assert_eq!(stored[0]["filters"]["channelTags"], json!(["news"]));
+        assert_eq!(sanitize_recent(&stored), [entry]);
     }
 }

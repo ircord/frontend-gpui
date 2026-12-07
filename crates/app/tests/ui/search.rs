@@ -409,3 +409,53 @@ fn results_carry_the_senders_picture_and_the_page_closes(cx: &mut TestAppContext
         f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
     });
 }
+
+#[gpui_kit::test]
+fn a_channel_tag_narrows_the_search_and_a_retired_one_is_dropped(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |server| {
+        serve_search(server);
+        server.route(
+            "GET",
+            "/api/v1/channel-tags",
+            200,
+            json!({"tags": [
+                {"id": "news", "builtIn": true, "conversationIds": ["c-general"]}
+            ]}),
+        );
+    });
+    bootstrap(&f, cx);
+    open_page(&f, cx, None);
+    shows(&f, cx, "search-quick-channel-tag");
+    frame(&f, cx, |window, cx| {
+        window.input("hello channel-tag:ne", cx)
+    });
+    shows(&f, cx, "search-offers");
+    assert_eq!(label(&f, cx, "search-offer-0").as_deref(), Some("News"));
+    frame(&f, cx, |window, cx| window.input("ws ", cx));
+    shows(&f, cx, "search-chip-0");
+    assert_eq!(
+        label(&f, cx, "search-chip-0").as_deref(),
+        Some("Remove channel-tag filter: News")
+    );
+    searched(&f, cx, "a search in news channels", |r| {
+        param(r, "q") == ["hello"] && param(r, "channelTag") == ["news"]
+    });
+
+    // The server stops offering the tag: the search drops it.
+    f.server
+        .route("GET", "/api/v1/channel-tags", 200, json!({"tags": []}));
+    let mut general = crate::fixture::snapshot()
+        .conversations
+        .into_iter()
+        .find(|c| c.id == "c-general")
+        .unwrap();
+    general.channel_settings = Some(ChannelSettings::default());
+    f.server.push(ircord_client::testing::frame(
+        4,
+        "conversation.updated",
+        &general,
+    ));
+    searched(&f, cx, "the search without the tag", |r| {
+        param(r, "q") == ["hello"] && param(r, "channelTag").is_empty()
+    });
+}
