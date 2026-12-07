@@ -13,9 +13,11 @@
 //!   `channelTag=gallery`), or of the gallery channels you choose above the
 //!   wall. Channels marked NSFW stay out until Include NSFW is on, a switch
 //!   kept in the account's preferences (`contentViews.gallery`), so nothing
-//!   sensitive is listed or loaded meanwhile. It opens from the row under
-//!   the conversation list, the channel gallery and a key, and reads again
-//!   when a channel's classification changes (`channel_tags.rs`).
+//!   sensitive is listed or loaded meanwhile. It opens from Gallery in the
+//!   sidebar, under Links, from the channel gallery and with a key, and
+//!   reads again when a channel's classification changes
+//!   (`channel_tags.rs`). Unlike the web page, it also lets you choose
+//!   gallery channels, as proposal #82 asks of each server-wide view.
 //!
 //! Both read their list again each time they open, so a picture posted
 //! meanwhile is never missing.
@@ -724,6 +726,8 @@ pub struct GalleryPage {
     session: Entity<Session>,
     /// Gallery channels chosen above the wall; none is the server-wide view.
     chosen: Vec<String>,
+    /// Why the last pill did nothing (too many channels chosen).
+    notice: Option<String>,
     /// The stored Include NSFW last seen, to follow a change from another
     /// device.
     stored_nsfw: bool,
@@ -775,6 +779,7 @@ impl GalleryPage {
         let mut this = Self {
             session,
             chosen: Vec::new(),
+            notice: None,
             stored_nsfw: false,
             tags: None,
             tags_generation: 0,
@@ -899,7 +904,13 @@ impl GalleryPage {
                 .filter(|id| channels.contains(id))
                 .cloned()
                 .collect(),
-            None => self.chosen.clone(),
+            // Until the tag list is read, the chosen ones still open.
+            None => self
+                .chosen
+                .iter()
+                .filter(|id| is_channel(&self.session, id, cx))
+                .cloned()
+                .collect(),
         }
     }
 
@@ -939,6 +950,7 @@ impl GalleryPage {
 
     /// Choose (or leave out) one gallery channel; `None` goes back to all.
     fn choose(&mut self, channel: Option<String>, cx: &mut Context<Self>) {
+        self.notice = None;
         match channel {
             None => self.chosen.clear(),
             Some(id) => {
@@ -948,7 +960,12 @@ impl GalleryPage {
                         self.chosen.remove(at);
                     }
                     None if self.chosen.len() < catalog::MAX_CHANNELS => self.chosen.push(id),
-                    None => {}
+                    None => {
+                        self.notice = Some(t!(
+                            "links-view-too-many-channels",
+                            count = catalog::MAX_CHANNELS
+                        ));
+                    }
                 }
             }
         }
@@ -1196,6 +1213,18 @@ impl Render for GalleryPage {
             .flex_col()
             .gap_3()
             .child(toolbar)
+            .when_some(self.notice.clone(), |d, text| {
+                d.child(
+                    div()
+                        .id("gallery-page-problem")
+                        .test_support()
+                        .role(Role::Alert)
+                        .aria_label(SharedString::from(text.clone()))
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(text),
+                )
+            })
             .when(offline, |d| {
                 d.child(notice(
                     "gallery-page-offline",

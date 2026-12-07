@@ -427,13 +427,22 @@ print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == sys.arg
   # What the link-media service made of the first picture, if it shows none.
   curl -sS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/links?conversation=$CAPTURE_ID&kind=image" \
     >"$OUT/gallery-links.json" || true
+  python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1]))["items"][0]["sources"][0]
+print(s["conversationId"], s["messageId"], s["url"])' "$OUT/gallery-links.json" | {
+    read -r conv msg url
+    curl -sS -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "{\"url\":\"$url\"}" "$SERVER/api/v1/conversations/$conv/messages/$msg/link-media" \
+      >"$OUT/gallery-link-media.json" || true
+  }
   curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
     -d '{"preferences":{"contentViews":{"gallery":{"channelTags":[],"includeNsfw":true}}}}' \
     "$SERVER/api/v1/app/preferences" || echo "note: the backend refused the preferences"
   sleep 5
   shot gallery-2-include-nsfw
   # The NSFW channel's picture is the newest, the first tile: its Show.
-  xdotool mousemove --window "$WIN" ${SHOW_X:-355} ${SHOW_Y:-300} click 1
+  xdotool mousemove --window "$WIN" ${SHOW_X:-314} ${SHOW_Y:-310} click 1
   sleep 3
   shot gallery-3-shown
   settings "$CAPTURE_ID" '{"tags":[]}'
@@ -877,7 +886,9 @@ pub fn run(root: &Path) -> Result<()> {
     )?;
     let e2ee = std::env::var("CAPTURE_ONLY")
         .is_ok_and(|o| o == "e2ee" || o == "e2ee-group" || o == "admin-locked" || o == "bots");
-    let backend = Backend::start_with(root, e2ee)?;
+    // The gallery needs pictures in its link previews.
+    let media = std::env::var("CAPTURE_ONLY").is_ok_and(|o| o == "gallery");
+    let backend = Backend::start_with_media(root, e2ee, media)?;
     let mut extra = backend.network_args();
     extra.extend([
         "-v".into(),

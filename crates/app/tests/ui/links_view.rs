@@ -827,3 +827,60 @@ fn the_channel_gallery_opens_the_gallery_page_and_escape_leaves_it(cx: &mut Test
         f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
     });
 }
+
+#[gpui_kit::test]
+fn the_gallery_page_with_pictures_passes_the_audit(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| gallery::open(&session, cx));
+    // The pills, a covered tile's Show and its line all draw first.
+    shows(&f, cx, "gallery-page-channel-0");
+    shows(&f, cx, "gallery-page-item-0-show");
+    shows(&f, cx, "gallery-page-item-0-source");
+    let problems = cx
+        .update_window(f.window, |_, window, cx| {
+            crate::audit::audit("gallery", window, cx)
+        })
+        .unwrap();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[gpui_kit::test]
+fn the_gallery_page_follows_include_nsfw_from_another_device(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| gallery::open(&session, cx));
+    listed(&f, cx, "the gallery without NSFW", |r| {
+        param(r, "sensitive") == ["exclude"]
+    });
+    // Another device turns Include NSFW on: the page reads its pictures
+    // again with NSFW channels, and the switch shows it.
+    let before = requests(&f);
+    f.server.route(
+        "GET",
+        "/api/v1/app/preferences",
+        200,
+        json!({"preferences": {"contentViews": {"gallery": {"channelTags": [], "includeNsfw": true}}}}),
+    );
+    f.server.push(ircord_client::testing::frame(
+        4,
+        "client-preferences.updated",
+        &json!({"revision": "r2"}),
+    ));
+    listed_after(&f, cx, before, "the gallery with NSFW", |r| {
+        param(r, "scope") == ["server"] && param(r, "sensitive") == ["include"]
+    });
+    let window = f.window;
+    wait(cx, "the switch on", move |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find("gallery-include-nsfw")
+                    .is_some_and(|e| e.checked() == Some(true))
+            })
+            .unwrap_or(false)
+    });
+}

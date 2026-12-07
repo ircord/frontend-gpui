@@ -2,9 +2,9 @@
 //!
 //! - The top bar ([`topbar`]) has a tab per network with its own icon, or
 //!   a pattern drawn from its name, and your own button.
-//! - The sidebar opens with Search, then the pages features register
-//!   (`Registry::sidebar_footer`: Inbox, Saved, Drafts, Links), the
-//!   network's server window, and the unread filter.
+//! - The sidebar opens with Search, then the page rows features register
+//!   through `Registry::sidebar_footer`, the network's server window, and
+//!   the unread filter.
 //! - The list has Favourites, Channels and Direct messages, each collapsible
 //!   per network on this device. Favourites and channels can be dragged into
 //!   your own order (or moved from the menu), which follows the account;

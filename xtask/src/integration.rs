@@ -30,6 +30,11 @@
 //! database, the same Ergo, listening on `127.0.0.1:8083` behind a proxy at
 //! `127.0.0.1:8082`, handed to the live cases as `IRCORD_IT_SERVER_B`. The
 //! live cases reach the IRC server as `127.0.0.1:6667` there.
+//!
+//! [`Backend::start_with_media`] also gives the backend somewhere to keep
+//! link media, so link previews carry pictures (`CAPTURE_ONLY=gallery`): an
+//! rclone S3 server at `127.0.0.1:9000` in the backend's namespace, its
+//! bucket `media` read back without credentials at `127.0.0.1:9001`.
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
@@ -39,6 +44,9 @@ use std::process::Command;
 const ERGO_IMAGE: &str =
     "ghcr.io/ergochat/ergo@sha256:ef885e44f7fa19101bbbc41baef11dc280dc8107465dccaf6f0860f41b48a682";
 const BACKEND_IMAGE: &str = "ircord-gpui-it-backend:local";
+/// The link-media store (`rclone serve s3` and `serve http`).
+const STORE_IMAGE: &str =
+    "rclone/rclone@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466";
 /// The proxy in front of the backend.
 const PROXY_IMAGE: &str =
     "nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10";
@@ -113,6 +121,12 @@ impl Backend {
     /// with `e2ee`, the backend has encryption on and Ergo as its associated
     /// server (see the module docs).
     pub fn start_with(root: &Path, e2ee: bool) -> Result<Self> {
+        Self::start_with_media(root, e2ee, false)
+    }
+
+    /// As [`Backend::start_with`]; with `media`, the backend also stores
+    /// link media (see the module docs).
+    pub fn start_with_media(root: &Path, e2ee: bool, media: bool) -> Result<Self> {
         let backend = match std::env::var_os("IRCORD_BACKEND") {
             Some(dir) => PathBuf::from(dir),
             None => root.join("../ircord-backend"),
@@ -156,6 +170,18 @@ impl Backend {
                 // A second copy of the app signs in as `localhost`, so its
                 // sign-in is kept apart from the first one's.
                 "IRCORD_ALLOWED_ORIGINS=http://localhost:8080".into(),
+            ] {
+                backend_env.extend(["-e".into(), env]);
+            }
+        }
+        let store_secret = random_token()?;
+        if media {
+            for env in [
+                "IRCORD_CDN_ENDPOINT=http://127.0.0.1:9000".to_string(),
+                "IRCORD_CDN_BUCKET=media".into(),
+                "IRCORD_CDN_ACCESS_KEY=capture".into(),
+                format!("IRCORD_CDN_SECRET_KEY={store_secret}"),
+                "IRCORD_CDN_PUBLIC_URL=http://127.0.0.1:9001/media".into(),
             ] {
                 backend_env.extend(["-e".into(), env]);
             }
@@ -224,6 +250,30 @@ impl Backend {
             .push(vec!["rm".into(), "-f".into(), server.clone()]);
         // The namespace every other container joins.
         let ns = if e2ee { ergo.clone() } else { server.clone() };
+        if media {
+            let store = format!("ircord-gpui-it-store-{id}");
+            let script = format!(
+                "mkdir -p /data/media && (rclone serve http /data --addr 127.0.0.1:9001 --dir-cache-time 0s &) \
+                 && exec rclone serve s3 /data --addr 127.0.0.1:9000 \
+                 --auth-key capture,{store_secret} --vfs-cache-mode writes --vfs-write-back 0s"
+            );
+            docker(&[
+                "run",
+                "-d",
+                "--name",
+                &store,
+                "--network",
+                &format!("container:{ns}"),
+                "--tmpfs",
+                "/data",
+                "--entrypoint",
+                "sh",
+                STORE_IMAGE,
+                "-c",
+                &script,
+            ])?;
+            cleanup.0.push(vec!["rm".into(), "-f".into(), store]);
+        }
         let start_proxy = |name: &str, conf: &str, cleanup: &mut Cleanup| -> Result<()> {
             docker(&[
                 "run",
