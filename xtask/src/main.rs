@@ -93,6 +93,22 @@ fn ladder(root: &std::path::Path) -> Result<()> {
         root,
         &["cargo", "check", "-p", "ircord-app", "--bin", "ircord"],
     )?;
+    // The web engine is off by default, so nothing else compiles the app
+    // with it (Linux only; its Windows link is checked by hand for now).
+    step("cargo check, app with the web engine");
+    container::run(
+        root,
+        &[
+            "cargo",
+            "check",
+            "-p",
+            "ircord-app",
+            "--bin",
+            "ircord",
+            "--features",
+            "web-engine",
+        ],
+    )?;
     step("cargo xwin check, app for Windows");
     container::run(
         root,

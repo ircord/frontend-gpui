@@ -1,0 +1,21 @@
+[package]
+name = "ircord-web"
+description = "IRCord's own web engine for embedded players: V8, an HTML parser into its own DOM, the event loop and the network. No GPUI."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+html5ever = "0.40"
+log = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset", "cookies", "gzip", "brotli", "deflate"] }
+reqwest_cookie_store = "0.10"
+cookie_store = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+url.workspace = true
+v8 = "158"
+
+[build-dependencies]
+ircord-web-bindgen = { path = "../web-bindgen" }

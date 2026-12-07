@@ -100,6 +100,20 @@ client; it never speaks IRC itself. Layout and commands are in
 - `vendor/gpui-pre-windows` is GPUI's Windows backend with
   `vendor/gpui-pre-windows.patch` applied, so the `.exe` cross-builds on Linux.
   Read [vendor/README.md](vendor/README.md) before bumping `gpui-kit`.
+- `crates/web` is IRCord's own web engine for embedded players (V8,
+  html5ever, its own DOM; no GPUI). The app runs it as a child,
+  `ircord --web-engine`, only with the `web-engine` feature (off by default).
+  Script bindings are generated from `crates/web/webidl/` by
+  `crates/web-bindgen`; a member is implemented in
+  `crates/web/src/bindings/<interface>.rs`, and every file there is taken for
+  an interface. `cargo test -p ircord-web --test player_boot -- --ignored
+  --nocapture` loads YouTube's embed live and lists what the page needed and
+  lacked. The engine names itself in its User-Agent, sends the Referer
+  `https://com.ircord.gpui/` on every redirect hop, shows only embed URLs
+  (`Config::allow`, checked after redirects too), injects and filters
+  nothing on purpose, and asks the app for the link card
+  (`FromEngine::Fallback`) when it cannot play honestly. The app side that
+  spawns the child and shows the card is not written yet.
 - The sign-in lives in the OS credential store; there is deliberately no file
   fallback. A Linux session without a keyring service shows the error.
 
@@ -118,9 +132,9 @@ marks it ready for review. `cargo xtask ladder` runs steps 1 to 4,
 2. `cargo xtask contract --check`: the committed contract matches the backend
    checkout it names (`IRCORD_BACKEND`, default `../ircord-backend`).
 3. `cargo test --workspace`: contract, client and headless UI tests.
-4. `cargo check -p ircord-app --bin ircord` and the same with `cargo xwin
-   check` for Windows: the app compiles without test features and for
-   Windows. When the change against `main` touches a path that makes CI build
+4. `cargo check -p ircord-app --bin ircord` (also with `--features
+   web-engine`) and the same with `cargo xwin check` for Windows: the app
+   compiles without test features and for Windows. When the change against `main` touches a path that makes CI build
    the installers (the `pull_request` paths in `build-installers.yaml`),
    `cargo xtask package windows` and `cargo xtask package linux` as well: the
    setup `.exe`, the `.deb` and the AppImage exist in `dist/`. `cargo xtask
