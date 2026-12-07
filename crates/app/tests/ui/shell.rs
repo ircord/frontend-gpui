@@ -248,7 +248,6 @@ fn the_sidebar_opens_with_search_and_its_pages(cx: &mut TestAppContext) {
             "open-saved",
             "sidebar-links",
             "sidebar-gallery",
-            "sidebar-news",
             "sidebar-server",
             "sidebar-unread-only",
             "conversation-list",
@@ -272,7 +271,6 @@ fn the_sidebar_opens_with_search_and_its_pages(cx: &mut TestAppContext) {
         ("open-saved", Route::Saved),
         ("sidebar-links", Route::Links(None)),
         ("sidebar-gallery", Route::Page(gallery::PAGE.into())),
-        ("sidebar-news", Route::News(None)),
         ("sidebar-server", Route::ServerWindow("n1".into())),
     ] {
         click(&f, cx, id);

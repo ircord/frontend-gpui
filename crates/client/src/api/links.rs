@@ -45,6 +45,16 @@ pub const KINDS: [LinkCardKind; 6] = [
 /// The kinds the channel gallery shows.
 pub const PICTURES: [LinkCardKind; 2] = [LinkCardKind::Image, LinkCardKind::Gif];
 
+/// The kinds News lists, as the web's `newsKinds`: pages, videos, audio and
+/// YouTube. Images and GIFs belong to the gallery, so a news channel's memes
+/// and photos stay out of the feed.
+pub const NEWS_KINDS: [LinkCardKind; 4] = [
+    LinkCardKind::Link,
+    LinkCardKind::Video,
+    LinkCardKind::Audio,
+    LinkCardKind::Youtube,
+];
+
 impl Api {
     /// What the server found behind `url`, a link in the text of a message
     /// you can read: media from its cache, a file, a card or a player.
@@ -141,7 +151,7 @@ impl LinkFilter {
     }
 
     /// The News view (after the web's core News): the links of channels
-    /// tagged [`NEWS_TAG`], of every kind. Without chosen `conversations` it
+    /// tagged [`NEWS_TAG`], of the [`NEWS_KINDS`]. Without chosen `conversations` it
     /// is the server-wide News, without sensitive channels unless
     /// `include_nsfw`; chosen ones are their own News, which keeps only
     /// those still tagged news.
@@ -149,6 +159,7 @@ impl LinkFilter {
         let include_nsfw = include_nsfw && conversations.is_empty();
         Self {
             conversations,
+            kinds: NEWS_KINDS.to_vec(),
             channel_tags: vec![NEWS_TAG.to_string()],
             include_nsfw,
             ..Self::default()
@@ -802,6 +813,48 @@ pub fn cover(source: &LinkSource, allowed: bool) -> Option<Cover> {
     }
 }
 
+/// Whether a whole catalog card (Links, News) hides behind a notice, after
+/// the web's `useLinkCardSensitivity`: [`Cover::Nsfw`] when one of its
+/// sources is in a channel marked NSFW, [`Cover::Unknown`] while one is not
+/// classified yet (or the card has no source). `current` is the source
+/// channel's NSFW mark as the workspace knows it now, which wins over the
+/// catalog's; `allowed` says your settings show sensitive content on a
+/// network, which lifts both for its sources.
+pub fn card_cover(
+    card: &LinkCard,
+    current: impl Fn(&LinkSource) -> Option<bool>,
+    allowed: impl Fn(&str) -> bool,
+) -> Option<Cover> {
+    if card.sources.is_empty() {
+        return Some(Cover::Unknown);
+    }
+    let mut unknown = false;
+    for source in &card.sources {
+        let classification = current(source).or_else(|| source.nsfw_known.then_some(source.nsfw));
+        if allowed(&source.network_id) || classification == Some(false) {
+            continue;
+        }
+        if classification == Some(true) {
+            return Some(Cover::Nsfw);
+        }
+        unknown = true;
+    }
+    unknown.then_some(Cover::Unknown)
+}
+
+/// What a card's reveal is kept under: the card, its sources and why it is
+/// hidden, so a new reason to hide it hides it again.
+pub fn reveal_key(card: &LinkCard, why: Cover) -> String {
+    let mut key = format!("{}\n{}\n{why:?}", card.identity, card.url);
+    for s in &card.sources {
+        key.push_str(&format!(
+            "\n{}/{}/{}",
+            s.network_id, s.conversation_id, s.message_id
+        ));
+    }
+    key
+}
+
 /// A filter typed into the links filter box as `key:value`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
@@ -910,9 +963,13 @@ mod tests {
                 ("scope", "server".to_string()),
                 ("sensitive", "exclude".to_string()),
                 ("channelTag", "news".to_string()),
+                ("kind", "link".to_string()),
+                ("kind", "video".to_string()),
+                ("kind", "audio".to_string()),
+                ("kind", "youtube".to_string()),
                 ("limit", "30".to_string()),
             ],
-            "every kind of link, from server-wide news channels without NSFW"
+            "pages, videos, audio and YouTube from server-wide news channels without NSFW"
         );
         assert!(
             LinkFilter::news(Vec::new(), true)
@@ -928,6 +985,10 @@ mod tests {
             vec![
                 ("conversation", "c1".to_string()),
                 ("channelTag", "news".to_string()),
+                ("kind", "link".to_string()),
+                ("kind", "video".to_string()),
+                ("kind", "audio".to_string()),
+                ("kind", "youtube".to_string()),
                 ("limit", "30".to_string()),
             ]
         );
@@ -1110,6 +1171,67 @@ mod tests {
         assert_eq!(cover(&source(true, true), false), Some(Cover::Nsfw));
         assert_eq!(cover(&source(false, false), false), Some(Cover::Unknown));
         assert_eq!(cover(&source(true, true), true), None);
+    }
+
+    #[test]
+    fn a_card_hides_when_any_source_is_sensitive_or_unclassified() {
+        let source = |network: &str, conversation: &str, known: bool, nsfw: bool| LinkSource {
+            network_id: network.into(),
+            conversation_id: conversation.into(),
+            nsfw_known: known,
+            nsfw,
+            ..Default::default()
+        };
+        let card = |sources: Vec<LinkSource>| LinkCard {
+            sources,
+            ..Default::default()
+        };
+        let none = |_: &LinkSource| None;
+        let never = |_: &str| false;
+        assert_eq!(
+            card_cover(&card(vec![source("n1", "c1", true, false)]), none, never),
+            None
+        );
+        // The second source is in an NSFW channel: the whole card hides.
+        let mixed = card(vec![
+            source("n1", "c1", true, false),
+            source("n1", "c2", true, true),
+        ]);
+        assert_eq!(card_cover(&mixed, none, never), Some(Cover::Nsfw));
+        // NSFW wins over not yet classified, wherever it is.
+        let both = card(vec![
+            source("n1", "c3", false, false),
+            source("n1", "c2", true, true),
+        ]);
+        assert_eq!(card_cover(&both, none, never), Some(Cover::Nsfw));
+        assert_eq!(
+            card_cover(&card(vec![source("n1", "c3", false, false)]), none, never),
+            Some(Cover::Unknown)
+        );
+        assert_eq!(
+            card_cover(&card(Vec::new()), none, never),
+            Some(Cover::Unknown)
+        );
+        // The workspace's current mark wins over the catalog's.
+        let now_safe = |s: &LinkSource| (s.conversation_id == "c2").then_some(false);
+        assert_eq!(card_cover(&mixed, now_safe, never), None);
+        let now_nsfw = |s: &LinkSource| (s.conversation_id == "c1").then_some(true);
+        assert_eq!(
+            card_cover(
+                &card(vec![source("n1", "c1", true, false)]),
+                now_nsfw,
+                never
+            ),
+            Some(Cover::Nsfw)
+        );
+        // Your setting for the network lifts it; another network's does not.
+        assert_eq!(card_cover(&both, none, |n| n == "n1"), None);
+        assert_eq!(card_cover(&both, none, |n| n == "n2"), Some(Cover::Nsfw));
+        // A new reason to hide keeps a new reveal.
+        assert_ne!(
+            reveal_key(&mixed, Cover::Nsfw),
+            reveal_key(&mixed, Cover::Unknown)
+        );
     }
 
     #[test]

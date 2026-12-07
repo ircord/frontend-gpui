@@ -19,14 +19,18 @@
 //! request and cache the timeline uses, so the linked site never sees you),
 //! its site and title, what the post said, who posted it where, and how
 //! often it was posted. A card jumps to its newest post; "Posted N times"
-//! lists the others. Sensitive channels cover the preview until shown.
+//! lists the others. A card shared in a channel marked NSFW, or one not
+//! classified yet, hides whole behind a notice until shown (its preview not
+//! even asked for), unless your NSFW content setting for its network allows
+//! it, as the web's `useLinkCardSensitivity`.
 //!
 //! It opens from the row under the conversation list, a channel's menu
 //! ("Links in this channel") and a key. The list is read again each time
 //! the view opens, so a link posted meanwhile is never missing.
 //!
 //! The channel gallery (`gallery.rs`) and News (`news.rs`) share the list,
-//! the previews, the covers and the posts dialog below.
+//! the previews and the covers below; News also the hidden-card notice and
+//! the posts dialog.
 
 use crate::features::channel_tags::{
     ChannelTags, find as find_tag, get as channel_tags, name as tag_name,
@@ -34,7 +38,7 @@ use crate::features::channel_tags::{
 
 use crate::menu_order;
 use crate::ui::focus::Reachable;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -288,39 +292,131 @@ fn reveal_key(source: &LinkSource, url: &str) -> String {
     format!("{}\n{url}", source.message_id)
 }
 
-/// Why `source`'s media is covered right now, if it is.
+/// Whether your settings show sensitive content on `network`. Watches the
+/// preferences the first time it is asked for a client.
+fn allows_nsfw(client: &Rc<Client>, network: &str, cx: &mut App) -> bool {
+    let key = Rc::as_ptr(client) as usize;
+    if cx.default_global::<Watched>().0.insert(key) {
+        client.watch_document(&documents::PREFERENCES);
+    }
+    let w = client.read();
+    w.documents
+        .preferences
+        .value()
+        .and_then(|p| p.preferences.as_ref())
+        .is_some_and(|p| {
+            p.show_nsfw == Some(true)
+                || p.nsfw_networks
+                    .as_ref()
+                    .and_then(|n| n.get(network))
+                    .copied()
+                    == Some(true)
+        })
+}
+
+/// Why `source`'s media is covered right now, if it is (the gallery's
+/// pictures).
 pub(crate) fn covered(
     client: &Rc<Client>,
     source: &LinkSource,
     url: &str,
     cx: &mut App,
 ) -> Option<Cover> {
-    let key = Rc::as_ptr(client) as usize;
-    if cx.default_global::<Watched>().0.insert(key) {
-        client.watch_document(&documents::PREFERENCES);
-    }
     if cx
         .try_global::<Revealed>()
         .is_some_and(|r| r.0.contains(&reveal_key(source, url)))
     {
         return None;
     }
-    let allowed = {
-        let w = client.read();
-        w.documents
-            .preferences
-            .value()
-            .and_then(|p| p.preferences.as_ref())
-            .is_some_and(|p| {
-                p.show_nsfw == Some(true)
-                    || p.nsfw_networks
-                        .as_ref()
-                        .and_then(|n| n.get(&source.network_id))
-                        .copied()
-                        == Some(true)
-            })
-    };
+    let allowed = allows_nsfw(client, &source.network_id, cx);
     catalog::cover(source, allowed)
+}
+
+/// Why a whole card (Links, News) hides behind a notice right now, if it
+/// does: one of its sources is in a channel marked NSFW, or one not
+/// classified yet, and your settings don't show sensitive content on that
+/// network. Nothing of a hidden card is shown or asked for until shown.
+pub(crate) fn card_covered(client: &Rc<Client>, card: &LinkCard, cx: &mut App) -> Option<Cover> {
+    // The channels' marks as the workspace knows them now, and the networks
+    // your settings allow, read before the card is judged.
+    let (marks, networks) = {
+        let w = client.read();
+        let marks: HashMap<(String, String), bool> = card
+            .sources
+            .iter()
+            .filter_map(|s| {
+                let c = w
+                    .conversation(&s.conversation_id)
+                    .filter(|c| c.network_id == s.network_id)?;
+                let nsfw = c.channel_settings.as_ref()?.nsfw;
+                Some(((s.network_id.clone(), s.conversation_id.clone()), nsfw))
+            })
+            .collect();
+        let networks: Vec<String> = card
+            .sources
+            .iter()
+            .filter(|s| w.network(&s.network_id).is_some())
+            .map(|s| s.network_id.clone())
+            .collect();
+        (marks, networks)
+    };
+    let allowed: HashSet<String> = networks
+        .into_iter()
+        .filter(|n| allows_nsfw(client, n, cx))
+        .collect();
+    let why = catalog::card_cover(
+        card,
+        |s| {
+            marks
+                .get(&(s.network_id.clone(), s.conversation_id.clone()))
+                .copied()
+        },
+        |n| allowed.contains(n),
+    )?;
+    let revealed = cx
+        .try_global::<Revealed>()
+        .is_some_and(|r| r.0.contains(&catalog::reveal_key(card, why)));
+    (!revealed).then_some(why)
+}
+
+/// Show a hidden card until it hides for a new reason.
+pub(crate) fn reveal_card(card: &LinkCard, why: Cover, window: &mut Window, cx: &mut App) {
+    cx.default_global::<Revealed>()
+        .0
+        .insert(catalog::reveal_key(card, why));
+    window.refresh();
+}
+
+/// The notice's headline and the line under it.
+pub(crate) fn notice_text(why: Cover) -> (&'static str, &'static str) {
+    match why {
+        Cover::Nsfw => (t!("links-view-nsfw"), t!("links-view-nsfw-hint")),
+        Cover::Unknown => (
+            t!("links-view-unknown-classification"),
+            t!("links-view-unknown-classification-hint"),
+        ),
+    }
+}
+
+/// Blurred shapes where a hidden card's picture would be.
+pub(crate) fn hidden_picture(theme: &Theme) -> AnyElement {
+    let blob = |w: f32, h: f32, color: Hsla| {
+        div()
+            .w(px(w))
+            .h(px(h))
+            .rounded_full()
+            .bg(color.opacity(0.3))
+    };
+    div()
+        .size_full()
+        .bg(theme.input)
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .child(blob(56., 48., theme.muted))
+        .child(blob(64., 40., theme.accent))
+        .into_any_element()
 }
 
 /// The cover over a sensitive preview, with a button that shows it.
@@ -332,13 +428,7 @@ pub(crate) fn cover_view(
     compact: bool,
     theme: &Theme,
 ) -> AnyElement {
-    let (title, hint): (&'static str, &'static str) = match why {
-        Cover::Nsfw => (t!("links-view-nsfw"), t!("links-view-nsfw-hint")),
-        Cover::Unknown => (
-            t!("links-view-unknown-classification"),
-            t!("links-view-unknown-classification-hint"),
-        ),
-    };
+    let (title, hint) = notice_text(why);
     let key = reveal_key(source, url);
     div()
         .id(ElementId::Name(format!("{id}-cover").into()))
@@ -733,20 +823,23 @@ enum Chip {
     Until,
 }
 
-/// The view, kept across visits so the filters stay.
-struct Page(Entity<LinksView>);
-impl Global for Page {}
+/// The view of each session, kept across visits so the filters stay, and
+/// one per session so two windows signed in at once keep their own.
+#[derive(Default)]
+struct Pages(HashMap<EntityId, Entity<LinksView>>);
+impl Global for Pages {}
 
 fn view(ctx: &PaneCtx, window: &mut Window, cx: &mut App) -> Entity<LinksView> {
     let scope = match &ctx.route {
         Route::Links(scope) => scope.clone(),
         _ => None,
     };
-    let view = match cx.try_global::<Page>() {
-        Some(Page(view)) if view.read(cx).session == ctx.session => view.clone(),
-        _ => {
+    let key = ctx.session.entity_id();
+    let view = match cx.default_global::<Pages>().0.get(&key).cloned() {
+        Some(view) => view,
+        None => {
             let view = cx.new(|cx| LinksView::new(ctx.session.clone(), window, cx));
-            cx.set_global(Page(view.clone()));
+            cx.default_global::<Pages>().0.insert(key, view.clone());
             view
         }
     };
@@ -802,13 +895,25 @@ impl LinksView {
                 },
             ),
             cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
-                SessionEvent::Route => {
-                    let showing = matches!(this.session.read(cx).route(), Some(Route::Links(_)));
+                // Choosing a conversation leaves the view without a Route
+                // event, so a later visit counts as one.
+                SessionEvent::Route | SessionEvent::Selection => {
+                    let route = this.session.read(cx).route();
+                    let showing = matches!(route, Some(Route::Links(_)));
                     if showing && !this.showing {
-                        // Read again on every visit: links posted meanwhile show.
                         this.showing = true;
                         this.focus = true;
-                        this.reload(cx);
+                        if let Some(Route::Links(Some(channel))) = route {
+                            // A channel's own links start from that channel
+                            // again on every visit, whatever was chosen
+                            // since; that reads the list too.
+                            this.scope = None;
+                            this.opened_for(Some(channel), cx);
+                        } else {
+                            // Read again on every visit: links posted
+                            // meanwhile show.
+                            this.reload(cx);
+                        }
                     }
                     this.showing = showing;
                 }
@@ -1324,6 +1429,66 @@ impl LinksView {
         open_posts(&self.session, card, window, cx);
     }
 
+    /// A card hidden behind its notice, as the web's catalog card: a blur
+    /// where the picture would be, why it hides, and a button that shows it.
+    fn hidden_card(
+        &self,
+        id: String,
+        why: Cover,
+        card: &LinkCard,
+        selected: bool,
+        theme: &Theme,
+    ) -> AnyElement {
+        let (title, hint) = notice_text(why);
+        let card = card.clone();
+        div()
+            .id(ElementId::Name(id.clone().into()))
+            .test_support()
+            .role(Role::Article)
+            .aria_label(title)
+            .aria_selected(selected)
+            .w(px(CARD_W))
+            .flex_none()
+            .rounded(theme.radius_large)
+            .overflow_hidden()
+            .border_1()
+            .border_color(if selected { theme.accent } else { theme.border })
+            .bg(theme.raised)
+            .child(
+                div()
+                    .id(ElementId::Name(format!("{id}-show").into()))
+                    .test_support()
+                    .role(Role::Button)
+                    .reachable(theme)
+                    .aria_label(SharedString::from(t!(
+                        "links-view-show-hidden",
+                        why = title
+                    )))
+                    .flex()
+                    .flex_col()
+                    .cursor_pointer()
+                    .child(div().w_full().h(px(PREVIEW_H)).child(hidden_picture(theme)))
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(theme.muted).child(hint)),
+                    )
+                    .on_click(move |_, window, cx| reveal_card(&card, why, window, cx)),
+            )
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn card(
         &self,
@@ -1334,6 +1499,11 @@ impl LinksView {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let id = format!("links-card-{i}");
+        let selected = i == self.selected;
+        if let Some(why) = shown.hidden {
+            return self.hidden_card(id, why, card, selected, theme);
+        }
         let source = card.sources.first();
         let response = match &shown.preview {
             Some(Preview::Ready { response, .. }) => Some(response.as_ref()),
@@ -1387,25 +1557,20 @@ impl LinksView {
             Some(remark)
         } else if let Some(reason) = reason {
             Some(reason.to_string())
-        } else if shown.cover.is_none() && shown.picture.is_none() {
+        } else if shown.picture.is_none() {
             // The artwork already shows the description.
             None
         } else {
             description.clone()
         };
-        let selected = i == self.selected;
-        let id = format!("links-card-{i}");
 
         // A still picture carries the site and title on it; a card without
         // a picture draws them as its artwork. Players keep their still
         // clear, as on the web.
         let widget = response.is_some_and(|r| r.kind == LinkMediaResponseKind::Widget);
-        let overlaid = shown.cover.is_none() && shown.picture.is_some() && !widget;
-        let preview: AnyElement = match (&shown.cover, source, &shown.picture) {
-            (Some(why), Some(source), _) => {
-                cover_view(id.clone(), *why, source, &card.url, false, theme)
-            }
-            (None, _, Some(media)) => div()
+        let overlaid = shown.picture.is_some() && !widget;
+        let preview: AnyElement = match &shown.picture {
+            Some(media) => div()
                 .size_full()
                 .relative()
                 .child(still(media))
@@ -1458,7 +1623,7 @@ impl LinksView {
         });
 
         // The preview shows the site and title, so the body leaves them out.
-        let graphic = shown.cover.is_none() && (shown.picture.is_none() || overlaid);
+        let graphic = shown.picture.is_none() || overlaid;
         let url = card.url.clone();
         let openable = catalog::openable(&url);
         let open_label = SharedString::from(t!("links-view-open", url = url.clone()));
@@ -1564,7 +1729,7 @@ impl LinksView {
                     .h(px(PREVIEW_H))
                     .overflow_hidden()
                     .bg(theme.input)
-                    .when(openable && shown.cover.is_none(), |d| {
+                    .when(openable, |d| {
                         d.cursor_pointer()
                             .on_click(move |_, _, cx| cx.open_url(&open_url))
                     })
@@ -1607,11 +1772,44 @@ impl LinksView {
     }
 }
 
-/// What a card shows of its preview this time.
-struct Shown {
-    preview: Option<Preview>,
-    picture: Option<Media>,
-    cover: Option<Cover>,
+/// What a card (Links, News) shows this time: why it hides, or its
+/// preview and picture.
+pub(crate) struct Shown {
+    pub preview: Option<Preview>,
+    pub picture: Option<Media>,
+    /// Why the whole card hides behind a notice; its preview is then not
+    /// asked for, as it could show what the notice hides.
+    pub hidden: Option<Cover>,
+}
+
+impl Shown {
+    /// Judge `card`, and ask for its preview unless it hides.
+    pub(crate) fn of(
+        client: &Rc<Client>,
+        card: &LinkCard,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let hidden = card_covered(client, card, cx);
+        let source = card.sources.first().filter(|_| hidden.is_none());
+        let Some(source) = source else {
+            return Shown {
+                preview: None,
+                picture: None,
+                hidden,
+            };
+        };
+        let preview = preview(client, source, &card.url, window, cx);
+        let picture = match &preview {
+            Some(Preview::Ready { response, .. }) => picture(response),
+            _ => None,
+        };
+        Shown {
+            preview,
+            picture,
+            hidden: None,
+        }
+    }
 }
 
 impl Render for LinksView {
@@ -1640,28 +1838,7 @@ impl Render for LinksView {
             .items
             .clone()
             .iter()
-            .map(|card| {
-                let Some(source) = card.sources.first() else {
-                    return Shown {
-                        preview: None,
-                        picture: None,
-                        cover: None,
-                    };
-                };
-                let preview = preview(&client, source, &card.url, window, cx);
-                let picture = match &preview {
-                    Some(Preview::Ready { response, .. }) => picture(response),
-                    _ => None,
-                };
-                let cover = picture
-                    .as_ref()
-                    .and_then(|_| covered(&client, source, &card.url, cx));
-                Shown {
-                    preview,
-                    picture,
-                    cover,
-                }
-            })
+            .map(|card| Shown::of(&client, card, window, cx))
             .collect();
 
         let offline = client.read().connection != Some(Connection::Live);

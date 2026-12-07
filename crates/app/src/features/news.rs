@@ -1,9 +1,13 @@
 //! News (the core of ircord/issues#86, after the web client's News view):
 //! the links shared in channels tagged news, read as a feed, newest first.
 //! Channel operators tag a channel News in its settings (`channel_tags.rs`);
-//! each of its links then shows here, whatever its site, as a headline with
-//! its site, picture and summary from the server's link-media service, who
-//! shared it where, and how often it was shared.
+//! each page, video, audio or YouTube link shared there then shows here,
+//! whatever its site, as a headline with its site, picture and summary from
+//! the server's link-media service, who shared it where, and how often it was
+//! shared. Pictures and GIFs belong to the gallery, so they stay out. A story
+//! shared in a channel marked NSFW, or one not classified yet, hides behind a
+//! notice (its preview not even asked for) until shown, unless your NSFW
+//! content setting for its network allows it.
 //!
 //! Without a chosen channel this is the server-wide News: the news channels
 //! that take part in server-wide views (no secret, private, invite-only or
@@ -17,12 +21,14 @@
 //! `channelTag=news`, and only once the server's tag list shows it offers
 //! the news tag, so a server without channel tags never gets an unfiltered
 //! list. It reads again when a channel's classification changes and each
-//! time it opens. No publisher data, reader mode or feeds: a headline opens
-//! the article in the browser.
+//! time it opens. No publisher data, reader mode, filter box or feeds: a
+//! headline opens the article in the browser, Enter jumps to the post.
 //!
-//! It opens from the row under the conversation list, a news channel's menu
-//! ("News in this channel") and a key.
+//! It opens from the row under the conversation list (shown once one of your
+//! channels is tagged News), a news channel's menu ("News in this channel")
+//! and a key.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::TestSupportExt;
@@ -37,11 +43,10 @@ use ircord_client::store::{Connection, Workspace};
 
 use crate::features::channel_tags::{ChannelTags, get as channel_tags};
 use crate::features::links::{
-    List, ago, author, cover_view, covered, is_channel, jump, open_posts, picture, place, preview,
-    still, when,
+    List, Shown, ago, author, hidden_picture, is_channel, jump, notice_text, open_posts, place,
+    reveal_card, still, when,
 };
 use crate::features::shortcuts::MarkRead;
-use crate::features::viewer::Media;
 use crate::menu_order;
 use crate::registry::{
     self, ConversationCtx, KeyDefault, MenuItem, Pane, PaneCtx, SidebarCtx, Slot,
@@ -83,7 +88,7 @@ pub fn init(cx: &mut App) {
             }));
         r.sidebar_footer.add(
             Slot::new("news", |ctx: &SidebarCtx, _, cx| {
-                Some(sidebar_row(&ctx.session, cx))
+                sidebar_row(&ctx.session, cx)
             })
             .order(-15),
         );
@@ -130,9 +135,29 @@ pub(crate) fn tagged_news(session: &Entity<Session>, conversation: &str, cx: &Ap
         })
 }
 
-fn sidebar_row(session: &Entity<Session>, cx: &App) -> AnyElement {
+/// Whether one of your joined channels is tagged news, as the workspace
+/// knows it (no request needed).
+fn has_news_channel(session: &Entity<Session>, cx: &App) -> bool {
+    session.read(cx).client().is_some_and(|c| {
+        c.read().conversations.iter().any(|c| {
+            c.kind == ConversationKind::Channel
+                && c.party.is_none()
+                && c.joined
+                && c.channel_settings
+                    .as_ref()
+                    .is_some_and(|s| s.tags.iter().any(|t| t == NEWS_TAG))
+        })
+    })
+}
+
+/// The sidebar row, as the web's: once one of your channels is tagged
+/// News, or while News shows.
+fn sidebar_row(session: &Entity<Session>, cx: &App) -> Option<AnyElement> {
     let theme = theme::get(cx);
     let active = matches!(session.read(cx).route(), Some(Route::News(_)));
+    if !active && !has_news_channel(session, cx) {
+        return None;
+    }
     let session = session.clone();
     let hover = theme.hover;
     div()
@@ -158,22 +183,27 @@ fn sidebar_row(session: &Entity<Session>, cx: &App) -> AnyElement {
         .child(div().flex_1().truncate().child(t!("news-view-title")))
         .on_click(move |_, _, cx| open(&session, None, cx))
         .into_any_element()
+        .into()
 }
 
-/// The view, kept across visits so the chosen channels stay.
-struct Page(Entity<NewsView>);
-impl Global for Page {}
+/// The view of each session, kept across visits so the chosen channels
+/// stay, and one per session so two windows signed in at once keep their
+/// own.
+#[derive(Default)]
+struct Pages(HashMap<EntityId, Entity<NewsView>>);
+impl Global for Pages {}
 
 fn view(ctx: &PaneCtx, window: &mut Window, cx: &mut App) -> Entity<NewsView> {
     let scope = match &ctx.route {
         Route::News(scope) => scope.clone(),
         _ => None,
     };
-    let view = match cx.try_global::<Page>() {
-        Some(Page(view)) if view.read(cx).session == ctx.session => view.clone(),
-        _ => {
+    let key = ctx.session.entity_id();
+    let view = match cx.default_global::<Pages>().0.get(&key).cloned() {
+        Some(view) => view,
+        None => {
             let view = cx.new(|cx| NewsView::new(ctx.session.clone(), window, cx));
-            cx.set_global(Page(view.clone()));
+            cx.default_global::<Pages>().0.insert(key, view.clone());
             view
         }
     };
@@ -219,13 +249,25 @@ impl NewsView {
         let subscriptions =
             vec![
                 cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
-                    SessionEvent::Route => {
-                        let showing = matches!(this.session.read(cx).route(), Some(Route::News(_)));
+                    // Choosing a conversation leaves the view without a
+                    // Route event, so a later visit counts as one.
+                    SessionEvent::Route | SessionEvent::Selection => {
+                        let route = this.session.read(cx).route();
+                        let showing = matches!(route, Some(Route::News(_)));
                         if showing && !this.showing {
-                            // Read again on every visit: news shared meanwhile shows.
                             this.showing = true;
                             this.take_focus = true;
-                            this.reload(cx);
+                            if let Some(Route::News(Some(channel))) = route {
+                                // A channel's own News starts from that
+                                // channel again on every visit, whatever was
+                                // chosen since; that reads it too.
+                                this.scope = None;
+                                this.opened_for(Some(channel), cx);
+                            } else {
+                                // Read again on every visit: news shared
+                                // meanwhile shows.
+                                this.reload(cx);
+                            }
                         }
                         this.showing = showing;
                     }
@@ -351,10 +393,9 @@ impl NewsView {
             layout::watch_documents(Some(client), cx);
             return;
         }
-        let next = StoredView {
-            channel_tags: Vec::new(),
-            include_nsfw: on,
-        };
+        // Whatever else the view stores stays.
+        let mut next = self.stored_view(cx);
+        next.include_nsfw = on;
         self.stored = next.clone();
         crate::settings::messages::edit_preferences(&client, |p| {
             catalog::store_view(p, NEWS_VIEW, &next)
@@ -502,10 +543,14 @@ impl NewsView {
             }
             // Enter on a focused button already clicks it.
             "enter" if self.focus.is_focused(window) => {
-                if let Some(card) = self.list.items.get(self.selected)
-                    && catalog::openable(&card.url)
+                if let Some(source) = self
+                    .list
+                    .items
+                    .get(self.selected)
+                    .and_then(|c| c.sources.first())
+                    .cloned()
                 {
-                    cx.open_url(&card.url);
+                    jump(&self.session, &source, window, cx);
                 }
             }
             _ => {}
@@ -520,6 +565,11 @@ impl NewsView {
         w: &Workspace,
         theme: &Theme,
     ) -> AnyElement {
+        let id = format!("news-item-{i}");
+        let selected = i == self.selected;
+        if let Some(why) = shown.hidden {
+            return hidden_story(id, why, card, selected, theme);
+        }
         let source = card.sources.first();
         let response = match &shown.preview {
             Some(Preview::Ready { response, .. }) => Some(response.as_ref()),
@@ -549,17 +599,12 @@ impl NewsView {
         let remark = source
             .map(|s| catalog::remark(&s.excerpt))
             .filter(|r| !r.is_empty());
-        let id = format!("news-item-{i}");
-        let selected = i == self.selected;
         let url = card.url.clone();
         let openable = catalog::openable(&url);
 
-        let thumb: AnyElement = match (&shown.cover, source, &shown.picture) {
-            (Some(why), Some(source), _) => {
-                cover_view(id.clone(), *why, source, &card.url, true, theme)
-            }
-            (None, _, Some(media)) => still(media),
-            _ if response.is_some() => {
+        let thumb: AnyElement = match &shown.picture {
+            Some(media) => still(media),
+            None if response.is_some() => {
                 let art = link_media::artwork(
                     &card.url,
                     &site,
@@ -585,12 +630,6 @@ impl NewsView {
         let thumb = div()
             .id(ElementId::Name(format!("{id}-picture").into()))
             .test_support()
-            .role(Role::Link)
-            .reachable(theme)
-            .aria_label(SharedString::from(t!(
-                "news-view-open",
-                title = title.clone()
-            )))
             .flex_none()
             .w(px(THUMB_W))
             .h(px(THUMB_H))
@@ -599,7 +638,7 @@ impl NewsView {
             .overflow_hidden()
             .bg(theme.input)
             .child(thumb)
-            .when(widget && shown.cover.is_none(), |d| {
+            .when(widget, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -618,11 +657,22 @@ impl NewsView {
                                 .child(ui::icon::icon(IconName::Play, theme.on_accent)),
                         ),
                 )
-            })
-            .when(openable && shown.cover.is_none(), |d| {
-                d.cursor_pointer()
-                    .on_click(move |_, _, cx| cx.open_url(&thumb_url))
             });
+        // A link only when it opens something.
+        let thumb: AnyElement = if openable {
+            thumb
+                .role(Role::Link)
+                .reachable(theme)
+                .aria_label(SharedString::from(t!(
+                    "news-view-open",
+                    title = title.clone()
+                )))
+                .cursor_pointer()
+                .on_click(move |_, _, cx| cx.open_url(&thumb_url))
+                .into_any_element()
+        } else {
+            thumb.into_any_element()
+        };
 
         let reason: Option<&'static str> = match &shown.preview {
             None | Some(Preview::Loading) => Some(t!("news-view-preview-loading")),
@@ -634,21 +684,25 @@ impl NewsView {
         let headline = div()
             .id(ElementId::Name(format!("{id}-headline").into()))
             .test_support()
-            .role(Role::Link)
-            .reachable(theme)
             .aria_label(SharedString::from(title.clone()))
             .text_base()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.text)
             .line_clamp(2)
             .text_ellipsis()
-            .when(openable, |d| {
-                let link = theme.link;
-                d.cursor_pointer()
-                    .hover(move |d| d.text_color(link))
-                    .on_click(move |_, _, cx| cx.open_url(&headline_url))
-            })
             .child(title.clone());
+        let headline: AnyElement = if openable {
+            let link = theme.link;
+            headline
+                .role(Role::Link)
+                .reachable(theme)
+                .cursor_pointer()
+                .hover(move |d| d.text_color(link))
+                .on_click(move |_, _, cx| cx.open_url(&headline_url))
+                .into_any_element()
+        } else {
+            headline.into_any_element()
+        };
 
         let time_label = t!(
             "news-view-time",
@@ -674,7 +728,11 @@ impl NewsView {
                     .font_weight(FontWeight::MEDIUM)
                     .child(site.clone()),
             )
-            .child(div().text_color(theme.faint).child("·"))
+            .child(
+                div()
+                    .text_color(theme.faint)
+                    .child(t!("news-view-separator")),
+            )
             .child(
                 div()
                     .id(ElementId::Name(format!("{id}-time").into()))
@@ -794,11 +852,70 @@ impl NewsView {
     }
 }
 
-/// What a story shows of its preview this time.
-struct Shown {
-    preview: Option<Preview>,
-    picture: Option<Media>,
-    cover: Option<Cover>,
+/// A story hidden behind its notice, as the web's: why it hides, and a
+/// blur where its picture would be, all one button that shows it. Nothing
+/// of the story, not even who shared it, shows until then.
+fn hidden_story(
+    id: String,
+    why: Cover,
+    card: &LinkCard,
+    selected: bool,
+    theme: &Theme,
+) -> AnyElement {
+    let (title, hint) = notice_text(why);
+    let card = card.clone();
+    div()
+        .id(ElementId::Name(id.clone().into()))
+        .test_support()
+        .role(Role::Article)
+        .aria_label(title)
+        .aria_selected(selected)
+        .w_full()
+        .p_3()
+        .rounded(theme.radius_large)
+        .border_1()
+        .border_color(if selected { theme.accent } else { theme.border })
+        .bg(theme.raised)
+        .child(
+            div()
+                .id(ElementId::Name(format!("{id}-show").into()))
+                .test_support()
+                .role(Role::Button)
+                .reachable(theme)
+                .aria_label(SharedString::from(t!("news-view-show-hidden", why = title)))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_4()
+                .cursor_pointer()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text)
+                                .child(title),
+                        )
+                        .child(div().text_sm().text_color(theme.muted).child(hint)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(THUMB_W))
+                        .h(px(THUMB_H))
+                        .rounded(theme.radius)
+                        .overflow_hidden()
+                        .child(hidden_picture(theme)),
+                )
+                .on_click(move |_, window, cx| reveal_card(&card, why, window, cx)),
+        )
+        .into_any_element()
 }
 
 impl Render for NewsView {
@@ -817,34 +934,14 @@ impl Render for NewsView {
         let filter = self.filter(cx);
         let pending = self.list.filter.as_ref() != Some(&filter);
 
-        // The previews, asked for before the workspace is read for names.
+        // Whether each story hides, and the previews of those that don't,
+        // asked for before the workspace is read for names.
         let shown: Vec<Shown> = self
             .list
             .items
             .clone()
             .iter()
-            .map(|card| {
-                let Some(source) = card.sources.first() else {
-                    return Shown {
-                        preview: None,
-                        picture: None,
-                        cover: None,
-                    };
-                };
-                let preview = preview(&client, source, &card.url, window, cx);
-                let picture = match &preview {
-                    Some(Preview::Ready { response, .. }) => picture(response),
-                    _ => None,
-                };
-                let cover = picture
-                    .as_ref()
-                    .and_then(|_| covered(&client, source, &card.url, cx));
-                Shown {
-                    preview,
-                    picture,
-                    cover,
-                }
-            })
+            .map(|card| Shown::of(&client, card, window, cx))
             .collect();
 
         let offline = client.read().connection != Some(Connection::Live);

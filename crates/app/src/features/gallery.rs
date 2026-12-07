@@ -27,6 +27,7 @@ use crate::features::shortcuts::MarkRead;
 use crate::menu_order;
 use crate::ui::focus::Reachable;
 use crate::ui::page::Hint;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::TestSupportExt;
@@ -410,8 +411,10 @@ fn failed(
 
 // ---- The channel gallery, beside a channel ----
 
-/// The gallery of the channel beside it, kept while that channel shows.
-struct Shown(Entity<GalleryView>);
+/// Each session's gallery of the channel beside it, kept while that channel
+/// shows; one per session so two windows signed in at once keep their own.
+#[derive(Default)]
+struct Shown(HashMap<EntityId, Entity<GalleryView>>);
 impl Global for Shown {}
 
 fn panel(ctx: &PanelCtx, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -429,17 +432,13 @@ fn panel(ctx: &PanelCtx, window: &mut Window, cx: &mut App) -> AnyElement {
         )
         .into_any_element();
     };
-    let view = match cx.try_global::<Shown>() {
-        Some(Shown(view))
-            if view.read(cx).session == ctx.session
-                && view.read(cx).conversation == conversation =>
-        {
-            view.clone()
-        }
+    let key = ctx.session.entity_id();
+    let view = match cx.default_global::<Shown>().0.get(&key).cloned() {
+        Some(view) if view.read(cx).conversation == conversation => view,
         _ => {
             let session = ctx.session.clone();
             let view = cx.new(|cx| GalleryView::new(session, conversation, window, cx));
-            cx.set_global(Shown(view.clone()));
+            cx.default_global::<Shown>().0.insert(key, view.clone());
             view
         }
     };
@@ -463,7 +462,8 @@ impl GalleryView {
     ) -> Self {
         let subscription =
             cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
-                SessionEvent::Route => {
+                // Choosing a conversation emits Selection, not Route.
+                SessionEvent::Route | SessionEvent::Selection => {
                     let showing = this.is_showing(cx);
                     if showing && !this.showing {
                         this.showing = true;
@@ -707,19 +707,20 @@ impl Render for GalleryView {
 
 // ---- The gallery page ----
 
-/// The page, kept across visits so the chosen channels stay.
-struct PageShown(Entity<GalleryPage>);
+/// Each session's page, kept across visits so the chosen channels stay, and
+/// one per session so two windows signed in at once keep their own.
+#[derive(Default)]
+struct PageShown(HashMap<EntityId, Entity<GalleryPage>>);
 impl Global for PageShown {}
 
 fn page(ctx: &PaneCtx, _window: &mut Window, cx: &mut App) -> Entity<GalleryPage> {
-    match cx.try_global::<PageShown>() {
-        Some(PageShown(view)) if view.read(cx).session == ctx.session => view.clone(),
-        _ => {
-            let view = cx.new(|cx| GalleryPage::new(ctx.session.clone(), cx));
-            cx.set_global(PageShown(view.clone()));
-            view
-        }
+    let key = ctx.session.entity_id();
+    if let Some(view) = cx.default_global::<PageShown>().0.get(&key).cloned() {
+        return view;
     }
+    let view = cx.new(|cx| GalleryPage::new(ctx.session.clone(), cx));
+    cx.default_global::<PageShown>().0.insert(key, view.clone());
+    view
 }
 
 pub struct GalleryPage {
@@ -747,7 +748,9 @@ impl GalleryPage {
     fn new(session: Entity<Session>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(&session, |this, _, event: &SessionEvent, cx| {
             match event {
-                SessionEvent::Route => {
+                // Choosing a conversation leaves the page without a Route
+                // event, so a later visit counts as one.
+                SessionEvent::Route | SessionEvent::Selection => {
                     let showing = page_showing(&this.session, cx);
                     if showing && !this.showing {
                         // Read again on every visit: pictures posted meanwhile show.

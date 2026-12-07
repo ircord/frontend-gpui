@@ -32,7 +32,8 @@
 //! `CAPTURE_ONLY=gallery` tags two channels Gallery (one NSFW), posts picture links and captures the Gallery page, with Include NSFW and with no tagged channel.
 //! `CAPTURE_ONLY=news-view` tags `#capture` as News, shares three links in
 //! it and captures News: the server-wide feed, the channel's own News from
-//! its pill, and the feed after the tag is taken off again.
+//! its pill, its stories hidden once the channel is marked NSFW, and the
+//! feed after the tag is taken off again.
 //! `CAPTURE_ONLY=bots` adds a bot to the account over HTTP and captures Settings → Bots
 //! (the backend needs a home network, so it runs as for `e2ee`).
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
@@ -459,8 +460,9 @@ fi
 # `CAPTURE_ONLY=news-view`: News. The account opened #capture, so it is its
 # operator: the channel gets the News tag and three links over HTTP. News
 # (the sidebar row under Links) shows the server-wide feed, then the
-# channel's own News from its pill; last the tag comes off over HTTP and the
-# open view follows to its empty state.
+# channel's own News from its pill, then its stories hidden behind their
+# notice once the channel is marked NSFW over HTTP; last the tag comes off
+# and the open view follows to its empty state.
 if [ "${CAPTURE_ONLY:-}" = news-view ]; then
   CONVERSATION=$(curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/bootstrap" | python3 -c '
 import json, sys
@@ -489,11 +491,14 @@ print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "captur
   xdotool mousemove --window "$WIN" ${PILL_X:-470} ${PILL_Y:-150} click 1
   sleep 3
   shot news-view-2-channel
+  settings '{"nsfw":true}'
+  sleep 3
+  shot news-view-3-nsfw-hidden
   xdotool mousemove --window "$WIN" ${ALL_X:-380} ${ALL_Y:-150} click 1
   sleep 2
-  settings '{"tags":[]}'
+  settings '{"tags":[],"nsfw":false}'
   sleep 3
-  shot news-view-3-untagged
+  shot news-view-4-untagged
   stop_app news-view
   exit 0
 fi

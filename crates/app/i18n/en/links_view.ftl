@@ -101,3 +101,4 @@ links-view-gallery-no-channels-hint = A channel’s operators can tag it Gallery
 links-view-gallery-none-server-wide = No pictures have been posted in your gallery channels yet.
 links-view-gallery-server-scope-hint = Secret, private, invite-only and password-protected channels stay out unless their operators include them. Choose one above to see its pictures.
 links-view-gallery-nsfw-scope-hint = Channels marked NSFW stay out while Include NSFW is off.
+links-view-show-hidden = { $why }: show it

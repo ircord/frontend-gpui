@@ -151,6 +151,15 @@ fn starts(f: &Fixture, cx: &mut TestAppContext, id: &'static str, want: &str) {
     });
 }
 
+/// How often the link-media service was asked about `url`.
+fn link_media_asked(f: &Fixture, url: &str) -> usize {
+    f.server
+        .requests_to("POST", "/api/v1/conversations/*/messages/*/link-media")
+        .iter()
+        .filter(|r| r.json()["url"] == url)
+        .count()
+}
+
 fn gone(f: &Fixture, cx: &mut TestAppContext, id: &'static str) -> bool {
     let mut gone = false;
     frame(f, cx, |window, _| gone = window.try_find(id).is_none());
@@ -202,10 +211,16 @@ fn the_links_view_lists_cards_with_previews_and_jumps_to_a_post(cx: &mut TestApp
     );
     reads(&f, cx, "links-meta", "2+ links");
     shows(&f, cx, "links-indexing");
-    // The picture's channel settings are unknown, so it is covered.
-    shows(&f, cx, "links-card-1-cover");
+    // The picture's channel settings are unknown, so the whole card hides
+    // behind its notice, and its preview is not asked for until shown.
+    reads(&f, cx, "links-card-1", "Channel settings unavailable");
+    assert!(gone(&f, cx, "links-card-1-preview"));
+    assert_eq!(link_media_asked(&f, "https://example.com/cat.png"), 0);
     click(&f, cx, "links-card-1-show");
-    assert!(gone(&f, cx, "links-card-1-cover"));
+    shows(&f, cx, "links-card-1-preview");
+    wait(cx, "the picture's preview asked for once shown", |_| {
+        link_media_asked(&f, "https://example.com/cat.png") > 0
+    });
     assert!(
         gone(&f, cx, "links-card-1-art"),
         "a picture needs no artwork"
@@ -883,4 +898,119 @@ fn the_gallery_page_follows_include_nsfw_from_another_device(cx: &mut TestAppCon
             })
             .unwrap_or(false)
     });
+}
+
+#[gpui_kit::test]
+fn a_card_with_any_nsfw_source_hides_whole_until_shown(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |server| {
+        serve(server);
+        // Shared in a safe channel first, then in one marked NSFW.
+        let mut nsfw = source("2", "c-random", "https://example.com/spicy", true);
+        nsfw["nsfw"] = json!(true);
+        server.route(
+            "GET",
+            "/api/v1/links",
+            200,
+            json!({"items": [card("home", "link", "https://example.com/spicy",
+                vec![source("1", "c-general", "https://example.com/spicy", true), nsfw], 2)],
+                "indexing": false}),
+        );
+    });
+    bootstrap(&f, cx);
+    click(&f, cx, "sidebar-links");
+    reads(&f, cx, "links-card-0", "NSFW link");
+    assert!(
+        gone(&f, cx, "links-card-0-source"),
+        "not even who shared it"
+    );
+    assert_eq!(link_media_asked(&f, "https://example.com/spicy"), 0);
+    reads(&f, cx, "links-card-0-show", "NSFW link: show it");
+    click(&f, cx, "links-card-0-show");
+    reads(&f, cx, "links-card-0", "IRCord, the IRC client");
+}
+
+#[gpui_kit::test]
+fn a_channels_links_start_from_it_on_every_visit(cx: &mut TestAppContext) {
+    let f = open(cx);
+    let session = f.session.clone();
+    cx.update(|cx| links::open(&session, Some("c-general"), cx));
+    reads(
+        &f,
+        cx,
+        "links-chip-0",
+        "Remove the filter Channel: #general",
+    );
+    click(&f, cx, "links-chip-0");
+    assert!(gone(&f, cx, "links-chip-0"));
+    cx.update(|cx| session.update(cx, |s, cx| s.select_conversation("c-general", cx)));
+    assert_eq!(route(&f, cx), Some(Route::Conversation("c-general".into())));
+    // Opened for #general again: #general again, not what was left.
+    cx.update(|cx| links::open(&session, Some("c-general"), cx));
+    reads(
+        &f,
+        cx,
+        "links-chip-0",
+        "Remove the filter Channel: #general",
+    );
+}
+
+#[gpui_kit::test]
+fn two_windows_keep_their_own_links_view(cx: &mut TestAppContext) {
+    let a = open(cx);
+    let b = open(cx);
+    let (sa, sb) = (a.session.clone(), b.session.clone());
+    cx.update(|cx| links::open(&sa, Some("c-general"), cx));
+    cx.update(|cx| links::open(&sb, None, cx));
+    reads(
+        &a,
+        cx,
+        "links-chip-0",
+        "Remove the filter Channel: #general",
+    );
+    // A's view leaves its channel; then each window draws in turn.
+    click(&a, cx, "links-chip-0");
+    assert!(gone(&a, cx, "links-chip-0"));
+    reads(&b, cx, "links-card-0", "IRCord, the IRC client");
+    reads(&a, cx, "links-card-0", "IRCord, the IRC client");
+    assert!(
+        gone(&a, cx, "links-chip-0"),
+        "B drawing its view rebuilt A's from the route"
+    );
+}
+
+#[gpui_kit::test]
+fn the_gallery_page_reads_again_after_leaving_through_a_conversation(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&f, cx);
+    let session = f.session.clone();
+    cx.update(|cx| gallery::open(&session, cx));
+    reads(&f, cx, "gallery-page-meta", "1 picture");
+    cx.update(|cx| session.update(cx, |s, cx| s.select_conversation("c-general", cx)));
+    let before = requests(&f);
+    cx.update(|cx| gallery::open(&session, cx));
+    listed_after(&f, cx, before, "the gallery read again", |r| {
+        param(r, "scope") == ["server"]
+    });
+}
+
+#[gpui_kit::test]
+fn two_windows_keep_their_own_gallery_page(cx: &mut TestAppContext) {
+    let a = open_with(cx, true, |s| serve_gallery(s, true));
+    let b = open_with(cx, true, |s| serve_gallery(s, true));
+    bootstrap(&a, cx);
+    bootstrap(&b, cx);
+    let (sa, sb) = (a.session.clone(), b.session.clone());
+    cx.update(|cx| gallery::open(&sa, cx));
+    cx.update(|cx| gallery::open(&sb, cx));
+    reads(&b, cx, "gallery-page-channel-0", "#general");
+    reads(&a, cx, "gallery-page-channel-0", "#general");
+    // A chooses #general; then each window draws in turn.
+    click(&a, cx, "gallery-page-channel-0");
+    assert!(gone(&a, cx, "gallery-include-nsfw"));
+    reads(&b, cx, "gallery-page-meta", "1 picture");
+    reads(&a, cx, "gallery-page-meta", "1 picture");
+    assert!(
+        gone(&a, cx, "gallery-include-nsfw"),
+        "B drawing its page rebuilt A's"
+    );
 }

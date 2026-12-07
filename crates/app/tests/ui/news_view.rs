@@ -109,6 +109,24 @@ fn serve_with(server: &CannedServer, news_channels: Value) {
     });
 }
 
+/// What News asks for: no pictures or GIFs, which belong to the gallery.
+const NEWS_KINDS: [&str; 4] = ["link", "video", "audio", "youtube"];
+
+/// How often the link-media service was asked about `url`.
+fn link_media_asked(f: &Fixture, url: &str) -> usize {
+    f.server
+        .requests_to("POST", "/api/v1/conversations/*/messages/*/link-media")
+        .iter()
+        .filter(|r| r.json()["url"] == url)
+        .count()
+}
+
+fn gone(f: &Fixture, cx: &mut TestAppContext, id: &'static str) -> bool {
+    let mut gone = false;
+    frame(f, cx, |window, _| gone = window.try_find(id).is_none());
+    gone
+}
+
 fn serve(server: &CannedServer) {
     serve_with(server, json!(["c-general"]));
 }
@@ -198,7 +216,7 @@ fn news_reads_server_wide_news_channels_as_a_feed(cx: &mut TestAppContext) {
         param(r, "scope") == ["server"]
             && param(r, "sensitive") == ["exclude"]
             && param(r, "channelTag") == ["news"]
-            && param(r, "kind").is_empty()
+            && param(r, "kind") == NEWS_KINDS
             && param(r, "conversation").is_empty()
     });
 
@@ -275,24 +293,14 @@ fn a_news_channel_menu_opens_its_own_news(cx: &mut TestAppContext) {
             .any(|r| r == "News in this channel")
     );
 
-    frame(&f, cx, |window, cx| {
-        window.hover("conversation-c-general", cx);
-        window.right_click("conversation-c-general", cx);
-    });
-    frame(&f, cx, |window, cx| {
-        let at = window
-            .find_by_label("News in this channel")
-            .bounds()
-            .center();
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
-    });
+    open_from_menu(&f, cx);
     assert_eq!(route(&f, cx), Some(Route::News(Some("c-general".into()))));
     // A channel's own News: every link you hold there, while it is tagged
     // news; no server scope and no NSFW switch.
     listed(&f, cx, "#general's news", |r| {
         param(r, "conversation") == ["c-general"]
             && param(r, "channelTag") == ["news"]
+            && param(r, "kind") == NEWS_KINDS
             && param(r, "scope").is_empty()
             && param(r, "sensitive").is_empty()
     });
@@ -311,6 +319,39 @@ fn a_news_channel_menu_opens_its_own_news(cx: &mut TestAppContext) {
     reads(&f, cx, "news-item-0", "A second moon is found");
     frame(&f, cx, |window, cx| window.press("escape", cx));
     assert_eq!(route(&f, cx), Some(Route::Conversation("c-general".into())));
+
+    // Opened from the channel's menu again, it is the channel's own News
+    // again, not the server-wide feed left behind.
+    let before = f.server.requests_to("GET", "/api/v1/links").len();
+    open_from_menu(&f, cx);
+    wait(cx, "#general's news read again", |_| {
+        f.server.requests_to("GET", "/api/v1/links")[before..]
+            .iter()
+            .any(|r| param(r, "conversation") == ["c-general"])
+    });
+    reads(&f, cx, "news-item-0", "A second moon is found");
+    frame(&f, cx, |window, _| {
+        assert!(
+            window.try_find("news-include-nsfw").is_none(),
+            "not the server-wide feed"
+        )
+    });
+}
+
+/// Choose News in this channel from #general's menu.
+fn open_from_menu(f: &Fixture, cx: &mut TestAppContext) {
+    frame(f, cx, |window, cx| {
+        window.hover("conversation-c-general", cx);
+        window.right_click("conversation-c-general", cx);
+    });
+    frame(f, cx, |window, cx| {
+        let at = window
+            .find_by_label("News in this channel")
+            .bounds()
+            .center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    });
 }
 
 #[gpui_kit::test]
@@ -432,5 +473,138 @@ fn news_reads_again_when_a_channel_leaves_news(cx: &mut TestAppContext) {
     ));
     wait(cx, "News read again", |_| {
         f.server.requests_to("GET", "/api/v1/links").len() > before
+    });
+}
+
+#[gpui_kit::test]
+fn enter_jumps_to_the_chosen_storys_post(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, serve);
+    bootstrap(&f, cx);
+    click(&f, cx, "sidebar-news");
+    reads(&f, cx, "news-item-1", "Rain all week");
+    frame(&f, cx, |window, cx| window.press("down", cx));
+    assert!(selected(&f, cx, "news-item-1"));
+    frame(&f, cx, |window, cx| window.press("enter", cx));
+    wait(cx, "the post's conversation", |cx| {
+        f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
+    });
+}
+
+#[gpui_kit::test]
+fn a_story_shared_in_an_nsfw_channel_hides_until_shown(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |server| {
+        serve(server);
+        // Shared in #general, then in #random, marked NSFW.
+        let mut nsfw = source("3", "c-random", "https://news.example/moon");
+        nsfw["nsfw"] = json!(true);
+        server.route(
+            "GET",
+            "/api/v1/links",
+            200,
+            json!({"items": [
+                story("moon", "https://news.example/moon",
+                    vec![source("1", "c-general", "https://news.example/moon"), nsfw], 2),
+                story("rain", "https://news.example/rain",
+                    vec![source("2", "c-general", "https://news.example/rain")], 1),
+            ], "indexing": false}),
+        );
+    });
+    bootstrap(&f, cx);
+    click(&f, cx, "sidebar-news");
+    reads(&f, cx, "news-item-1", "Rain all week");
+    // The hidden story shows nothing of itself, nor who shared it, and its
+    // preview is not asked for.
+    reads(&f, cx, "news-item-0", "NSFW link");
+    reads(&f, cx, "news-item-0-show", "NSFW link: show the story");
+    for id in [
+        "news-item-0-headline",
+        "news-item-0-site",
+        "news-item-0-source",
+        "news-item-0-picture",
+    ] {
+        assert!(gone(&f, cx, id), "{id} hidden");
+    }
+    assert_eq!(link_media_asked(&f, "https://news.example/moon"), 0);
+    click(&f, cx, "news-item-0-show");
+    reads(&f, cx, "news-item-0-headline", "A second moon is found");
+    assert!(link_media_asked(&f, "https://news.example/moon") > 0);
+}
+
+#[gpui_kit::test]
+fn the_sidebar_offers_news_once_a_channel_is_tagged(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |server| {
+        serve(server);
+        server.snapshot(&snapshot());
+    });
+    bootstrap(&f, cx);
+    assert!(gone(&f, cx, "sidebar-news"));
+    let general = tagged()
+        .conversations
+        .into_iter()
+        .find(|c| c.id == "c-general")
+        .unwrap();
+    f.server.push(ircord_client::testing::frame(
+        4,
+        "conversation.updated",
+        &general,
+    ));
+    let window = f.window;
+    wait(cx, "the News row", move |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("sidebar-news").is_some()
+            })
+            .unwrap_or(false)
+    });
+}
+
+#[gpui_kit::test]
+fn include_nsfw_keeps_what_else_news_stores(cx: &mut TestAppContext) {
+    let f = open_with(cx, true, |server| {
+        serve(server);
+        server.route(
+            "GET",
+            "/api/v1/app/preferences",
+            200,
+            json!({"preferences": {"contentViews": {
+                "news": {"channelTags": ["gallery"], "includeNsfw": false}
+            }}}),
+        );
+    });
+    bootstrap(&f, cx);
+    click(&f, cx, "sidebar-news");
+    reads(&f, cx, "news-item-0", "A second moon is found");
+    click(&f, cx, "news-include-nsfw");
+    stored(
+        &f,
+        cx,
+        json!({"channelTags": ["gallery"], "includeNsfw": true}),
+    );
+}
+
+#[gpui_kit::test]
+fn two_windows_keep_their_own_news(cx: &mut TestAppContext) {
+    let a = open_with(cx, true, serve);
+    let b = open_with(cx, true, serve);
+    bootstrap(&a, cx);
+    bootstrap(&b, cx);
+    let (sa, sb) = (a.session.clone(), b.session.clone());
+    cx.update(|cx| news::open(&sa, None, cx));
+    cx.update(|cx| news::open(&sb, None, cx));
+    reads(&a, cx, "news-item-0", "A second moon is found");
+    reads(&b, cx, "news-item-0", "A second moon is found");
+    // A narrows to #general; then each window draws in turn.
+    click(&a, cx, "news-channel-0");
+    listed(&a, cx, "A's #general", |r| {
+        param(r, "conversation") == ["c-general"]
+    });
+    reads(&b, cx, "news-item-0", "A second moon is found");
+    reads(&a, cx, "news-item-0", "A second moon is found");
+    frame(&a, cx, |window, _| {
+        assert!(
+            window.try_find("news-include-nsfw").is_none(),
+            "B drawing its News rebuilt A's"
+        )
     });
 }
