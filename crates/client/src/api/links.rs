@@ -121,6 +121,25 @@ impl LinkFilter {
         }
     }
 
+    /// The gallery page's pictures and GIFs: of the chosen `conversations`
+    /// (their own view, sensitive ones covered until shown), or with none
+    /// chosen of your server-wide channels tagged [`GALLERY_TAG`], channels
+    /// marked NSFW only with `include_nsfw`.
+    pub fn gallery(conversations: Vec<String>, include_nsfw: bool) -> Self {
+        let server_wide = conversations.is_empty();
+        Self {
+            conversations,
+            kinds: PICTURES.to_vec(),
+            channel_tags: if server_wide {
+                vec![GALLERY_TAG.to_string()]
+            } else {
+                Vec::new()
+            },
+            include_nsfw: server_wide && include_nsfw,
+            ..Self::default()
+        }
+    }
+
     /// Whether this is the server-wide view: no channel is chosen. It lists
     /// the channels that take part in server-wide views (see
     /// `inServerViews`), without sensitive ones unless Include NSFW is on.
@@ -193,6 +212,10 @@ impl LinkFilter {
 pub const MAX_CHANNEL_TAGS: usize = 8;
 /// The view name the links view stores its filters under in `contentViews`.
 pub const LINKS_VIEW: &str = "links";
+/// The view name the gallery page stores its Include NSFW switch under.
+pub const GALLERY_VIEW: &str = "gallery";
+/// The built-in channel tag whose channels fill the gallery page.
+pub const GALLERY_TAG: &str = "gallery";
 /// The account's preferences keep at most this many views.
 const MAX_VIEWS: usize = 20;
 
@@ -1073,6 +1096,47 @@ mod tests {
                 .iter()
                 .all(|(k, _)| *k != "scope")
         );
+    }
+
+    #[test]
+    fn the_gallery_lists_pictures_of_gallery_channels_or_of_the_chosen_ones() {
+        let pairs = |f: &LinkFilter| f.query(None, 30);
+        let server = pairs(&LinkFilter::gallery(Vec::new(), false));
+        for want in [
+            ("scope", "server"),
+            ("sensitive", "exclude"),
+            ("channelTag", "gallery"),
+            ("kind", "image"),
+            ("kind", "gif"),
+        ] {
+            assert!(
+                server.contains(&(want.0, want.1.to_string())),
+                "{want:?} in {server:?}"
+            );
+        }
+        assert!(
+            pairs(&LinkFilter::gallery(Vec::new(), true))
+                .contains(&("sensitive", "include".to_string()))
+        );
+        let chosen = LinkFilter::gallery(vec!["c1".into(), "c2".into()], true);
+        assert!(
+            !chosen.include_nsfw,
+            "Include NSFW is the server-wide switch"
+        );
+        let q = pairs(&chosen);
+        assert!(
+            !q.iter()
+                .any(|(k, _)| matches!(*k, "scope" | "sensitive" | "channelTag")),
+            "chosen channels are their own view: {q:?}"
+        );
+        assert_eq!(
+            q.iter()
+                .filter(|(k, _)| *k == "conversation")
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>(),
+            ["c1", "c2"]
+        );
+        assert!(q.contains(&("kind", "gif".to_string())));
     }
 
     #[test]
