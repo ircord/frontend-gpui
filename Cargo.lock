@@ -5992,6 +5992,16 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
+ "ircord-web-media",
+]
+
+[[package]]
+name = "ircord-web-media"
+version = "0.16.0"
+dependencies = [
+ "ircord-platform",
+ "log",
+ "url",
 ]
 
 [[package]]

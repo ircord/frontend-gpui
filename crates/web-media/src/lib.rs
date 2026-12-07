@@ -1,0 +1,32 @@
+//! The web engine's `<video>`, for the path without Media Source Extensions:
+//! the page sets `video.src` to an ordinary progressive file (YouTube's 360p
+//! H.264 MP4), and the system's own player plays it through
+//! `ircord_platform::video` (the `ircord-video` GStreamer helper on Linux,
+//! `AVPlayer` on macOS, `MediaPlayer` on Windows).
+//!
+//! - [`MediaElement`] is what the page's `HTMLMediaElement` binding calls:
+//!   `src`, `load()`, `play()`, `pause()`, `currentTime`, volume, rate, and
+//!   the attributes it reads back. [`MediaElement::tick`] polls the player
+//!   and returns, in order, the events to fire at the element and the
+//!   `play()` promises to settle, as a browser would queue them.
+//! - The request for the video is made by the player, with the headers the
+//!   page's engine gives it through [`Requests`]: its own name, the page as
+//!   referrer and its cookies for the address.
+//! - [`compose`] puts the video picture under the page picture, which shows
+//!   it through the transparent hole the page's painter leaves in the
+//!   `<video>` element's content box.
+//!
+//! Nothing here knows GPUI or a JavaScript engine: the bindings (crates/web)
+//! and the GPUI element sit on either side.
+mod can_play;
+pub mod compose;
+mod element;
+
+pub use can_play::{CanPlay, can_play_type};
+pub use compose::{Fit, Layer, Rect, compose};
+pub use element::{
+    Event, MediaElement, MediaError, MediaErrorCode, NetworkState, Opener, ReadyState, Rejection,
+    Requests, System, Task,
+};
+pub use ircord_platform::video::{Frame, Headers, State, Video};
+pub use url;

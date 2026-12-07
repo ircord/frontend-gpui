@@ -1,6 +1,12 @@
 //! `ircord-video <url> <width> <height>`: play `url` with GStreamer and
 //! write what the app draws to stdout; take commands on stdin.
 //!
+//! `ircord-video --request <width> <height>`: the same, with the address and
+//! the headers to send read from the first lines of stdin, so that neither
+//! shows on the command line: `url <url>`, then any of `user-agent <value>`,
+//! `referer <value>` and `cookie <value>`, then an empty line. Every request
+//! for the video carries them.
+//!
 //! `playbin` fetches, decodes and plays the sound. Its pictures are
 //! converted to BGRA, scaled down into the box asked for and written out.
 //!
@@ -9,8 +15,15 @@
 //!   `S` u8 state, u64 position ms, u64 duration ms     ten times a second
 //!       state: 0 loading, 1 playing, 2 paused, 3 ended, 4 failed;
 //!       duration `u64::MAX` when unknown
+//!   `D` u32 width, u32 height                          the video's own size,
+//!       before scaling; when it becomes known or changes
+//!   `B` u64 from ms, u64 to ms                         the stretch held, with
+//!       each `S` once known
+//!   `K` u64 count                                      seeks finished so far,
+//!       after each one finishes
 //! In (text lines): `play`, `pause`, `seek <ms>`, `volume <0..1>`,
-//! `mute <0|1>`. End of input ends the program.
+//! `mute <0|1>`, `rate <speed>` (above 0; the pitch is kept where GStreamer
+//! has `scaletempo`). End of input ends the program.
 //!
 //! `ircord-video --camera <width> <height>` turns on the first camera
 //! (`v4l2src` on the lowest `/dev/videoN` that opens as one) and writes its pictures the same way, with the same `S`
@@ -36,7 +49,7 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -102,24 +115,107 @@ mod linux {
                 }
             };
         }
-        let (Some(url), Some(width), Some(height)) = (
-            args.first(),
-            args.get(1).and_then(|a| a.parse::<u32>().ok()),
-            args.get(2).and_then(|a| a.parse::<u32>().ok()),
+        let (request, size) = if args.first().map(String::as_str) == Some("--request") {
+            let Some(request) = read_request(&mut std::io::stdin().lock()) else {
+                eprintln!("ircord-video: no request on input");
+                return 2;
+            };
+            (request, &args[1..])
+        } else {
+            let request = args.first().map(|url| Request {
+                url: url.clone(),
+                ..Request::default()
+            });
+            (
+                request.unwrap_or_default(),
+                args.get(1..).unwrap_or_default(),
+            )
+        };
+        let (false, Some(width), Some(height)) = (
+            request.url.is_empty(),
+            size.first().and_then(|a| a.parse::<u32>().ok()),
+            size.get(1).and_then(|a| a.parse::<u32>().ok()),
         ) else {
-            eprintln!("usage: ircord-video <url> <width> <height>");
+            eprintln!("usage: ircord-video <url> <width> <height>, or --request <width> <height>");
             return 2;
         };
         if !ready() {
             return 1;
         }
-        match play(url, width.max(2), height.max(2)) {
+        match play(&request, width.max(2), height.max(2)) {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("ircord-video: {e}");
                 1
             }
         }
+    }
+
+    /// The address to play and the headers to send with it.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Request {
+        pub url: String,
+        pub user_agent: Option<String>,
+        pub referer: Option<String>,
+        pub cookie: Option<String>,
+    }
+
+    /// The request's lines, up to the first empty one; `None` when the
+    /// input ends first or names no address.
+    pub(crate) fn read_request(input: &mut impl BufRead) -> Option<Request> {
+        let mut request = Request::default();
+        loop {
+            let mut line = String::new();
+            if input.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(' ').unwrap_or((line, ""));
+            let value = value.to_string();
+            match name {
+                "url" => request.url = value,
+                "user-agent" => request.user_agent = Some(value),
+                "referer" => request.referer = Some(value),
+                "cookie" => request.cookie = Some(value),
+                _ => {}
+            }
+        }
+        (!request.url.is_empty()).then_some(request)
+    }
+
+    /// Give `source`, the element playbin made to fetch the video, the
+    /// request's headers. False when it has nowhere to put one: a request
+    /// is never sent without the headers it asked for.
+    fn set_headers(source: &gst::Element, request: &Request) -> bool {
+        if let Some(agent) = &request.user_agent {
+            if source.find_property("user-agent").is_none() {
+                return false;
+            }
+            source.set_property("user-agent", agent);
+        }
+        // souphttpsrc drops a Cookie among its extra headers; its `cookies`
+        // sends each entry as a Cookie header, so the whole value goes as
+        // one entry.
+        if let Some(cookie) = &request.cookie {
+            if source.find_property("cookies").is_none() {
+                return false;
+            }
+            source.set_property("cookies", gst::glib::StrV::from(vec![cookie.as_str()]));
+        }
+        let mut extra = gst::Structure::new_empty("extra-headers");
+        if let Some(referer) = &request.referer {
+            extra.set("Referer", referer);
+        }
+        if extra.n_fields() > 0 {
+            if source.find_property("extra-headers").is_none() {
+                return false;
+            }
+            source.set_property("extra-headers", extra);
+        }
+        true
     }
 
     /// Write each picture `appsink` takes to stdout (`writer`); note in
@@ -307,9 +403,9 @@ mod linux {
         Ok(())
     }
 
-    fn play(url: &str, width: u32, height: u32) -> Result<(), String> {
+    fn play(request: &Request, width: u32, height: u32) -> Result<(), String> {
         let description = format!(
-            "videoconvert ! videoscale ! appsink name=pictures max-buffers=2 drop=true \
+            "videoconvert name=convert ! videoscale ! appsink name=pictures max-buffers=2 drop=true \
              caps=video/x-raw,format=BGRA,width=[1,{width}],height=[1,{height}],pixel-aspect-ratio=1/1"
         );
         let bin =
@@ -323,17 +419,54 @@ mod linux {
         send_pictures(&appsink, out.clone(), gone.clone());
 
         let playbin = gst::ElementFactory::make("playbin")
-            .property("uri", url)
+            .property("uri", &request.url)
             .property("video-sink", &bin)
             .build()
             .map_err(|e| e.to_string())?;
+        // A rate other than 1 keeps the pitch, as a browser does.
+        if let Ok(tempo) = gst::ElementFactory::make("scaletempo").build() {
+            playbin.set_property("audio-filter", &tempo);
+        }
+        let unsent = Arc::new(AtomicBool::new(false));
+        let fetched = Arc::new(Mutex::new(Fetched::default()));
+        let (headers, refused, watched) = (request.clone(), unsent.clone(), fetched.clone());
+        playbin.connect("source-setup", false, move |values| {
+            let source = values.get(1).and_then(|v| v.get::<gst::Element>().ok())?;
+            if !set_headers(&source, &headers) {
+                eprintln!(
+                    "ircord-video: {} cannot send the request's headers",
+                    source
+                        .factory()
+                        .map(|f| f.name().to_string())
+                        .unwrap_or_default()
+                );
+                refused.store(true, Ordering::Relaxed);
+            }
+            watch_fetching(&source, &watched);
+            None
+        });
         playbin
             .set_state(gst::State::Paused)
             .map_err(|e| e.to_string())?;
 
-        // Commands.
+        // Commands. A seek keeps the rate; a rate keeps the place.
         let (commands, closed) = (playbin.clone(), gone.clone());
+        let asked = Arc::new(AtomicU64::new(0));
+        let seeks_asked = asked.clone();
         std::thread::spawn(move || {
+            let mut rate = 1.0f64;
+            let seek = |rate: f64, to: gst::ClockTime| {
+                commands
+                    .seek(
+                        rate,
+                        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                        gst::SeekType::Set,
+                        to,
+                        gst::SeekType::None,
+                        gst::ClockTime::NONE,
+                    )
+                    .is_ok()
+            };
             for line in std::io::stdin().lock().lines() {
                 let Ok(line) = line else { break };
                 let mut words = line.split_whitespace();
@@ -342,10 +475,24 @@ mod linux {
                     (Some("pause"), _) => drop(commands.set_state(gst::State::Paused)),
                     (Some("seek"), Some(ms)) => {
                         if let Ok(ms) = ms.parse::<u64>() {
-                            let _ = commands.seek_simple(
-                                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                                gst::ClockTime::from_mseconds(ms),
-                            );
+                            seeks_asked.fetch_add(1, Ordering::Relaxed);
+                            if !seek(rate, gst::ClockTime::from_mseconds(ms)) {
+                                // It will not finish: count it done.
+                                seeks_asked.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    (Some("rate"), Some(r)) => {
+                        if let Ok(r) = r.parse::<f64>()
+                            && r.is_finite()
+                            && r > 0.0
+                        {
+                            let at = commands
+                                .query_position::<gst::ClockTime>()
+                                .unwrap_or(gst::ClockTime::ZERO);
+                            if seek(r, at) {
+                                rate = r;
+                            }
                         }
                     }
                     (Some("volume"), Some(v)) => {
@@ -363,17 +510,53 @@ mod linux {
         // Status, until the app goes away.
         let bus = playbin.bus().ok_or("no bus")?;
         let (mut ended, mut failed) = (false, false);
+        let mut natural = None;
+        let mut seeks_done = 0u64;
         while !gone.load(Ordering::Relaxed) {
-            while let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
+            let mut finished = false;
+            // Ten rounds a second, however busy the bus is: while playing
+            // it is never quiet for long.
+            let round = std::time::Instant::now() + Duration::from_millis(100);
+            loop {
+                let left = round.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let Some(message) = bus.timed_pop(gst::ClockTime::from_nseconds(
+                    u64::try_from(left.as_nanos()).unwrap_or(u64::MAX),
+                )) else {
+                    break;
+                };
                 match message.view() {
                     gst::MessageView::Eos(_) => ended = true,
                     gst::MessageView::Error(e) => {
                         eprintln!("ircord-video: {}", e.error());
                         failed = true;
                     }
-                    gst::MessageView::AsyncDone(_) => ended = false,
+                    gst::MessageView::AsyncDone(_) => {
+                        ended = false;
+                        finished = true;
+                    }
                     _ => {}
                 }
+            }
+            failed |= unsent.load(Ordering::Relaxed);
+            let mut extra = Vec::new();
+            // A finished flushing seek posts AsyncDone; every seek asked for
+            // before it is done then.
+            let asked_now = asked.load(Ordering::Relaxed);
+            if finished && asked_now > seeks_done {
+                seeks_done = asked_now;
+                extra.push(b'K');
+                extra.extend_from_slice(&seeks_done.to_le_bytes());
+            }
+            let size = own_size(&bin);
+            if size.is_some() && size != natural {
+                natural = size;
+                let (w, h) = size.unwrap_or_default();
+                extra.push(b'D');
+                extra.extend_from_slice(&w.to_le_bytes());
+                extra.extend_from_slice(&h.to_le_bytes());
             }
             let (_, current, pending) = playbin.state(gst::ClockTime::ZERO);
             let state: u8 = if failed {
@@ -393,16 +576,127 @@ mod linux {
             let duration = playbin
                 .query_duration::<gst::ClockTime>()
                 .map_or(u64::MAX, |t| t.mseconds());
-            let mut message = vec![b'S', state];
+            let mut message = extra;
+            message.push(b'S');
+            message.push(state);
             message.extend_from_slice(&position.to_le_bytes());
             message.extend_from_slice(&duration.to_le_bytes());
+            if let Some((from, to)) = held(&fetched, duration) {
+                message.push(b'B');
+                message.extend_from_slice(&from.to_le_bytes());
+                message.extend_from_slice(&to.to_le_bytes());
+            }
             let mut out = out.lock().unwrap();
             if out.write_all(&message).and_then(|()| out.flush()).is_err() {
                 break;
             }
         }
         let _ = playbin.set_state(gst::State::Null);
-        let _ = Duration::ZERO;
         Ok(())
+    }
+
+    /// The video's own size, from the decoded pictures entering `bin`
+    /// before they are scaled, with non-square pixels made square.
+    fn own_size(bin: &gst::Bin) -> Option<(u32, u32)> {
+        let caps = bin.by_name("convert")?.static_pad("sink")?.current_caps()?;
+        let info = gst_video::VideoInfo::from_caps(&caps).ok()?;
+        let par = info.par();
+        let width = if par.numer() > 0 && par.denom() > 0 {
+            (u64::from(info.width()) * par.numer() as u64 / par.denom() as u64) as u32
+        } else {
+            info.width()
+        };
+        (width > 0 && info.height() > 0).then_some((width, info.height()))
+    }
+
+    /// The byte range fetched without a gap up to the newest bytes, and
+    /// the source that fetches them.
+    #[derive(Default)]
+    struct Fetched {
+        source: Option<gst::Element>,
+        range: Option<(u64, u64)>,
+    }
+
+    /// Note the bytes `source` hands on in `fetched`: a buffer that does
+    /// not follow the last one (a seek's new range request) starts over.
+    fn watch_fetching(source: &gst::Element, fetched: &Arc<Mutex<Fetched>>) {
+        fetched.lock().unwrap().source = Some(source.clone());
+        let Some(pad) = source.static_pad("src") else {
+            return;
+        };
+        let fetched = fetched.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(buffer) = info.buffer()
+                && buffer.offset() != u64::MAX
+            {
+                let (from, to) = (buffer.offset(), buffer.offset() + buffer.size() as u64);
+                let mut fetched = fetched.lock().unwrap();
+                fetched.range = match fetched.range {
+                    Some((start, end)) if from == end => Some((start, to)),
+                    _ => Some((from, to)),
+                };
+            }
+            gst::PadProbeReturn::Ok
+        });
+    }
+
+    /// The stretch of the video held, in ms: the bytes fetched without a
+    /// gap, as a share of the file, times its length. An estimate (a
+    /// progressive file's bytes are not spread evenly over its time), and
+    /// `None` when the file's size or length is unknown. GStreamer's own
+    /// buffering query names no range for a stream played as it arrives.
+    fn held(fetched: &Mutex<Fetched>, duration: u64) -> Option<(u64, u64)> {
+        if duration == u64::MAX {
+            return None;
+        }
+        let fetched = fetched.lock().unwrap();
+        let (from, to) = fetched.range?;
+        let total = *fetched
+            .source
+            .as_ref()?
+            .query_duration::<gst::format::Bytes>()?;
+        if total == 0 {
+            return None;
+        }
+        let at = |bytes: u64| (bytes.min(total) as f64 / total as f64 * duration as f64) as u64;
+        Some((at(from), at(to)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_request_is_read_up_to_the_empty_line() {
+            let mut input = std::io::Cursor::new(
+                "url https://example.com/v.mp4?a=1\n\
+                 user-agent IRCord/0.16 (web engine)\n\
+                 referer https://www.youtube.com/\n\
+                 cookie a=1; b=2\n\
+                 \n\
+                 play\n",
+            );
+            let request = read_request(&mut input).unwrap();
+            assert_eq!(
+                request,
+                Request {
+                    url: "https://example.com/v.mp4?a=1".into(),
+                    user_agent: Some("IRCord/0.16 (web engine)".into()),
+                    referer: Some("https://www.youtube.com/".into()),
+                    cookie: Some("a=1; b=2".into()),
+                }
+            );
+            // The commands after it stay unread.
+            let mut rest = String::new();
+            input.read_line(&mut rest).unwrap();
+            assert_eq!(rest, "play\n");
+        }
+
+        #[test]
+        fn a_request_without_an_address_or_its_end_is_none() {
+            assert_eq!(read_request(&mut "referer x\n\n".as_bytes()), None);
+            assert_eq!(read_request(&mut "url https://a/\n".as_bytes()), None);
+            assert_eq!(read_request(&mut "".as_bytes()), None);
+        }
     }
 }

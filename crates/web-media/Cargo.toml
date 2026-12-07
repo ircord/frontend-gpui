@@ -1,0 +1,11 @@
+[package]
+name = "ircord-web-media"
+description = "The web engine's <video>: an HTMLMediaElement on the system's video player (crates/platform), and the video picture put under the page's. No GPUI, no JavaScript engine."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ircord-platform = { path = "../platform" }
+log = "0.4"
+url = "2"
