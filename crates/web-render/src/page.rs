@@ -29,9 +29,9 @@ use crate::{clamp, media_query};
 const ENGINE_UA_CSS: &str = "button, select, input[type=button i], input[type=submit i], \
                              input[type=reset i], input[type=color i] { box-sizing: border-box }";
 
-/// What the line-clamp rules were built from: the stylesheet generation,
-/// how many fetched sheets there were, and each `<style>` element's text hash.
-type ClampSources = (u64, usize, Vec<(NodeId, u64)>);
+/// What the line-clamp rules were built from: the stylesheet generation and
+/// a hash of each counted sheet's text.
+type ClampSources = (u64, Vec<(NodeId, u64)>);
 
 /// How a page starts.
 #[derive(Clone, Debug)]
@@ -216,7 +216,6 @@ impl Page {
     /// Takes `node` out of the tree and frees it and its descendants.
     pub fn drop_node(&mut self, node: NodeId) {
         self.doc.mutate().remove_and_drop_node(node);
-        self.media.remove(&node);
         self.changed();
     }
 
@@ -407,6 +406,14 @@ impl Page {
             return;
         }
         self.doc.resolve(now);
+        // Blitz attaches a fetched stylesheet while resolving, so its clamps
+        // are known only now.
+        if self.refresh_clamps() {
+            self.doc.resolve(now);
+        }
+        // Videos dropped with an ancestor or a new document.
+        let doc = &self.doc;
+        self.media.retain(|id, _| doc.get_node(*id).is_some());
         self.styled_svg.apply(&mut self.doc);
         self.collect_events();
         self.stale = false;
@@ -766,12 +773,21 @@ impl Page {
         std::mem::take(&mut self.resize_entries)
     }
 
-    /// Whether the element (and its ancestors) generate boxes.
+    /// Whether the node generates a box: it is in the document, and it is
+    /// neither `display: none` nor inside such an element (whose descendants
+    /// Stylo leaves unstyled).
     fn is_rendered(&self, node: NodeId) -> bool {
         let Some(n) = self.doc.get_node(node) else {
             return false;
         };
-        n.flags.is_in_document() && (n.primary_styles().is_some() || !n.is_element())
+        if !n.flags.is_in_document() {
+            return false;
+        }
+        if !n.is_element() {
+            return true;
+        }
+        n.primary_styles()
+            .is_some_and(|style| !style.get_box().display.is_none())
     }
 
     // ---- Interaction state, for :hover, :focus and :active
@@ -844,18 +860,18 @@ impl Page {
             .filter_map(|&node| {
                 let rect = self.bounding_client_rect(node)?;
                 let mut visible = intersect(rect, viewport);
-                let mut ancestor = self.doc.get_node(node)?.parent;
-                while let Some(id) = ancestor {
-                    let Some(n) = self.doc.get_node(id) else {
-                        break;
-                    };
+                // `overflow` clips to the padding box, for boxes whose
+                // containing block is inside the clipping element.
+                let mut block = self.doc.get_node(node)?.containing_block();
+                while let Some(id) = block {
+                    let n = self.doc.get_node(id)?;
                     if n.is_element()
                         && clips(&self.doc.resolved_style_value(id, "overflow"))
-                        && let Some(clip) = self.bounding_client_rect(id)
+                        && let Some(clip) = self.padding_box(id)
                     {
                         visible = intersect(visible, clip);
                     }
-                    ancestor = n.parent;
+                    block = n.containing_block();
                 }
                 Some(MediaLayer {
                     node,
@@ -868,36 +884,60 @@ impl Page {
         layers
     }
 
+    /// The padding box in the viewport, through transforms.
+    fn padding_box(&self, node: NodeId) -> Option<Rect> {
+        let layout = self.doc.get_node(node)?.unrounded_layout();
+        let local = kurbo::Rect::new(
+            layout.border.left as f64,
+            layout.border.top as f64,
+            (layout.size.width - layout.border.right) as f64,
+            (layout.size.height - layout.border.bottom) as f64,
+        );
+        Some(to_rect(
+            self.box_to_viewport(node)?.transform_rect_bbox(local),
+        ))
+    }
+
     // ---- Line clamps
 
+    /// The CSS text a stylesheet owner was made from.
+    fn sheet_text(&self, owner: NodeId) -> Option<String> {
+        match self.local_name(owner)?.as_str() {
+            "style" => Some(self.text_content(owner)),
+            "link" => {
+                let href = self.attribute(owner, "href")?;
+                let url = self.doc.url().join(&href).ok()?;
+                self.fetched_css.get(url.as_str()).cloned()
+            }
+            _ => None,
+        }
+    }
+
     /// Rebuilds the line-clamp rules when the page's stylesheets changed.
-    fn refresh_clamps(&mut self) {
-        let styles: Vec<(NodeId, String)> = self
-            .query_selector_all("style")
+    /// Only sheets in the document and not disabled count: a `<style>` by
+    /// its text, a `<link>` by what was fetched for it.
+    /// Returns whether the rules changed.
+    fn refresh_clamps(&mut self) -> bool {
+        let sources: Vec<(NodeId, String)> = self
+            .style_sheets()
             .into_iter()
-            .map(|id| (id, self.text_content(id)))
+            .filter(|&owner| !self.doc.stylesheet_disabled(owner))
+            .filter_map(|owner| Some((owner, self.sheet_text(owner)?)))
             .collect();
         let key = (
             self.doc.stylesheet_generation(),
-            self.fetched_css.len(),
-            styles.iter().map(|(id, text)| (*id, hash(text))).collect(),
+            sources.iter().map(|(id, text)| (*id, hash(text))).collect(),
         );
         if self.clamp_sources.as_ref() == Some(&key) {
-            return;
+            return false;
         }
         self.clamp_sources = Some(key);
-        let mut sources: Vec<String> = styles.into_iter().map(|(_, text)| text).collect();
-        let mut fetched: Vec<&String> = self.fetched_css.keys().collect();
-        fetched.sort();
-        for url in fetched {
-            sources.push(self.fetched_css[url].clone());
-        }
-        let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
+        let refs: Vec<&str> = sources.iter().map(|(_, text)| text.as_str()).collect();
         let rules = clamp::rules_for(&refs);
         if self.clamp_sheet.as_ref().map(|(r, _)| r.as_str()) == Some(rules.as_str())
             || (self.clamp_sheet.is_none() && rules.is_empty())
         {
-            return;
+            return false;
         }
         if let Some((_, sheet)) = self.clamp_sheet.take() {
             self.doc.remove_user_agent_stylesheet(&sheet);
@@ -908,6 +948,7 @@ impl Page {
             self.clamp_sheet = Some((rules, sheet));
         }
         self.changed();
+        true
     }
 }
 

@@ -138,6 +138,9 @@ fn a_hidden_element_has_no_box() {
     ));
     assert_eq!(rect(&page, ".b"), Rect::default());
     assert!(page.offset(node(&page, ".b")).is_none());
+    // The display: none element itself, as `offsetParent === null`.
+    assert_eq!(rect(&page, ".a"), Rect::default());
+    assert!(page.offset(node(&page, ".a")).is_none());
 }
 
 #[test]
@@ -148,6 +151,21 @@ fn line_clamp_limits_the_box_to_its_lines() {
     // Without the clamp the same text takes more lines.
     let page = load(&player().replace("-webkit-line-clamp:2;", ""));
     assert!(rect(&page, ".title").height > 40.0);
+}
+
+#[test]
+fn turning_a_clamp_off_shows_every_line() {
+    let page = load(
+        &player()
+            .replace("<div class=player>", "<div class=\"player open\">")
+            .replace(
+                ".svg-fill{",
+                ".open .title{-webkit-line-clamp:unset}.svg-fill{",
+            ),
+    );
+    assert!(rect(&page, ".title").height > 40.0);
+    let title = node(&page, ".title");
+    assert_eq!(page.computed_style(title, "max-height"), "none");
 }
 
 #[test]
@@ -459,4 +477,218 @@ fn noscript_content_stays_text() {
     let page =
         load("<!DOCTYPE html><html><body><noscript><div class=n>x</div></noscript></body></html>");
     assert!(page.query_selector(".n").is_none());
+}
+
+/// A 24x24 icon at the top left, from `svg` (the inside of an `<svg>`).
+fn icon(css: &str, svg: &str) -> Page {
+    let mut page = load(&format!(
+        "{}<body><svg class=icon width=24 height=24 viewBox=\"0 0 24 24\">{svg}</svg></body></html>",
+        head(&format!(".icon{{display:block}}{css}"))
+    ));
+    page.paint().unwrap();
+    page
+}
+
+#[test]
+fn an_svg_with_opacity_is_faded_once() {
+    let page = icon(
+        ".f{fill:#ff0000}.icon{opacity:.5}",
+        "<path class=f d=\"M0 0H24V24H0Z\"/>",
+    );
+    let [b, g, r, a] = pixel(&page, 12, 12);
+    assert_eq!((b, g), (0, 0));
+    assert!(
+        a.abs_diff(128) <= 1 && r.abs_diff(128) <= 1,
+        "half red, got {r} {a}"
+    );
+}
+
+#[test]
+fn a_use_clone_inherits_from_the_use() {
+    // YouTube's icon outline: a `<use>` stroking the icon's own path.
+    let page = icon(
+        ".sh{stroke:#00ff00;stroke-width:4px;fill:none}.f{fill:#ff0000}",
+        "<use class=sh xlink:href=\"#q\"/><path id=q class=f d=\"M4 4H20V20H4Z\"/>",
+    );
+    assert_eq!(pixel(&page, 3, 12), [0, 255, 0, 255], "the outline");
+    assert_eq!(pixel(&page, 12, 12), [0, 0, 255, 255], "the fill");
+
+    let page = icon(
+        ".u{fill:#ff0000}",
+        "<defs><path id=p d=\"M0 0H24V24H0Z\"/></defs><use class=u xlink:href=\"#p\"/>",
+    );
+    assert_eq!(pixel(&page, 12, 12), [0, 0, 255, 255]);
+}
+
+#[test]
+fn an_empty_id_keeps_the_icon_styled() {
+    let page = icon(
+        ".f{fill:#ff0000}",
+        "<path id=\"\" class=f d=\"M0 0H24V24H0Z\"/>",
+    );
+    assert_eq!(pixel(&page, 12, 12), [0, 0, 255, 255]);
+}
+
+#[test]
+fn a_hidden_svg_part_is_not_painted() {
+    let page = icon(
+        ".f{fill:#ff0000}.h{display:none}",
+        "<path class=\"f h\" d=\"M0 0H24V24H0Z\"/>",
+    );
+    assert_eq!(pixel(&page, 12, 12)[3], 0);
+}
+
+#[test]
+fn svg_parts_report_what_they_draw() {
+    let page = load(&format!(
+        "{}<body><svg class=s width=48 height=48 viewBox=\"0 0 24 24\">\
+         <path class=p d=\"M6 6H12V12H6Z\"/></svg></body></html>",
+        head(".s{position:absolute;left:10px;top:0}")
+    ));
+    assert_eq!(
+        rect(&page, ".p"),
+        Rect {
+            x: 22.0,
+            y: 12.0,
+            width: 12.0,
+            height: 12.0
+        }
+    );
+}
+
+#[test]
+fn transforms_move_the_client_rect() {
+    let html = format!(
+        "{}<body><div class=b></div></body></html>",
+        head(
+            ".b{position:absolute;left:50px;top:0;width:10px;height:10px;transform:translateX(10px) scale(2)}"
+        )
+    );
+    let moved = Rect {
+        x: 55.0,
+        y: -5.0,
+        width: 20.0,
+        height: 20.0,
+    };
+    assert_eq!(rect(&load(&html), ".b"), moved);
+    let mut page = Page::from_html(
+        PageConfig {
+            scale: 2.0,
+            ..config()
+        },
+        &html,
+    );
+    page.update(0.0);
+    serve(&mut page, &[]);
+    page.update(0.0);
+    assert_eq!(rect(&page, ".b"), moved, "the same at device scale 2");
+}
+
+#[test]
+fn a_transformed_line_moves_its_inline_rects() {
+    let html = |transform: &str| {
+        format!(
+            "{}<body><div class=p>ab <span class=s>cd</span></div></body></html>",
+            head(&format!(
+                ".p{{position:absolute;left:0;top:0;width:300px;{transform}}}"
+            ))
+        )
+    };
+    let page = load(&html(""));
+    let plain = page.client_rects(node(&page, ".s"));
+    let page = load(&html("transform:translateX(30px)"));
+    let moved = page.client_rects(node(&page, ".s"));
+    assert_eq!(plain.len(), 1);
+    assert_eq!(moved.len(), 1);
+    assert!(plain[0].x > 0.0);
+    assert_eq!(moved[0].x, plain[0].x + 30.0);
+    assert_eq!(moved[0].y, plain[0].y);
+}
+
+#[test]
+fn the_viewport_scroll_moves_client_rects() {
+    let mut page = load(&format!(
+        "{}<body><div class=tall></div><div class=m></div></body></html>",
+        head(".tall{height:1000px}.m{position:absolute;left:0;top:100px;width:10px;height:10px}")
+    ));
+    page.set_viewport_scroll(0.0, 40.0);
+    page.update(0.0);
+    assert_eq!(page.viewport_scroll(), (0.0, 40.0));
+    assert_eq!(rect(&page, ".m").y, 60.0);
+}
+
+#[test]
+fn a_linked_sheets_clamp_lasts_as_long_as_the_sheet() {
+    let html = format!(
+        "{}<body><div class=t>A title long enough to need several lines here</div></body></html>",
+        head("").replace("</head>", "<link rel=stylesheet href=/c.css></head>")
+    );
+    let mut page = Page::from_html(config(), &html);
+    page.update(0.0);
+    serve(
+        &mut page,
+        &[(
+            "https://fixture.test/c.css",
+            "text/css",
+            ".t{width:77px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden}",
+        )],
+    );
+    page.update(0.0);
+    assert_eq!(
+        rect(&page, ".t").height,
+        20.0,
+        "one line, from the linked sheet"
+    );
+
+    let link = node(&page, "link");
+    page.drop_node(link);
+    page.update(0.0);
+    assert_eq!(rect(&page, ".t").width, 320.0);
+    assert!(
+        rect(&page, ".t").height > 20.0,
+        "the clamp went with the sheet"
+    );
+}
+
+#[test]
+fn a_clipped_video_shows_inside_the_padding_box() {
+    let mut page = load(&format!(
+        "{}<body><div class=c><video class=v></video></div></body></html>",
+        head(".c{position:relative;width:100px;height:50px;overflow:hidden;border:10px solid red}")
+    ));
+    let video = node(&page, ".v");
+    page.attach_media(video);
+    page.update(0.0);
+    let layers = page.media_layers();
+    assert_eq!(
+        layers[0].visible,
+        Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 100.0,
+            height: 50.0
+        }
+    );
+
+    // An element that is not on the way to the video's containing block
+    // does not clip it.
+    let mut page = load(&format!(
+        "{}<body><div class=outer><div class=mid><video class=v></video></div></div></body></html>",
+        head(
+            ".outer{position:relative}.mid{overflow:hidden;width:50px;height:20px}\
+             .v{position:absolute;left:0;top:0;width:200px;height:100px}"
+        )
+    ));
+    let video = node(&page, ".v");
+    page.attach_media(video);
+    page.update(0.0);
+    assert_eq!(
+        page.media_layers()[0].visible,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 100.0
+        }
+    );
 }

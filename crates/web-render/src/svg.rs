@@ -6,6 +6,10 @@
 //! black. After each restyle this writes each element's computed paint
 //! properties into the serialization as a `style` attribute and swaps the
 //! parsed result in. Elements CSS hides are left out.
+//!
+//! An inherited property is written only where it differs from the parent's,
+//! so values still reach a `<use>` clone by inheritance from the `<use>`
+//! (YouTube's icon outlines are drawn that way).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,9 +17,9 @@ use std::sync::Arc;
 use blitz_dom::node::{ImageData, SpecialElementData, SvgImageData};
 use blitz_dom::{BaseDocument, NodeData, NodeId, local_name, ns};
 
-/// The properties that change how usvg paints, copied from the computed
-/// style.
-const PAINT_PROPERTIES: &[&str] = &[
+/// The inherited properties that change how usvg paints, copied from the
+/// computed style.
+const INHERITED_PAINT: &[&str] = &[
     "fill",
     "fill-opacity",
     "fill-rule",
@@ -27,10 +31,15 @@ const PAINT_PROPERTIES: &[&str] = &[
     "stroke-miterlimit",
     "stroke-dasharray",
     "stroke-dashoffset",
-    "opacity",
-    "stop-color",
-    "stop-opacity",
     "visibility",
+];
+
+/// The properties that are not inherited, with their initial values. The
+/// root's `opacity` is left out: Blitz applies it to the box.
+const OWN_PAINT: &[(&str, &str)] = &[
+    ("opacity", "1"),
+    ("stop-color", "rgb(0, 0, 0)"),
+    ("stop-opacity", "1"),
 ];
 
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
@@ -163,17 +172,20 @@ fn svg_roots(doc: &BaseDocument) -> Vec<NodeId> {
 /// usvg id of every element under the root, to find what each one draws.
 fn styled_source(doc: &BaseDocument, root: NodeId, ids: &mut Vec<(NodeId, String)>) -> String {
     let mut out = String::new();
-    write_element(doc, root, true, &mut out, ids);
+    write_element(doc, root, None, &mut out, ids);
     out
 }
 
+/// Writes `id` and its subtree. `parent` is the enclosing SVG element, or
+/// `None` for the root.
 fn write_element(
     doc: &BaseDocument,
     id: NodeId,
-    is_root: bool,
+    parent: Option<NodeId>,
     out: &mut String,
     ids: &mut Vec<(NodeId, String)>,
 ) {
+    let is_root = parent.is_none();
     let Some(node) = doc.get_node(id) else {
         return;
     };
@@ -203,14 +215,11 @@ fn write_element(
             if !is_root {
                 let svg_id = match element.attr(local_name!("id")) {
                     Some(own) if !own.is_empty() => own.to_owned(),
-                    _ => {
-                        let made = format!("ircord-node-{}", id.as_u64());
-                        out.push_str(" id=\"");
-                        out.push_str(&made);
-                        out.push('"');
-                        made
-                    }
+                    _ => format!("ircord-node-{}", id.as_u64()),
                 };
+                out.push_str(" id=\"");
+                escape(&svg_id, true, out);
+                out.push('"');
                 ids.push((id, svg_id));
             }
             let mut style = String::new();
@@ -220,7 +229,7 @@ fn write_element(
                     // The box itself is placed and transformed by CSS.
                     continue;
                 }
-                if name == "style" || name == "class" {
+                if name == "style" || name == "class" || (!is_root && name == "id") {
                     continue;
                 }
                 out.push(' ');
@@ -235,13 +244,26 @@ fn write_element(
                 out.push('"');
             }
             if styles.is_some() {
-                for property in PAINT_PROPERTIES {
+                let mut write = |property: &str, value: &str| {
+                    style.push_str(property);
+                    style.push(':');
+                    style.push_str(value);
+                    style.push(';');
+                };
+                for property in INHERITED_PAINT {
                     let value = doc.resolved_style_value(id, property);
-                    if !value.is_empty() {
-                        style.push_str(property);
-                        style.push(':');
-                        style.push_str(&value);
-                        style.push(';');
+                    let inherited = parent.map(|p| doc.resolved_style_value(p, property));
+                    if !value.is_empty() && inherited.as_deref() != Some(value.as_str()) {
+                        write(property, &value);
+                    }
+                }
+                for (property, initial) in OWN_PAINT {
+                    if is_root && *property == "opacity" {
+                        continue;
+                    }
+                    let value = doc.resolved_style_value(id, property);
+                    if !value.is_empty() && value != *initial {
+                        write(property, &value);
                     }
                 }
                 if !is_root {
@@ -260,7 +282,7 @@ fn write_element(
             }
             out.push('>');
             for &child in &node.children {
-                write_element(doc, child, false, out, ids);
+                write_element(doc, child, Some(id), out, ids);
             }
             out.push_str("</");
             out.push_str(tag);

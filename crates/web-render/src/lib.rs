@@ -22,9 +22,18 @@
 //!   picture, so the video's own picture can be drawn underneath it;
 //!   [`Page::media_layers`] says where.
 //!
-//! What Blitz leaves out and this crate adds: inline SVG styled by CSS
-//! ([`svg`]), `-webkit-line-clamp` ([`clamp`]), `matchMedia`, and the
-//! cut-out for video.
+//! What Blitz leaves out and this crate adds, without changing the page's
+//! DOM or stylesheets:
+//!
+//! - inline SVG painted with the page's CSS (`svg.rs`), and the bounds of
+//!   what each element inside it draws;
+//! - `-webkit-line-clamp`, as user-agent `max-height` rules (`clamp.rs`);
+//! - client rects through CSS transforms, and without a scroll container's
+//!   own scroll (`Page::client_rects`);
+//! - `box-sizing: border-box` for buttons, as in every browser's user-agent
+//!   sheet;
+//! - `matchMedia` (`media_query.rs`);
+//! - the cut-out for video (`media.rs`).
 
 mod clamp;
 mod geometry;

@@ -99,10 +99,10 @@ client; it never speaks IRC itself. Layout and commands are in
   `Workspace::is_self`.
 - `crates/web-render` (experimental, no GPUI, no script) lays out and paints
   a web page with Blitz, pinned exactly at a beta: bump all `blitz-*` crates
-  together and run its ignored `tests/embed.rs` against a saved embed page
-  (the file's header says how). What Blitz lacks is filled in there, not by
-  editing the page: inline SVG styled by CSS (`svg.rs`), `-webkit-line-clamp`
-  (`clamp.rs`), transform-aware client rects (`page.rs`).
+  together and run its ignored `tests/embed.rs` against a fresh capture of
+  the embed page (its header says how to make one). What Blitz lacks is
+  filled in in that crate, never by editing the page; its `lib.rs` lists
+  what, and a bump checks each item is still needed.
 - `vendor/gpui-pre-windows` is GPUI's Windows backend with
   `vendor/gpui-pre-windows.patch` applied, so the `.exe` cross-builds on Linux.
   Read [vendor/README.md](vendor/README.md) before bumping `gpui-kit`.

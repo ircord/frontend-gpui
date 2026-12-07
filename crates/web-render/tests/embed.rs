@@ -2,22 +2,23 @@
 //! where Chrome put every element.
 //!
 //! YouTube's page is not ours to commit, so the copy lives outside the
-//! repository and this test is ignored by default. To run it, point
-//! `IRCORD_WEB_EMBED_FIXTURE` at a directory holding:
+//! repository and this test is ignored by default. To make one:
 //!
-//! - `page.html`: `document.documentElement.outerHTML` of the embed, with its
-//!   scripts removed, captured in Chrome at 640x360;
-//! - `sheet0.css`, `sheet1.css`, …: the linked stylesheets, in the order of
-//!   `chrome.json`'s `sheets`;
-//! - `res/`: anything else to serve, matched by the file name at the end of
-//!   the requested URL's path (the Roboto WOFF2 files, the thumbnail);
-//! - `chrome.json`: `{url, viewport, sheets, geom}`, where `geom` lists every
-//!   element outside `<script>`/`<noscript>` in document order as
-//!   `[tag, class, x, y, width, height, display, visibility, offsetWidth,
-//!   offsetHeight]` from `getBoundingClientRect` and `getComputedStyle`.
+//! 1. Open `https://www.youtube.com/embed/M7lc1UVf-VE?hl=en` in Chrome with
+//!    a 640x360 viewport (DevTools' device toolbar, Responsive), play it for
+//!    a few seconds and pause it, so the controls show.
+//! 2. Paste `tests/embed-capture.js` into the DevTools console. It downloads
+//!    `capture.json` (`{url, viewport, html, sheets: [{href, text}], geom}`;
+//!    `html` without scripts, `geom` one `[tag, class, x, y, width, height,
+//!    display, visibility, offsetWidth, offsetHeight]` per element outside
+//!    `<script>`/`<noscript>`, in document order) and returns the URLs of the
+//!    fonts and pictures the page loaded.
+//! 3. Put `capture.json` in a directory and download each of those URLs into
+//!    its `res/`, named by the last part of the URL's path.
 //!
-//! Set `IRCORD_WEB_EMBED_OUT` to a directory to get the painted picture as
-//! `page.pam` and a per-element report as `report.txt`.
+//! Then point `IRCORD_WEB_EMBED_FIXTURE` at the directory. Set
+//! `IRCORD_WEB_EMBED_OUT` to a directory to get the painted picture as
+//! `page.pam` and a per-element report as `report.txt`:
 //!
 //! `cargo xtask shell -- env IRCORD_WEB_EMBED_FIXTURE=… cargo test -p
 //! ircord-web-render --test embed -- --ignored --nocapture`
@@ -28,11 +29,19 @@ use std::path::{Path, PathBuf};
 use ircord_web_render::{ColorScheme, Page, PageConfig, ResourceResponse};
 use serde_json::Value;
 
-fn fixture() -> Option<PathBuf> {
-    std::env::var_os("IRCORD_WEB_EMBED_FIXTURE").map(PathBuf::from)
+fn fixture() -> PathBuf {
+    std::env::var_os("IRCORD_WEB_EMBED_FIXTURE")
+        .map(PathBuf::from)
+        .expect("IRCORD_WEB_EMBED_FIXTURE names the saved embed page: see the file's documentation")
 }
 
-fn serve(page: &mut Page, dir: &Path, sheets: &[String]) -> usize {
+/// A stylesheet of the capture: its URL and text.
+struct Sheet {
+    href: String,
+    text: String,
+}
+
+fn serve(page: &mut Page, dir: &Path, sheets: &[Sheet]) -> usize {
     let mut served = 0;
     loop {
         let requests = page.take_resource_requests();
@@ -45,22 +54,28 @@ fn serve(page: &mut Page, dir: &Path, sheets: &[String]) -> usize {
                 .unwrap_or_default();
             let sheet = sheets
                 .iter()
-                .position(|href| url::Url::parse(href).is_ok_and(|h| h.path() == path));
-            let file = match sheet {
-                Some(i) => dir.join(format!("sheet{i}.css")),
-                None => dir.join("res").join(path.rsplit('/').next().unwrap_or("")),
-            };
-            let answer = match std::fs::read(&file) {
-                Ok(body) if file.is_file() => {
-                    served += 1;
-                    Ok(ResourceResponse {
-                        url: request.url.clone(),
-                        content_type: sheet.map(|_| "text/css".to_owned()),
-                        body,
-                    })
+                .find(|s| url::Url::parse(&s.href).is_ok_and(|h| h.path() == path));
+            let answer = match sheet {
+                Some(sheet) => Ok(ResourceResponse {
+                    url: request.url.clone(),
+                    content_type: Some("text/css".to_owned()),
+                    body: sheet.text.clone().into_bytes(),
+                }),
+                None => {
+                    let file = dir.join("res").join(path.rsplit('/').next().unwrap_or(""));
+                    match std::fs::read(&file) {
+                        Ok(body) if file.is_file() => Ok(ResourceResponse {
+                            url: request.url.clone(),
+                            content_type: None,
+                            body,
+                        }),
+                        _ => Err("not in the fixture".to_owned()),
+                    }
                 }
-                _ => Err("not in the fixture".to_owned()),
             };
+            if answer.is_ok() {
+                served += 1;
+            }
             page.finish_resource(request.id, answer);
         }
         page.update(0.0);
@@ -70,18 +85,18 @@ fn serve(page: &mut Page, dir: &Path, sheets: &[String]) -> usize {
 #[test]
 #[ignore = "needs a saved copy of the embed page: see the file's documentation"]
 fn the_embed_page_lays_out_as_in_chrome() {
-    let Some(dir) = fixture() else {
-        eprintln!("IRCORD_WEB_EMBED_FIXTURE is not set");
-        return;
-    };
+    let dir = fixture();
     let chrome: Value =
-        serde_json::from_slice(&std::fs::read(dir.join("chrome.json")).unwrap()).unwrap();
-    let html = std::fs::read_to_string(dir.join("page.html")).unwrap();
-    let sheets: Vec<String> = chrome["sheets"]
+        serde_json::from_slice(&std::fs::read(dir.join("capture.json")).unwrap()).unwrap();
+    let html = chrome["html"].as_str().unwrap();
+    let sheets: Vec<Sheet> = chrome["sheets"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|s| s.as_str().unwrap().to_owned())
+        .map(|s| Sheet {
+            href: s["href"].as_str().unwrap().to_owned(),
+            text: s["text"].as_str().unwrap().to_owned(),
+        })
         .collect();
     let viewport = chrome["viewport"].as_array().unwrap();
     let config = PageConfig {
@@ -93,7 +108,7 @@ fn the_embed_page_lays_out_as_in_chrome() {
     };
 
     let started = std::time::Instant::now();
-    let mut page = Page::from_html(config, &html);
+    let mut page = Page::from_html(config, html);
     page.update(0.0);
     let served = serve(&mut page, &dir, &sheets);
     page.update(0.0);
@@ -179,6 +194,7 @@ fn the_embed_page_lays_out_as_in_chrome() {
         std::fs::write(out.join("page.pam"), pam).unwrap();
     }
 
+    assert_eq!(ours.len(), theirs.len(), "the trees differ in size");
     assert_eq!(misaligned, 0, "the trees differ");
     assert!(
         matched * 100 >= compared * 80,
