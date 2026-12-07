@@ -1,6 +1,6 @@
 //! Administration (package AD1), after `AdministrationDialog.vue` in the web
 //! client: a page for IRCord server owners, not a settings section. It has
-//! seven sections, each in its own file beside this one:
+//! eight sections, each in its own file beside this one:
 //!
 //! - Overview (`status.rs`): the backend's health, IRCord's totals, the IRC
 //!   server's, and recent Administration actions.
@@ -9,6 +9,8 @@
 //! - Bots (`bots.rs`): every managed bot; assign, change or remove its owner.
 //! - Welcome (`welcome.rs`): the channel guide new members pick from, and
 //!   channel operators' requests to be listed in it.
+//! - Channel tags (`tags.rs`): the built-in tags, and the owners' own to
+//!   add, rename and remove.
 //! - Emoji (`emoji.rs`): who may manage the emoji catalog.
 //! - Encryption (`encryption.rs`): end-to-end encrypted direct messages off
 //!   or experimental, read-only when the server's configuration fixes it.
@@ -26,6 +28,7 @@ mod emoji;
 mod encryption;
 mod picker;
 mod status;
+mod tags;
 mod users;
 mod welcome;
 
@@ -57,6 +60,7 @@ pub use database::DatabasePanel;
 pub use emoji::EmojiPanel;
 pub use encryption::EncryptionPanel;
 pub use status::StatusPanel;
+pub use tags::TagsPanel;
 pub use users::UsersPanel;
 pub use welcome::WelcomePanel;
 
@@ -282,17 +286,19 @@ pub enum Section {
     Users,
     Bots,
     Welcome,
+    Tags,
     Emoji,
     Encryption,
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::Status,
         Section::Database,
         Section::Users,
         Section::Bots,
         Section::Welcome,
+        Section::Tags,
         Section::Emoji,
         Section::Encryption,
     ];
@@ -304,6 +310,7 @@ impl Section {
             Section::Users => "users",
             Section::Bots => "bots",
             Section::Welcome => "welcome",
+            Section::Tags => "tags",
             Section::Emoji => "emoji",
             Section::Encryption => "encryption",
         }
@@ -316,6 +323,7 @@ impl Section {
             Section::Users => t!("admin-section-users"),
             Section::Bots => t!("admin-section-bots"),
             Section::Welcome => t!("admin-section-welcome"),
+            Section::Tags => t!("admin-section-tags"),
             Section::Emoji => t!("admin-section-emoji"),
             Section::Encryption => t!("admin-section-encryption"),
         }
@@ -345,6 +353,7 @@ pub struct AdminView {
     users: Option<Entity<UsersPanel>>,
     bots: Option<Entity<BotsPanel>>,
     welcome: Option<Entity<WelcomePanel>>,
+    tags: Option<Entity<TagsPanel>>,
     emoji: Option<Entity<EmojiPanel>>,
     encryption: Option<Entity<EncryptionPanel>>,
     showing: bool,
@@ -377,6 +386,7 @@ impl AdminView {
             users: None,
             bots: None,
             welcome: None,
+            tags: None,
             emoji: None,
             encryption: None,
             showing: true,
@@ -419,6 +429,11 @@ impl AdminView {
                 }
             }
             Section::Welcome => {}
+            Section::Tags => {
+                if let Some(p) = &self.tags {
+                    p.update(cx, |p, cx| p.load(cx));
+                }
+            }
             Section::Emoji => {
                 if let Some(p) = &self.emoji {
                     p.update(cx, |p, cx| p.load(cx));
@@ -449,6 +464,7 @@ impl AdminView {
             Section::Users => panel!(users, UsersPanel),
             Section::Bots => panel!(bots, BotsPanel),
             Section::Welcome => panel!(welcome, WelcomePanel),
+            Section::Tags => panel!(tags, TagsPanel),
             Section::Emoji => panel!(emoji, EmojiPanel),
             Section::Encryption => panel!(encryption, EncryptionPanel),
         }

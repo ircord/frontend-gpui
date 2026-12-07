@@ -1338,7 +1338,10 @@ impl LinksView {
                 t!("links-view-tag-in"),
                 w.map(|w| place(&w, id)).unwrap_or_default(),
             ),
-            Chip::ChannelTag(id) => (t!("links-view-tag-channel-tag"), tag_name(id)),
+            Chip::ChannelTag(id) => (
+                t!("links-view-tag-channel-tag"),
+                tag_name(id, self.tag_list(cx).unwrap_or_default()),
+            ),
             Chip::Network => (
                 t!("links-view-tag-network"),
                 w.and_then(|w| w.network(&self.network).map(|n| n.name.clone()))

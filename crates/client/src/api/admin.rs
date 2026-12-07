@@ -169,6 +169,74 @@ impl Api {
         ))
         .await
     }
+
+    /// The server's channel tags, built-in ones first, with how many
+    /// channels carry each.
+    pub async fn administration_channel_tags(&self) -> Result<c::AdminChannelTags, ApiError> {
+        self.get("/api/v1/administration/channel-tags").await
+    }
+
+    /// Add an owner tag. A taken ID is refused with 409 ([`conflict`]); an
+    /// ID or a name that breaks the backend's rules, a name another tag
+    /// has, or a full list, with 422 and the reason.
+    pub async fn add_channel_tag(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<c::AdminChannelTags, ApiError> {
+        let body = c::AdminChannelTagCreate {
+            id: id.trim().to_string(),
+            name: name.trim().to_string(),
+        };
+        self.call(Method::POST, "/api/v1/administration/channel-tags", &body)
+            .await
+    }
+
+    /// Give owner tag `id` a new name; its ID, and so every channel's use
+    /// of it, stays.
+    pub async fn rename_channel_tag(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<c::AdminChannelTags, ApiError> {
+        let body = c::AdminChannelTagRename {
+            name: name.trim().to_string(),
+        };
+        let path = format!("/api/v1/administration/channel-tags/{}", segment(id));
+        self.call(Method::PATCH, &path, &body).await
+    }
+
+    /// Remove owner tag `id` from the list and from every channel that has it.
+    pub async fn remove_channel_tag(&self, id: &str) -> Result<c::AdminChannelTags, ApiError> {
+        let path = format!("/api/v1/administration/channel-tags/{}", segment(id));
+        self.json(self.request(Method::DELETE, &path)).await
+    }
+}
+
+// ---- Channel tags ----
+
+/// An ID for a new owner tag from the name being typed: lowercase letters
+/// and digits, other characters as single hyphens, at most 24 characters,
+/// as the backend's ID rule asks. The backend still checks it (reserved
+/// IDs, taken IDs).
+pub fn suggest_tag_id(name: &str) -> String {
+    let mut id = String::new();
+    for ch in name.trim().chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            id.push(ch);
+        } else if !id.is_empty() && !id.ends_with('-') {
+            id.push('-');
+        }
+        if id.len() == 24 {
+            break;
+        }
+    }
+    id.trim_end_matches('-').to_string()
+}
+
+/// Owner tags on the list, of the most it may hold.
+pub fn owner_tags(tags: &c::AdminChannelTags) -> usize {
+    tags.tags.iter().filter(|t| !t.built_in).count()
 }
 
 /// The backend refused because the account is no longer an owner.
@@ -230,7 +298,8 @@ pub fn audit_failed(event: &c::OwnerEvent) -> bool {
     if BOT_MARKS.contains(&event.action.as_str()) {
         return outcome != "marked" && outcome != "unmarked";
     }
-    outcome.starts_with("refused") || outcome == "failed"
+    // A tag removal that stopped partway is "failed: …".
+    outcome.starts_with("refused") || outcome.starts_with("failed")
 }
 
 /// Whether the entry shows its outcome beside it (how many were deleted).
@@ -607,6 +676,11 @@ mod tests {
         assert!(audit_failed(&event("message-delete", "already deleted")));
         assert!(!audit_failed(&event("bot-mark", "marked")));
         assert!(audit_failed(&event("bot-unmark", "unconfirmed")));
+        assert!(!audit_failed(&event("channel-tag-remove", "removed")));
+        assert!(audit_failed(&event(
+            "channel-tag-remove",
+            "failed: off the list, some channels not yet updated"
+        )));
         assert!(audit_counts(&event("message-delete", "deleted 3")));
         assert!(!audit_counts(&event("owner-grant", "granted")));
     }
@@ -813,6 +887,92 @@ mod tests {
 
         let error = runtime.block_on(api.administration_status()).unwrap_err();
         assert!(refused(&error));
+    }
+
+    #[test]
+    fn tag_ids_suggested_from_names() {
+        assert_eq!(suggest_tag_id("Food"), "food");
+        assert_eq!(suggest_tag_id("  Retro Games! "), "retro-games");
+        assert_eq!(suggest_tag_id("--C++ & Rust--"), "c-rust");
+        assert_eq!(suggest_tag_id("Café 2026"), "caf-2026");
+        assert_eq!(suggest_tag_id("日本"), "");
+        let long = suggest_tag_id("a very long name for a channel tag indeed");
+        assert_eq!(long, "a-very-long-name-for-a-c");
+        assert!(crate::api::links::valid_channel_tag(&long));
+    }
+
+    #[test]
+    fn channel_tags_are_listed_added_renamed_and_removed() {
+        let runtime = crate::client::runtime().unwrap();
+        let server = CannedServer::start(&runtime);
+        let list = json!({"maxOwnerTags": 32, "tags": [
+            {"id": "news", "builtIn": true, "channels": 2},
+            {"id": "gallery", "builtIn": true, "channels": 0},
+            {"id": "food", "name": "Food", "builtIn": false, "channels": 1}]});
+        server.route(
+            "GET",
+            "/api/v1/administration/channel-tags",
+            200,
+            list.clone(),
+        );
+        server.route(
+            "POST",
+            "/api/v1/administration/channel-tags",
+            201,
+            list.clone(),
+        );
+        server.route(
+            "PATCH",
+            "/api/v1/administration/channel-tags/*",
+            200,
+            list.clone(),
+        );
+        server.route("DELETE", "/api/v1/administration/channel-tags/*", 200, list);
+        let api = server.api();
+        let wait = Duration::from_secs(5);
+
+        let tags = runtime.block_on(api.administration_channel_tags()).unwrap();
+        assert_eq!(tags.max_owner_tags, 32);
+        assert_eq!(owner_tags(&tags), 1);
+        assert_eq!(tags.tags[0].name, None, "built-in tags have no name");
+        assert_eq!(tags.tags[2].name.as_deref(), Some("Food"));
+
+        runtime
+            .block_on(api.add_channel_tag(" food ", " Food "))
+            .unwrap();
+        let request = server.wait_for("POST", "/api/v1/administration/channel-tags", wait);
+        assert_eq!(request.json(), json!({"id": "food", "name": "Food"}));
+
+        runtime
+            .block_on(api.rename_channel_tag("food", "Cooking"))
+            .unwrap();
+        let request = server.wait_for("PATCH", "/api/v1/administration/channel-tags/*", wait);
+        assert_eq!(request.path, "/api/v1/administration/channel-tags/food");
+        assert_eq!(request.json(), json!({"name": "Cooking"}));
+
+        runtime.block_on(api.remove_channel_tag("food")).unwrap();
+        let request = server.wait_for("DELETE", "/api/v1/administration/channel-tags/*", wait);
+        assert_eq!(request.path, "/api/v1/administration/channel-tags/food");
+
+        // The backend's reason reaches the person as it was sent.
+        server.route_reply(
+            "POST",
+            "/api/v1/administration/channel-tags",
+            Reply::problem(422, "Another tag already has this name."),
+        );
+        let error = runtime
+            .block_on(api.add_channel_tag("eats", "food"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Another tag already has this name.");
+        server.route_reply(
+            "PATCH",
+            "/api/v1/administration/channel-tags/*",
+            Reply::problem(409, "Built-in tags can't be renamed or removed."),
+        );
+        let error = runtime
+            .block_on(api.rename_channel_tag("news", "Headlines"))
+            .unwrap_err();
+        assert!(conflict(&error));
     }
 
     #[test]

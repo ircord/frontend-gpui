@@ -502,7 +502,7 @@ fn author_label(author: Author) -> &'static str {
 }
 
 /// What a chip shows after its key.
-fn chip_label(w: &Workspace, chip: &Chip) -> String {
+fn chip_label(w: &Workspace, tags: &[c::ChannelTagUse], chip: &Chip) -> String {
     match chip {
         Chip::From(id) | Chip::Mentions(id) => w
             .members
@@ -513,7 +513,7 @@ fn chip_label(w: &Workspace, chip: &Chip) -> String {
             .conversation(id)
             .map(conversation_label)
             .unwrap_or_else(|| t!("search-closed-conversation").to_string()),
-        Chip::ChannelTag(id) => tag_name(id),
+        Chip::ChannelTag(id) => tag_name(id, tags),
         Chip::Has(kind) => kind_label(*kind).to_string(),
         Chip::Author(author) => author_label(*author).to_string(),
         Chip::Before(day) | Chip::After(day) | Chip::On(day) => day.clone(),
@@ -629,10 +629,10 @@ fn offers(
             .collect(),
         Key::ChannelTag => tags
             .iter()
-            .filter(|t| matches(&t.id) || matches(&tag_name(&t.id)))
+            .filter(|t| matches(&t.id) || matches(&tag_name(&t.id, tags)))
             .map(|t| Offer {
                 chip: Chip::ChannelTag(t.id.clone()),
-                label: tag_name(&t.id),
+                label: tag_name(&t.id, tags),
             })
             .collect(),
         Key::Has => Has::ALL
@@ -898,7 +898,7 @@ fn chips_row(
     }
     let mut row = div().flex().flex_wrap().gap_1();
     for (i, chip) in chips.into_iter().enumerate() {
-        let value = chip_label(&w, &chip);
+        let value = chip_label(&w, &model.read(cx).tag_suggestions, &chip);
         let key = chip.key().as_str();
         let label = t!("search-remove-filter", filter = key, value = value.clone());
         let model = model.clone();
@@ -1896,12 +1896,17 @@ impl SearchPage {
     fn render_recent(&self, w: &Workspace, theme: &Theme, cx: &App) -> Div {
         let view = PageGlobalHandle::get(cx);
         let mut chips = div().px_3().pb_2().flex().flex_wrap().gap_1p5();
+        let tags = self
+            .tags
+            .as_ref()
+            .map(|t| t.read(cx).tags())
+            .unwrap_or_default();
         for (i, entry) in self.recent.iter().enumerate() {
             let mut parts: Vec<String> = entry
                 .filters
                 .chips()
                 .iter()
-                .map(|chip| format!("{}:{}", chip.key().as_str(), chip_label(w, chip)))
+                .map(|chip| format!("{}:{}", chip.key().as_str(), chip_label(w, tags, chip)))
                 .collect();
             if !entry.text.is_empty() {
                 parts.push(entry.text.clone());
@@ -2840,7 +2845,7 @@ mod tests {
     use ircord_client::store::Workspace;
     use ircord_client::testing::SnapshotBuilder;
 
-    use super::{c, conversations, offers, resolve, scoped_out};
+    use super::{c, chip_label, conversations, offers, resolve, scoped_out};
 
     fn workspace() -> Workspace {
         SnapshotBuilder::new()
@@ -2927,11 +2932,20 @@ mod tests {
     #[test]
     fn channel_tags_resolve_by_id_or_name() {
         let w = workspace();
-        let tags = vec![c::ChannelTagUse {
-            id: "news".into(),
-            built_in: true,
-            conversation_ids: vec!["c-general".into()],
-        }];
+        let tags = vec![
+            c::ChannelTagUse {
+                id: "news".into(),
+                built_in: true,
+                conversation_ids: vec!["c-general".into()],
+                name: None,
+            },
+            c::ChannelTagUse {
+                id: "food".into(),
+                built_in: false,
+                conversation_ids: vec!["c-general".into()],
+                name: Some("Cooking".into()),
+            },
+        ];
         assert_eq!(
             resolve(&w, &tags, Key::ChannelTag, "News", day()),
             Some(Chip::ChannelTag("news".into()))
@@ -2941,6 +2955,27 @@ mod tests {
         let offered = offers(&w, &tags, Key::ChannelTag, "ne", day());
         assert_eq!(offered[0].chip, Chip::ChannelTag("news".into()));
         assert_eq!(offered[0].label, "News");
+        // An owner's tag goes by the name the owner gave it, or its ID.
+        assert_eq!(
+            resolve(&w, &tags, Key::ChannelTag, "cooking", day()),
+            Some(Chip::ChannelTag("food".into()))
+        );
+        assert_eq!(
+            resolve(&w, &tags, Key::ChannelTag, "food", day()),
+            Some(Chip::ChannelTag("food".into()))
+        );
+        let offered = offers(&w, &tags, Key::ChannelTag, "cook", day());
+        assert_eq!(offered[0].chip, Chip::ChannelTag("food".into()));
+        assert_eq!(offered[0].label, "Cooking");
+        assert_eq!(
+            chip_label(&w, &tags, &Chip::ChannelTag("food".into())),
+            "Cooking"
+        );
+        // Removed from the list: the ID is all there is to show.
+        assert_eq!(
+            chip_label(&w, &[], &Chip::ChannelTag("food".into())),
+            "food"
+        );
         assert!(scoped_out(Key::ChannelTag) && scoped_out(Key::In));
         assert!(!scoped_out(Key::From));
     }

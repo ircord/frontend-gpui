@@ -1000,6 +1000,7 @@ mod tests {
             id: id.into(),
             built_in: true,
             conversation_ids: ids.iter().map(|s| s.to_string()).collect(),
+            name: None,
         };
         let list = vec![tag("gallery", &["c2"]), tag("news", &["c1", "c3"])];
         assert_eq!(
@@ -1447,6 +1448,7 @@ mod tests {
             id: id.into(),
             built_in: true,
             conversation_ids: channels.iter().map(|c| c.to_string()).collect(),
+            name: None,
         }
     }
 

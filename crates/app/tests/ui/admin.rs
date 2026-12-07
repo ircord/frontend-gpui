@@ -825,6 +825,213 @@ fn emoji_management_is_limited_to_chosen_accounts(cx: &mut TestAppContext) {
     assert_eq!(put.json(), json!({"restricted": true, "managers": []}));
 }
 
+fn tag_list(owner: &[(&str, &str, i64)]) -> Value {
+    let mut tags = vec![
+        json!({"id": "news", "builtIn": true, "channels": 2}),
+        json!({"id": "gallery", "builtIn": true, "channels": 0}),
+    ];
+    for (id, name, channels) in owner {
+        tags.push(json!({"id": id, "name": name, "builtIn": false, "channels": channels}));
+    }
+    json!({"maxOwnerTags": 32, "tags": tags})
+}
+
+#[gpui_kit::test]
+fn channel_tags_are_added_renamed_and_removed(cx: &mut TestAppContext) {
+    let path = "/api/v1/administration/channel-tags";
+    let f = open(cx, |server| {
+        server.route("GET", path, 200, tag_list(&[("food", "Food", 3)]));
+        server.route(
+            "POST",
+            path,
+            201,
+            tag_list(&[("food", "Food", 3), ("retro-games", "Retro Games", 0)]),
+        );
+        server.route_reply(
+            "PATCH",
+            "/api/v1/administration/channel-tags/*",
+            Reply::problem(422, "Another owner tag already has this name."),
+        );
+        server.route(
+            "DELETE",
+            "/api/v1/administration/channel-tags/*",
+            200,
+            tag_list(&[("retro-games", "Retro Games", 0)]),
+        );
+    });
+    page(&f, cx);
+    click(&f, cx, "admin-tab-tags");
+    // Built-in tags by their translated names, read-only.
+    reads(&f, cx, "admin-tag-news", "News (news), 2 channels");
+    reads(
+        &f,
+        cx,
+        "admin-tag-gallery",
+        "Gallery (gallery), No channels",
+    );
+    reads(&f, cx, "admin-tag-food", "Food (food), 3 channels");
+    assert!(gone(&f, cx, "admin-tag-news-rename"));
+    assert!(gone(&f, cx, "admin-tag-news-remove"));
+
+    // The name suggests the ID.
+    type_into(&f, cx, "admin-tags-new-name", "Retro Games");
+    click(&f, cx, "admin-tags-add");
+    let post = f.server.wait_for("POST", path, WAIT);
+    assert_eq!(
+        post.json(),
+        json!({"id": "retro-games", "name": "Retro Games"})
+    );
+    reads(&f, cx, "admin-tags-notice", "Added Retro Games.");
+    reads(
+        &f,
+        cx,
+        "admin-tag-retro-games",
+        "Retro Games (retro-games), No channels",
+    );
+
+    // A refusal shows the backend's reason.
+    type_into(&f, cx, "admin-tag-food-name", "Retro games");
+    click(&f, cx, "admin-tag-food-rename");
+    let patch = f
+        .server
+        .wait_for("PATCH", "/api/v1/administration/channel-tags/*", WAIT);
+    assert_eq!(patch.path, "/api/v1/administration/channel-tags/food");
+    assert_eq!(patch.json(), json!({"name": "Retro games"}));
+    reads(
+        &f,
+        cx,
+        "admin-tags-error",
+        "Another owner tag already has this name.",
+    );
+
+    // Removing asks first, saying how many channels lose the tag.
+    click(&f, cx, "admin-tag-food-remove");
+    reads(
+        &f,
+        cx,
+        "admin-tags-remove-confirm",
+        "Remove Food? It comes off 3 channels too.",
+    );
+    click(&f, cx, "admin-tags-remove-yes");
+    let delete = f
+        .server
+        .wait_for("DELETE", "/api/v1/administration/channel-tags/*", WAIT);
+    assert_eq!(delete.path, "/api/v1/administration/channel-tags/food");
+    reads(&f, cx, "admin-tags-notice", "Removed Food.");
+    assert!(gone(&f, cx, "admin-tag-food"));
+}
+
+/// Wait until field `id` holds `want`.
+fn holds(f: &Fixture, cx: &mut TestAppContext, id: &'static str, want: &str) {
+    let window = f.window;
+    let want = want.to_string();
+    wait(cx, &format!("{id} holding {want:?}"), move |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find(id)
+                    .is_some_and(|e| e.value() == Some(want.as_str()))
+            })
+            .unwrap_or(false)
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_tag_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let path = "/api/v1/administration/channel-tags";
+    let f = open(cx, |server| {
+        server.route("GET", path, 200, tag_list(&[]));
+        server.route_reply(
+            "POST",
+            path,
+            Reply::problem(422, "IDs that start with nsfw- are reserved."),
+        );
+    });
+    page(&f, cx);
+    click(&f, cx, "admin-tab-tags");
+    type_into(&f, cx, "admin-tags-new-name", "NSFW art");
+    holds(&f, cx, "admin-tags-new-id", "nsfw-art");
+    click(&f, cx, "admin-tags-add");
+    reads(
+        &f,
+        cx,
+        "admin-tags-error",
+        "IDs that start with nsfw- are reserved.",
+    );
+    holds(&f, cx, "admin-tags-new-name", "NSFW art");
+    holds(&f, cx, "admin-tags-new-id", "nsfw-art");
+}
+
+#[gpui_kit::test]
+fn renaming_one_tag_keeps_focus_and_other_rows_typing(cx: &mut TestAppContext) {
+    let path = "/api/v1/administration/channel-tags";
+    let f = open(cx, |server| {
+        server.route(
+            "GET",
+            path,
+            200,
+            tag_list(&[("food", "Food", 1), ("games", "Games", 0)]),
+        );
+        server.route(
+            "PATCH",
+            "/api/v1/administration/channel-tags/*",
+            200,
+            tag_list(&[("food", "Cooking", 1), ("games", "Games", 0)]),
+        );
+    });
+    page(&f, cx);
+    click(&f, cx, "admin-tab-tags");
+    // Typed in one row and not saved.
+    type_into(&f, cx, "admin-tag-games-name", "Retro Games");
+    // Another row renamed with Enter.
+    type_into(&f, cx, "admin-tag-food-name", "Cooking");
+    frame(&f, cx, |window, cx| window.press("enter", cx));
+    f.server
+        .wait_for("PATCH", "/api/v1/administration/channel-tags/*", WAIT);
+    reads(&f, cx, "admin-tags-notice", "Renamed to Cooking.");
+    reads(&f, cx, "admin-tag-food", "Cooking (food), 1 channel");
+    holds(&f, cx, "admin-tag-food-name", "Cooking");
+    holds(&f, cx, "admin-tag-games-name", "Retro Games");
+    frame(&f, cx, |window, _| {
+        assert_eq!(
+            window.find("admin-tag-food-name").focused(),
+            Some(true),
+            "the renamed field keeps focus"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_slow_read_does_not_undo_a_change(cx: &mut TestAppContext) {
+    let path = "/api/v1/administration/channel-tags";
+    let f = open(cx, |server| {
+        server.route("GET", path, 200, tag_list(&[]));
+        server.route("POST", path, 201, tag_list(&[("food", "Food", 0)]));
+    });
+    page(&f, cx);
+    click(&f, cx, "admin-tab-tags");
+    reads(&f, cx, "admin-tag-news", "News (news), 2 channels");
+    // The next read is slow and answers with the list before the add.
+    f.server.route_fn("GET", path, |_| {
+        std::thread::sleep(Duration::from_millis(600));
+        Reply::json(200, tag_list(&[]))
+    });
+    click(&f, cx, "admin-tab-status");
+    click(&f, cx, "admin-tab-tags");
+    asked(&f, cx, "GET", "/api/v1/administration/channel-tags");
+    wait(cx, "the second read", |_| {
+        f.server.requests_to("GET", path).len() == 2
+    });
+    type_into(&f, cx, "admin-tags-new-name", "Food");
+    click(&f, cx, "admin-tags-add");
+    reads(&f, cx, "admin-tags-notice", "Added Food.");
+    // The slow read's answer arrives after the add and is dropped.
+    std::thread::sleep(Duration::from_millis(800));
+    cx.run_until_parked();
+    reads(&f, cx, "admin-tag-food", "Food (food), No channels");
+}
+
 #[gpui_kit::test]
 fn a_refused_request_closes_administration(cx: &mut TestAppContext) {
     let f = open(cx, |_| {});

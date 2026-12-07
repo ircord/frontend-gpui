@@ -652,7 +652,8 @@ fn operators_tag_the_channel_and_choose_its_server_wide_views(cx: &mut TestAppCo
             200,
             json!({"tags": [
                 {"id": "news", "builtIn": true, "conversationIds": []},
-                {"id": "gallery", "builtIn": true, "conversationIds": []}
+                {"id": "gallery", "builtIn": true, "conversationIds": []},
+                {"id": "food", "builtIn": false, "name": "Cooking", "conversationIds": []}
             ]}),
         );
         server.route_fn(
@@ -692,6 +693,8 @@ fn operators_tag_the_channel_and_choose_its_server_wide_views(cx: &mut TestAppCo
 
     // Two quick toggles: the second builds on the first, still being sent.
     wait_for(&f, cx, "channel-settings-tag-news");
+    // A server owner's tag shows the name the owner gave it.
+    assert_eq!(label(&f, cx, "channel-settings-tag-food"), "Cooking");
     click(&f, cx, "channel-settings-tag-news");
     click(&f, cx, "channel-settings-tag-gallery");
     let path = "/api/v1/conversations/c-general/channel-settings";

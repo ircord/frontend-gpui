@@ -301,6 +301,43 @@ fn the_guide_shows_featured_channels_and_joins_the_ticked_ones(cx: &mut TestAppC
     wait_showing(&f, cx, "join-guide", true);
 }
 
+#[gpui_kit::test]
+fn the_guide_names_an_owners_tag_from_the_servers_list(cx: &mut TestAppContext) {
+    let f = open(cx, |server| {
+        server.route(
+            "GET",
+            "/api/v1/networks/n1/channel-guide",
+            200,
+            json!({"available": true, "revision": 1, "groups": [],
+            "entries": [
+                {"channel": "#rust", "state": "suggested", "nsfw": false,
+                 "tags": ["news", "food"], "members": 12}
+            ]}),
+        );
+        server.route(
+            "GET",
+            "/api/v1/channel-tags",
+            200,
+            json!({"tags": [
+                {"id": "news", "builtIn": true, "conversationIds": []},
+                {"id": "gallery", "builtIn": true, "conversationIds": []},
+                {"id": "food", "builtIn": false, "name": "Cooking", "conversationIds": []}
+            ]}),
+        );
+    });
+    open_join(&f, cx, "");
+    wait_showing(&f, cx, "join-guide-rust-tags", true);
+    // The guide lists IDs only; the name comes from the tag list.
+    wait(cx, "the owner's tag by its name", |cx| {
+        cx.update_window(f.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("join-guide-rust-tags").label() == Some("News, Cooking")
+        })
+        .unwrap()
+    });
+    assert_eq!(f.server.requests_to("GET", "/api/v1/channel-tags").len(), 1);
+}
+
 fn creatable(server: &CannedServer) {
     let mut snap = snapshot();
     snap.networks[0]

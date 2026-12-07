@@ -29,6 +29,10 @@
 //! tag picker, Server-wide views and what they mean), the server-wide Links
 //! view with a `channel-tag:` filter, a tag no channel has, and the view
 //! following the channel's operators excluding it.
+//! `CAPTURE_ONLY=owner-tags` makes the account a server owner, adds an
+//! owner tag over HTTP and tags `#capture` with it and News, then captures
+//! the tag picker, Links narrowed by the owner tag's name and
+//! Administration → Channel tags with the tag renamed.
 //! `CAPTURE_ONLY=gallery` tags two channels Gallery (one NSFW), posts picture links and captures the Gallery page, with Include NSFW and with no tagged channel.
 //! `CAPTURE_ONLY=news-view` tags `#capture` as News, shares three links in
 //! it and captures News: the server-wide feed, the channel's own News from
@@ -109,7 +113,7 @@ secret-tool clear capture probe
 
 # Administration scenes: the account is a server owner, through the
 # backend's operator token.
-case "${CAPTURE_ONLY:-}" in admin|admin-locked)
+case "${CAPTURE_ONLY:-}" in admin|admin-locked|owner-tags)
   curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Authorization: Bearer $CAPTURE_ADMIN_TOKEN" \
     "$SERVER/api/v1/admin/owners/$USER_NAME" ;;
 esac
@@ -247,7 +251,7 @@ case "${CAPTURE_ONLY:-}" in admin|admin-locked)
   xdotool mousemove --window "$WIN" 870 19 click 1
   sleep 2
   shot admin-1-page
-  xdotool mousemove --window "$WIN" 261 307 click 1
+  xdotool mousemove --window "$WIN" 261 373 click 1
   sleep 2
   if [ "$CAPTURE_ONLY" = admin-locked ]; then
     shot admin-encryption-locked
@@ -381,6 +385,59 @@ print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "captur
   sleep 3
   shot tags-6-links-excluded
   stop_app tags
+  exit 0
+fi
+
+# `CAPTURE_ONLY=owner-tags`: a server owner's own tag. The account is an
+# owner (above) and #capture's operator: an owner tag `food` named Food is
+# added over HTTP and #capture tagged News and Food. /settings shows the
+# picker with Food; Links narrowed with `channel-tag:food` names it; the
+# tag is renamed Cooking over HTTP and Administration → Channel tags shows
+# the list with it, the built-in tags read-only.
+if [ "${CAPTURE_ONLY:-}" = owner-tags ]; then
+  CONVERSATION=$(curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/bootstrap" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "capture"][0]["id"])')
+  curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d '{"id":"food","name":"Food"}' "$SERVER/api/v1/administration/channel-tags" \
+    || echo "note: this backend refused to add an owner tag"
+  curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d '{"tags":["news","food"]}' "$SERVER/api/v1/conversations/$CONVERSATION/channel-settings" \
+    || echo "note: the backend refused the owner tag on #capture"
+  curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d '{"clientId":"capture-owner-tags-1","text":"Recipes: https://ircord.com"}' \
+    "$SERVER/api/v1/conversations/$CONVERSATION/messages"
+  sleep 3
+  xdotool windowfocus --sync "$WIN"
+  xdotool mousemove --window "$WIN" 670 620 click 1
+  sleep 1
+  xdotool type --delay 30 "/settings"
+  xdotool key Return
+  sleep 0.5
+  xdotool key Return
+  sleep 2
+  xdotool mousemove --window "$WIN" 600 450
+  for n in 1 2 3 4 5 6 7 8 9 10; do xdotool click 5; sleep 0.1; done
+  sleep 1
+  shot owner-tags-1-settings
+  xdotool key Escape
+  sleep 1
+  xdotool mousemove --window "$WIN" ${LINKS_X:-57} ${LINKS_Y:-200} click 1
+  sleep 3
+  xdotool type --delay 30 "channel-tag:food "
+  sleep 3
+  shot owner-tags-2-links
+  curl -fsS -o /dev/null -X PATCH -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d '{"name":"Cooking"}' "$SERVER/api/v1/administration/channel-tags/food" \
+    || echo "note: this backend refused to rename the owner tag"
+  # The shield beside Settings, then Channel tags.
+  xdotool mousemove --window "$WIN" 870 19 click 1
+  sleep 2
+  xdotool mousemove --window "$WIN" ${TAGS_TAB_X:-261} ${TAGS_TAB_Y:-307} click 1
+  sleep 2
+  shot owner-tags-3-admin
+  stop_app owner-tags
   exit 0
 fi
 
