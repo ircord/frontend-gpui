@@ -2,9 +2,12 @@
 //!
 //! - The search page ([`Route::Search`]): one list of conversations, people
 //!   and server windows by name, then messages by text. Filters (`from:`,
-//!   `mentions:`, `in:`, `has:`, `before:`, `after:`, `on:`, `author:`) are
-//!   typed into the field or chosen in the filters dialog, and show as
-//!   removable chips. Recent searches are kept on this device, per account.
+//!   `mentions:`, `in:`, `channel-tag:`, `has:`, `before:`, `after:`,
+//!   `on:`, `author:`) are typed into the field or chosen in the filters
+//!   dialog, and show as removable chips. Recent searches are kept on this
+//!   device, per account. A search with a channel tag runs again when a
+//!   channel's classification changes, and drops a tag the server no longer
+//!   offers.
 //! - Search inside a conversation, in the right-hand panel beside it, so
 //!   the panel stays for the next match while the timeline jumps.
 //! - Server history (the bouncer's or IRC server's own search) as a source
@@ -25,6 +28,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Selectable, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use ircord_client::api::links as catalog;
 use ircord_client::commands::{self as cmd, Plan};
 use ircord_client::contract::{self as c, ConversationKind};
 use ircord_client::format;
@@ -33,6 +37,9 @@ use ircord_client::search_filter::{
 };
 use ircord_client::store::Workspace;
 
+use crate::features::channel_tags::{
+    ChannelTags, find as find_tag, get as channel_tags, name as tag_name,
+};
 use crate::features::inbox;
 use crate::registry::{self, HeaderCtx, KeyDefault, Pane, Panel, PanelCtx, Slot};
 use crate::route::{PaneKind, Route};
@@ -198,6 +205,10 @@ pub struct SearchModel {
     pub status: Status,
     pub more: More,
     generation: u64,
+    /// The channel tags the server offers, once read (the search page's).
+    offered_tags: Option<Vec<String>>,
+    /// The tags to suggest for `channel-tag:`.
+    tag_suggestions: Vec<c::ChannelTagUse>,
 }
 
 impl SearchModel {
@@ -216,7 +227,53 @@ impl SearchModel {
             status: Status::Idle,
             more: More::Idle,
             generation: 0,
+            offered_tags: None,
+            tag_suggestions: Vec::new(),
         }
+    }
+
+    /// The server's channel tags changed or were read: drop chosen tags it
+    /// no longer offers, and run a tag-filtered search again when what the
+    /// tags select may have changed (`views`).
+    fn tags_changed(
+        &mut self,
+        list: Option<Vec<c::ChannelTagUse>>,
+        views: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(list) = list {
+            self.offered_tags = Some(list.iter().map(|t| t.id.clone()).collect());
+            self.tag_suggestions = list;
+        }
+        let pruned = self.prune_tags();
+        // Only searches with a channel tag depend on classification; others
+        // keep their results.
+        if pruned || (views && !self.filters.channel_tags.is_empty()) {
+            self.run(cx);
+        }
+    }
+
+    /// Drop chosen tags the server's list no longer offers; whether any were.
+    fn prune_tags(&mut self) -> bool {
+        let Some(offered) = &self.offered_tags else {
+            return false;
+        };
+        let offered: Vec<&str> = offered.iter().map(String::as_str).collect();
+        match self.filters.offered_tags_only(&offered) {
+            Some(next) => {
+                self.filters = next;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The tags `channel-tag:` can still add.
+    fn suggestions(&self) -> Vec<c::ChannelTagUse> {
+        catalog::tag_suggestions(&self.tag_suggestions, &self.filters.channel_tags)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     /// The filters sent: a panel's always name its conversation.
@@ -292,6 +349,7 @@ impl SearchModel {
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
+        self.prune_tags();
         self.generation += 1;
         self.text = self.pending.clone();
         self.cursor = None;
@@ -455,6 +513,7 @@ fn chip_label(w: &Workspace, chip: &Chip) -> String {
             .conversation(id)
             .map(conversation_label)
             .unwrap_or_else(|| t!("search-closed-conversation").to_string()),
+        Chip::ChannelTag(id) => tag_name(id),
         Chip::Has(kind) => kind_label(*kind).to_string(),
         Chip::Author(author) => author_label(*author).to_string(),
         Chip::Before(day) | Chip::After(day) | Chip::On(day) => day.clone(),
@@ -490,8 +549,15 @@ fn date_chip(key: Key, day: String) -> Option<Chip> {
     }
 }
 
-/// The chip a finished `key:value` token names exactly, if any.
-fn resolve(w: &Workspace, key: Key, value: &str, today: NaiveDate) -> Option<Chip> {
+/// The chip a finished `key:value` token names exactly, if any. `tags` are
+/// the channel tags `channel-tag:` can add.
+fn resolve(
+    w: &Workspace,
+    tags: &[c::ChannelTagUse],
+    key: Key,
+    value: &str,
+    today: NaiveDate,
+) -> Option<Chip> {
     let bare = value.trim_start_matches(['@', '#']);
     match key {
         Key::From | Key::Mentions => {
@@ -509,6 +575,7 @@ fn resolve(w: &Workspace, key: Key, value: &str, today: NaiveDate) -> Option<Chi
             .iter()
             .find(|c| c.name.eq_ignore_ascii_case(bare))
             .map(|c| Chip::In(c.id.clone())),
+        Key::ChannelTag => find_tag(tags, bare).map(|t| Chip::ChannelTag(t.id.clone())),
         Key::Has => Has::parse(bare)
             .or_else(|| {
                 Has::ALL
@@ -529,7 +596,13 @@ struct Offer {
 }
 
 /// What the token being typed could be, best first.
-fn offers(w: &Workspace, key: Key, value: &str, today: NaiveDate) -> Vec<Offer> {
+fn offers(
+    w: &Workspace,
+    tags: &[c::ChannelTagUse],
+    key: Key,
+    value: &str,
+    today: NaiveDate,
+) -> Vec<Offer> {
     let needle = value.trim_start_matches(['@', '#']).to_lowercase();
     let matches = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
     let mut offers: Vec<Offer> = match key {
@@ -552,6 +625,14 @@ fn offers(w: &Workspace, key: Key, value: &str, today: NaiveDate) -> Vec<Offer> 
             .map(|c| Offer {
                 chip: Chip::In(c.id.clone()),
                 label: conversation_label(c),
+            })
+            .collect(),
+        Key::ChannelTag => tags
+            .iter()
+            .filter(|t| matches(&t.id) || matches(&tag_name(&t.id)))
+            .map(|t| Offer {
+                chip: Chip::ChannelTag(t.id.clone()),
+                label: tag_name(&t.id),
             })
             .collect(),
         Key::Has => Has::ALL
@@ -1112,12 +1193,13 @@ fn offers_row(
 ) -> Option<AnyElement> {
     let raw = input.read(cx).value().to_string();
     let token = sf::active_token(&raw)?;
-    if exclude_in && token.key == Key::In {
+    if exclude_in && scoped_out(token.key) {
         return None;
     }
     let session = model.read(cx).session.read(cx);
     let client = session.client()?.clone();
-    let offers = offers(&client.read(), token.key, &token.value, today());
+    let tags = model.read(cx).suggestions();
+    let offers = offers(&client.read(), &tags, token.key, &token.value, today());
     let mut row = div()
         .id(ElementId::Name(format!("{prefix}-offers").into()))
         .test_support()
@@ -1166,6 +1248,11 @@ fn offers_row(
     Some(row.into_any_element())
 }
 
+/// A conversation's own search has no `in:` or `channel-tag:`.
+fn scoped_out(key: Key) -> bool {
+    matches!(key, Key::In | Key::ChannelTag)
+}
+
 /// Turn the token being typed into `chip`.
 fn apply_offer(
     input: &Entity<InputState>,
@@ -1194,8 +1281,9 @@ fn first_offer(input: &Entity<InputState>, model: &Entity<SearchModel>, cx: &App
     let session = model.read(cx).session.read(cx);
     let client = session.client()?.clone();
     let w = client.read();
-    resolve(&w, token.key, &token.value, today()).or_else(|| {
-        offers(&w, token.key, &token.value, today())
+    let tags = model.read(cx).suggestions();
+    resolve(&w, &tags, token.key, &token.value, today()).or_else(|| {
+        offers(&w, &tags, token.key, &token.value, today())
             .into_iter()
             .next()
             .map(|o| o.chip)
@@ -1228,13 +1316,14 @@ fn field_changed(
 ) {
     let raw = input.read(cx).value().to_string();
     if let Some(token) = sf::finished_token(&raw)
-        && !(exclude_in && token.key == Key::In)
+        && !(exclude_in && scoped_out(token.key))
     {
         let chip = {
+            let tags = model.read(cx).suggestions();
             let session = model.read(cx).session.read(cx);
             session
                 .client()
-                .and_then(|client| resolve(&client.read(), token.key, &token.value, today()))
+                .and_then(|client| resolve(&client.read(), &tags, token.key, &token.value, today()))
         };
         if let Some(chip) = chip {
             return apply_offer(input, model, chip, window, cx);
@@ -1298,6 +1387,10 @@ pub struct SearchPage {
     recent: Vec<RecentSearch>,
     focus: bool,
     error: Option<String>,
+    tags: Option<Entity<ChannelTags>>,
+    /// The tags' generation the results were last for.
+    tags_generation: u64,
+    _tags_watch: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1325,13 +1418,17 @@ impl SearchPage {
         let opened = cx.subscribe(&model, |this: &mut Self, _, _: &Opened, cx| {
             this.remember(cx)
         });
-        let workspace = cx.subscribe(&session, |_, _, event: &SessionEvent, cx| {
-            if matches!(event, SessionEvent::Changed(_)) {
-                cx.notify();
-            }
-        });
+        let workspace =
+            cx.subscribe(
+                &session,
+                |this: &mut Self, _, event: &SessionEvent, cx| match event {
+                    SessionEvent::Changed(_) => cx.notify(),
+                    SessionEvent::Connection | SessionEvent::Phase => this.watch_tags(cx),
+                    _ => {}
+                },
+            );
         let recent = load_recent(session.read(cx));
-        Self {
+        let mut page = Self {
             session,
             model,
             input,
@@ -1339,8 +1436,39 @@ impl SearchPage {
             recent,
             focus: true,
             error: None,
+            tags: None,
+            tags_generation: 0,
+            _tags_watch: None,
             _subscriptions: vec![field, changed, opened, workspace],
+        };
+        page.watch_tags(cx);
+        page
+    }
+
+    /// Follow the signed-in client's channel tags (only the page offers
+    /// `channel-tag:`, so a conversation's search never reads them).
+    fn watch_tags(&mut self, cx: &mut Context<Self>) {
+        let Some(tags) = channel_tags(&self.session, cx) else {
+            return;
+        };
+        if self.tags.as_ref() == Some(&tags) {
+            return;
         }
+        tags.update(cx, |t, cx| t.want(cx));
+        self.tags_generation = tags.read(cx).generation;
+        let model = self.model.clone();
+        self._tags_watch = Some(cx.observe(&tags, move |this: &mut Self, tags, cx| {
+            let generation = tags.read(cx).generation;
+            let views = generation != this.tags_generation;
+            this.tags_generation = generation;
+            let list = tags.read(cx).list().map(<[_]>::to_vec);
+            model.update(cx, |m, cx| m.tags_changed(list, views, cx));
+            cx.notify();
+        }));
+        let list = tags.read(cx).list().map(<[_]>::to_vec);
+        self.model
+            .update(cx, |m, cx| m.tags_changed(list, false, cx));
+        self.tags = Some(tags);
     }
 
     fn typed(&self, cx: &App) -> String {
@@ -1910,9 +2038,20 @@ impl Render for SearchPage {
                 t!("search-mentions-label"),
             ),
             (Key::In, t!("search-in-short"), t!("search-in-label")),
+            (
+                Key::ChannelTag,
+                t!("search-channel-tag-short"),
+                t!("search-channel-tag-label"),
+            ),
             (Key::Has, t!("search-has-short"), t!("search-has-label")),
             (Key::On, t!("search-on-short"), t!("search-on-label")),
         ];
+        // Channel tags work only when some of your channels have one.
+        let tags_offered = !self.model.read(cx).suggestions().is_empty()
+            || !self.model.read(cx).filters.channel_tags.is_empty();
+        let quick = quick
+            .into_iter()
+            .filter(|(key, _, _)| *key != Key::ChannelTag || tags_offered);
         let mut pills = div()
             .id("search-quick-filters")
             .test_support()
@@ -2510,7 +2649,7 @@ impl ConversationSearch {
 
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).value().to_string();
-        if sf::active_token(&raw).is_some_and(|t| t.key != Key::In)
+        if sf::active_token(&raw).is_some_and(|t| !scoped_out(t.key))
             && let Some(chip) = first_offer(&self.input, &self.model, cx)
         {
             return apply_offer(&self.input, &self.model, chip, window, cx);
@@ -2701,7 +2840,7 @@ mod tests {
     use ircord_client::store::Workspace;
     use ircord_client::testing::SnapshotBuilder;
 
-    use super::{conversations, offers, resolve};
+    use super::{c, conversations, offers, resolve, scoped_out};
 
     fn workspace() -> Workspace {
         SnapshotBuilder::new()
@@ -2721,33 +2860,33 @@ mod tests {
     fn finished_tokens_resolve_to_what_they_name() {
         let w = workspace();
         assert_eq!(
-            resolve(&w, Key::From, "@Bob", day()),
+            resolve(&w, &[], Key::From, "@Bob", day()),
             Some(Chip::From("m-bob".into()))
         );
         assert_eq!(
-            resolve(&w, Key::Mentions, "eve", day()),
+            resolve(&w, &[], Key::Mentions, "eve", day()),
             Some(Chip::Mentions("m-eve".into()))
         );
-        assert_eq!(resolve(&w, Key::From, "nobody", day()), None);
+        assert_eq!(resolve(&w, &[], Key::From, "nobody", day()), None);
         assert_eq!(
-            resolve(&w, Key::In, "#general", day()),
+            resolve(&w, &[], Key::In, "#general", day()),
             Some(Chip::In("c-general".into()))
         );
         assert_eq!(
-            resolve(&w, Key::Has, "GIF", day()),
+            resolve(&w, &[], Key::Has, "GIF", day()),
             Some(Chip::Has(Has::Gif))
         );
         assert_eq!(
-            resolve(&w, Key::On, "yesterday", day()),
+            resolve(&w, &[], Key::On, "yesterday", day()),
             Some(Chip::On("2026-11-20".into()))
         );
         assert_eq!(
-            resolve(&w, Key::Before, "2026-10-01", day()),
+            resolve(&w, &[], Key::Before, "2026-10-01", day()),
             Some(Chip::Before("2026-10-01".into()))
         );
-        assert_eq!(resolve(&w, Key::After, "soon", day()), None);
+        assert_eq!(resolve(&w, &[], Key::After, "soon", day()), None);
         assert_eq!(
-            resolve(&w, Key::Author, "bot", day()),
+            resolve(&w, &[], Key::Author, "bot", day()),
             Some(Chip::Author(Author::Bot))
         );
     }
@@ -2755,20 +2894,20 @@ mod tests {
     #[test]
     fn offers_match_what_is_typed() {
         let w = workspace();
-        let people = offers(&w, Key::From, "b", day());
+        let people = offers(&w, &[], Key::From, "b", day());
         assert_eq!(people.len(), 1);
         assert_eq!(people[0].chip, Chip::From("m-bob".into()));
-        assert_eq!(offers(&w, Key::Mentions, "", day()).len(), 2);
-        let places = offers(&w, Key::In, "#rand", day());
+        assert_eq!(offers(&w, &[], Key::Mentions, "", day()).len(), 2);
+        let places = offers(&w, &[], Key::In, "#rand", day());
         assert_eq!(places[0].chip, Chip::In("c-random".into()));
         assert_eq!(
-            offers(&w, Key::Has, "im", day())[0].chip,
+            offers(&w, &[], Key::Has, "im", day())[0].chip,
             Chip::Has(Has::Image)
         );
-        let days = offers(&w, Key::After, "", day());
+        let days = offers(&w, &[], Key::After, "", day());
         assert_eq!(days.len(), 4);
         assert_eq!(days[2].chip, Chip::After("2026-11-14".into()));
-        let typed = offers(&w, Key::On, "2026-01-05", day());
+        let typed = offers(&w, &[], Key::On, "2026-01-05", day());
         assert_eq!(typed[0].chip, Chip::On("2026-01-05".into()));
     }
 
@@ -2783,5 +2922,26 @@ mod tests {
             .workspace();
         assert_eq!(conversations(&w, "rust"), ["c2", "c1", "c3"]);
         assert_eq!(conversations(&w, "").len(), 4);
+    }
+
+    #[test]
+    fn channel_tags_resolve_by_id_or_name() {
+        let w = workspace();
+        let tags = vec![c::ChannelTagUse {
+            id: "news".into(),
+            built_in: true,
+            conversation_ids: vec!["c-general".into()],
+        }];
+        assert_eq!(
+            resolve(&w, &tags, Key::ChannelTag, "News", day()),
+            Some(Chip::ChannelTag("news".into()))
+        );
+        assert_eq!(resolve(&w, &tags, Key::ChannelTag, "gallery", day()), None);
+        assert_eq!(resolve(&w, &[], Key::ChannelTag, "news", day()), None);
+        let offered = offers(&w, &tags, Key::ChannelTag, "ne", day());
+        assert_eq!(offered[0].chip, Chip::ChannelTag("news".into()));
+        assert_eq!(offered[0].label, "News");
+        assert!(scoped_out(Key::ChannelTag) && scoped_out(Key::In));
+        assert!(!scoped_out(Key::From));
     }
 }

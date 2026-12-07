@@ -1,7 +1,8 @@
 //! Channel settings (package CH2), as the web client's `ChannelSettings.vue`,
 //! `ChannelOverview.vue`, `ChannelModes.vue` and `ChannelGuideListing.vue`
 //! draw them: a dialog with Overview (the channel at a glance, the topic,
-//! what everyone is notified about, who may use group mentions, NSFW, and
+//! what everyone is notified about, who may use group mentions, NSFW,
+//! whether it takes part in server-wide views and its channel tags, and
 //! leaving, which asks first), Modes (the switches and valued modes the
 //! network advertises), Registration (`registration.rs`), the channel guide
 //! request on this server's own network, and one tab per list mode
@@ -25,6 +26,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ircord_client::Client;
+use ircord_client::api::links::{self as catalog, Participation, TagEdits};
 use ircord_client::channel_modes::{self as modes, Chanmodes, Rank};
 use ircord_client::commands::View;
 use ircord_client::contract::{self as c, ConversationKind, NetworkStatus};
@@ -33,6 +35,7 @@ use ircord_client::format;
 use ircord_client::irc::{ChannelRights, Prefixes, channel_rights_for, channel_target};
 use ircord_client::store::{Changes, Connection, server_log};
 
+use crate::features::channel_tags::{ChannelTags, get as channel_tags, name as tag_name};
 use crate::features::commands;
 use crate::features::create_channel::mode_text;
 use crate::features::mode_lists::ModeListView;
@@ -337,7 +340,56 @@ pub struct ChannelSettingsView {
     guide_error: Option<SharedString>,
     lists: HashMap<char, Entity<ModeListView>>,
     registration: Option<Entity<RegistrationView>>,
+    /// Channel tag edits being sent.
+    tag_edits: TagEdits,
+    /// The channel's tags as last seen.
+    seen_tags: Vec<String>,
+    /// Counts tag edits sent, so an older answer never replaces a newer one.
+    tag_sent: u64,
+    /// The newest tag edit whose answer was put into the workspace.
+    tag_applied: u64,
+    /// The server-wide views choice and the NSFW mark being sent.
+    views_sending: Sending<c::ChannelSettingsPatchBodyServerViews>,
+    nsfw_sending: Sending<bool>,
+    tags: Option<Entity<ChannelTags>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A value sent to the server and not answered yet: it shows in place of
+/// the confirmed one, until the newest edit's answer is in.
+struct Sending<T> {
+    value: Option<T>,
+    sent: u64,
+}
+
+impl<T> Default for Sending<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            sent: 0,
+        }
+    }
+}
+
+impl<T: Copy> Sending<T> {
+    /// `value` is being sent: returns its number.
+    fn start(&mut self, value: T) -> u64 {
+        self.sent += 1;
+        self.value = Some(value);
+        self.sent
+    }
+
+    /// Edit `sent` is answered: the newest one's answer ends the wait.
+    fn done(&mut self, sent: u64) {
+        if sent == self.sent {
+            self.value = None;
+        }
+    }
+
+    /// What to show: the value being sent, else `confirmed`.
+    fn or(&self, confirmed: T) -> T {
+        self.value.unwrap_or(confirmed)
+    }
 }
 
 impl ChannelSettingsView {
@@ -375,6 +427,7 @@ impl ChannelSettingsView {
                 |this: &mut Self, _, event: &SessionEvent, window, cx| {
                     if let SessionEvent::Changed(_) = event {
                         this.refresh_topic(window, cx);
+                        this.follow_tags(cx);
                         cx.notify();
                     }
                 },
@@ -419,6 +472,16 @@ impl ChannelSettingsView {
                 values.insert(mode, input);
             }
         }
+        let tags = channel_tags(&session, cx);
+        if let Some(tags) = &tags {
+            tags.update(cx, |t, cx| t.want(cx));
+            subscriptions.push(cx.observe(tags, |_, _, cx| cx.notify()));
+        }
+        let seen_tags = h
+            .as_ref()
+            .and_then(|h| h.conversation.channel_settings.as_ref())
+            .map(|s| s.tags.clone())
+            .unwrap_or_default();
         let mut view = Self {
             session,
             conversation,
@@ -433,6 +496,13 @@ impl ChannelSettingsView {
             guide_error: None,
             lists: HashMap::new(),
             registration: None,
+            tag_edits: TagEdits::default(),
+            seen_tags,
+            tag_sent: 0,
+            tag_applied: 0,
+            views_sending: Sending::default(),
+            nsfw_sending: Sending::default(),
+            tags,
             _subscriptions: subscriptions,
         };
         view.load_guide(window, cx);
@@ -553,6 +623,157 @@ impl ChannelSettingsView {
                 },
             },
         );
+    }
+
+    /// Like [`Self::change_shared`], then `done` once the answer is in.
+    fn send_shared(
+        &mut self,
+        body: c::ChannelSettingsPatchBody,
+        done: impl FnOnce(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        let conversation = self.conversation.clone();
+        let request = client
+            .request(move |api| async move { api.channel_settings(&conversation, &body).await });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(conversation)) => client.change(|w| put(w, conversation)),
+                    Ok(Err(e)) => {
+                        let notice = e.to_string();
+                        client.change(|_| Changes {
+                            notices: vec![notice],
+                            ..Default::default()
+                        })
+                    }
+                    Err(e) => {
+                        let notice = e.to_string();
+                        client.change(|_| Changes {
+                            notices: vec![notice],
+                            ..Default::default()
+                        })
+                    }
+                }
+                done(this);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Choose whether the channel takes part in server-wide views.
+    fn set_server_views(
+        &mut self,
+        value: c::ChannelSettingsPatchBodyServerViews,
+        cx: &mut Context<Self>,
+    ) {
+        let sent = self.views_sending.start(value);
+        self.send_shared(
+            c::ChannelSettingsPatchBody {
+                server_views: Some(value),
+                ..Default::default()
+            },
+            move |v| v.views_sending.done(sent),
+            cx,
+        );
+    }
+
+    /// Mark the channel NSFW, or not.
+    fn set_nsfw(&mut self, on: bool, cx: &mut Context<Self>) {
+        let sent = self.nsfw_sending.start(on);
+        self.send_shared(
+            c::ChannelSettingsPatchBody {
+                nsfw: Some(on),
+                ..Default::default()
+            },
+            move |v| v.nsfw_sending.done(sent),
+            cx,
+        );
+    }
+
+    /// The channel's tags as the server last confirmed them.
+    fn shared_tags(&self, cx: &App) -> Vec<String> {
+        self.client(cx)
+            .and_then(|client| {
+                let w = client.read();
+                w.conversation(&self.conversation)
+                    .and_then(|c| c.channel_settings.as_ref())
+                    .map(|s| s.tags.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// The channel's tags arrived: with no edit being sent, they show.
+    fn follow_tags(&mut self, cx: &App) {
+        let shared = self.shared_tags(cx);
+        if shared != self.seen_tags {
+            self.seen_tags = shared;
+            self.tag_edits.shared_changed();
+        }
+    }
+
+    /// Turn a channel tag on or off. Each edit sends the whole list, built
+    /// on the one still being sent, so quick toggles lose nothing.
+    fn toggle_tag(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        let next = self.tag_edits.toggle(&self.shared_tags(cx), id);
+        self.tag_sent += 1;
+        let sent = self.tag_sent;
+        let body = c::ChannelSettingsPatchBody {
+            tags: Some(next.clone()),
+            ..Default::default()
+        };
+        let conversation = self.conversation.clone();
+        let request = client
+            .request(move |api| async move { api.channel_settings(&conversation, &body).await });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                let failed = match result {
+                    // An answer holds every edit before it: one older than
+                    // an answer already put would undo it, but an older
+                    // success still counts when a newer edit failed.
+                    Ok(Ok(conversation)) => {
+                        if sent > this.tag_applied {
+                            this.tag_applied = sent;
+                            client.change(|w| put(w, conversation));
+                        }
+                        false
+                    }
+                    Ok(Err(e)) => {
+                        let notice = e.to_string();
+                        client.change(|_| Changes {
+                            notices: vec![notice],
+                            ..Default::default()
+                        });
+                        true
+                    }
+                    Err(e) => {
+                        let notice = e.to_string();
+                        client.change(|_| Changes {
+                            notices: vec![notice],
+                            ..Default::default()
+                        });
+                        true
+                    }
+                };
+                let shared = this.shared_tags(cx);
+                this.tag_edits.settled(&shared, &next, failed);
+                this.seen_tags = shared;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -998,7 +1219,120 @@ impl ChannelSettingsView {
                 .ok();
             },
         );
-        let nsfw = shared.as_ref().is_some_and(|s| s.nsfw);
+        // A value being sent shows until it is answered, so a quick second
+        // click builds on it rather than on the last confirmed one.
+        let nsfw = self
+            .nsfw_sending
+            .or(shared.as_ref().is_some_and(|s| s.nsfw));
+
+        // Server-wide views and channel tags.
+        use c::ChannelSettingsPatchBodyServerViews as PV;
+        use c::ChannelSettingsServerViews as SV;
+        let views = self
+            .views_sending
+            .or(match shared.as_ref().map(|s| s.server_views) {
+                Some(SV::Include) => PV::Include,
+                Some(SV::Exclude) => PV::Exclude,
+                _ => PV::Auto,
+            });
+        let this = cx.entity().downgrade();
+        let server_views = choices(
+            "channel-settings-server-views",
+            t!("channel-settings-server-views-label"),
+            vec![
+                (PV::Auto, t!("channel-settings-server-views-auto").into()),
+                (
+                    PV::Include,
+                    t!("channel-settings-server-views-include").into(),
+                ),
+                (
+                    PV::Exclude,
+                    t!("channel-settings-server-views-exclude").into(),
+                ),
+            ],
+            views,
+            can_share,
+            move |value, _, cx| {
+                if value == views {
+                    return;
+                }
+                this.update(cx, |v, cx| v.set_server_views(value, cx)).ok();
+            },
+        );
+        let current_tags = self
+            .tag_edits
+            .current(&shared.as_ref().map(|s| s.tags.clone()).unwrap_or_default());
+        let options = catalog::tag_options(
+            self.tags
+                .as_ref()
+                .map(|t| t.read(cx).tags())
+                .unwrap_or_default(),
+            &current_tags,
+        );
+        let mut tag_row = div()
+            .id("channel-settings-tags-group")
+            .test_support()
+            .role(Role::Group)
+            .aria_label(t!("channel-settings-tags"))
+            .flex()
+            .flex_wrap()
+            .gap_1p5();
+        for id in &options {
+            let on = current_tags.contains(id);
+            let name = tag_name(id);
+            let label = if on {
+                t!("channel-settings-tag-on", tag = name.clone())
+            } else {
+                t!("channel-settings-tag-off", tag = name.clone())
+            };
+            let id = id.clone();
+            let mut button =
+                Button::new(ElementId::Name(format!("channel-settings-tag-{id}").into()))
+                    .label(name)
+                    .accessibility_label(SharedString::from(label))
+                    .disabled(!can_share)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_tag(&id, cx)));
+            button = if on {
+                button.primary().icon(IconName::Check)
+            } else {
+                button.outline()
+            };
+            tag_row = tag_row.child(button);
+        }
+        let tags = div()
+            .id("channel-settings-tags")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("channel-settings-tags")),
+                    )
+                    .child(hint(t!("channel-settings-tags-about"), &theme)),
+            )
+            .child(if options.is_empty() {
+                hint(t!("channel-settings-no-server-tags"), &theme)
+                    .id("channel-settings-tags-none")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(t!("channel-settings-no-server-tags"))
+                    .into_any_element()
+            } else {
+                tag_row.into_any_element()
+            });
+        let participation: Option<SharedString> = catalog::participation(c).map(|p| match p {
+            Participation::Included => t!("channel-settings-in-server-views").into(),
+            Participation::Excluded => t!("channel-settings-out-excluded").into(),
+            Participation::Hidden => t!("channel-settings-out-hidden").into(),
+        });
+
         let this = cx.entity().downgrade();
         let setting = |title: &'static str, about: SharedString, control: AnyElement| {
             div()
@@ -1055,19 +1389,26 @@ impl ChannelSettingsView {
                     .accessibility_label(t!("channel-settings-nsfw"))
                     .on_click(move |on: &bool, _, cx| {
                         let on = *on;
-                        this.update(cx, |v, cx| {
-                            v.change_shared(
-                                c::ChannelSettingsPatchBody {
-                                    nsfw: Some(on),
-                                    ..Default::default()
-                                },
-                                cx,
-                            )
-                        })
-                        .ok();
+                        this.update(cx, |v, cx| v.set_nsfw(on, cx)).ok();
                     })
                     .into_any_element(),
             ))
+            .child(setting(
+                t!("channel-settings-server-views"),
+                t!("channel-settings-server-views-about").into(),
+                server_views.into_any_element(),
+            ))
+            .child(tags)
+            .children(participation.map(|text| {
+                div()
+                    .id("channel-settings-server-views-state")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .text_xs()
+                    .text_color(theme.text)
+                    .child(text)
+            }))
             .child(hint(t!("channel-settings-personal"), &theme));
 
         let leave = div()

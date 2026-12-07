@@ -845,6 +845,8 @@ pub struct ChannelGuideChannel {
     /// The channel's operators marked it as sensitive content
     pub nsfw: bool,
     pub state: ChannelGuideChannelState,
+    /// Channel tags its operators chose from the server's tag list
+    pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
 }
@@ -1065,6 +1067,11 @@ pub struct ChannelSettings {
     pub notifications: ChannelSettingsNotifications,
     /// Links from this channel contain sensitive content; false by default.
     pub nsfw: bool,
+    /// Whether the channel takes part in server-wide views. auto (default) takes part unless the channel is secret, private, invite-only or has a key; include and exclude override that.
+    #[serde(rename = "serverViews")]
+    pub server_views: ChannelSettingsServerViews,
+    /// Channel tags from the server's tag list (GET /api/v1/channel-tags): what the channel contributes to server-wide views, such as news or gallery.
+    pub tags: Vec<String>,
     #[serde(rename = "updatedAt", skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     /// IRC nick of the operator who last changed these settings.
@@ -1113,6 +1120,11 @@ pub struct ChannelSettingsPatchBody {
     pub notifications: Option<ChannelSettingsPatchBodyNotifications>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nsfw: Option<bool>,
+    #[serde(rename = "serverViews", skip_serializing_if = "Option::is_none")]
+    pub server_views: Option<ChannelSettingsPatchBodyServerViews>,
+    /// Replaces the channel's tags with tags from GET /api/v1/channel-tags; an empty list removes them. An unknown tag rejects the request with 422.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -1145,6 +1157,54 @@ pub enum ChannelSettingsPatchBodyNotifications {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ChannelSettingsPatchBodyServerViews {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "include")]
+    Include,
+    #[serde(rename = "exclude")]
+    Exclude,
+    /// A value this client does not know yet.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether the channel takes part in server-wide views. auto (default) takes part unless the channel is secret, private, invite-only or has a key; include and exclude override that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ChannelSettingsServerViews {
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "include")]
+    Include,
+    #[serde(rename = "exclude")]
+    Exclude,
+    /// A value this client does not know yet.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelTagList {
+    pub tags: Vec<ChannelTagUse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelTagUse {
+    /// The tag ships with IRCord and has a fixed meaning.
+    #[serde(rename = "builtIn")]
+    pub built_in: bool,
+    /// Your joined channels with this tag. Channels you are not in are never listed.
+    #[serde(rename = "conversationIds")]
+    pub conversation_ids: Vec<String>,
+    /// Stable tag ID. Clients translate the names of built-in tags.
+    pub id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientPreferences {
@@ -1152,6 +1212,9 @@ pub struct ClientPreferences {
     pub ask_before_embeds: Option<bool>,
     #[serde(rename = "channelGuideSeen", skip_serializing_if = "Option::is_none")]
     pub channel_guide_seen: Option<bool>,
+    /// Stored filters of each server-wide view, keyed by view name such as links, gallery or news. The channel selection is not stored.
+    #[serde(rename = "contentViews", skip_serializing_if = "Option::is_none")]
+    pub content_views: Option<BTreeMap<String, ContentView>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub events: Option<ClientPreferencesEvents>,
     /// Network IDs mapped to PNG, JPEG or WebP data URLs up to 64 KiB each.
@@ -1390,6 +1453,17 @@ pub struct ConnectionUpdatedEvent {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ContentView {
+    /// Channel tag IDs the view filters by
+    #[serde(rename = "channelTags", skip_serializing_if = "Option::is_none")]
+    pub channel_tags: Option<Vec<String>>,
+    /// The view's Include NSFW switch; off by default
+    #[serde(rename = "includeNsfw", skip_serializing_if = "Option::is_none")]
+    pub include_nsfw: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Conversation {
     #[serde(rename = "channelSettings", skip_serializing_if = "Option::is_none")]
     pub channel_settings: Option<ChannelSettings>,
@@ -1397,6 +1471,9 @@ pub struct Conversation {
     pub created_at: Option<String>,
     pub favorite: bool,
     pub id: String,
+    /// The channel takes part in your server-wide views: you are joined, its shared settings are known, and its serverViews setting is include, or auto while the channel is neither secret, private, invite-only nor keyed. Unknown channel modes count as hidden. After a server restart it stays false until the channel is joined again. Always false for direct messages.
+    #[serde(rename = "inServerViews")]
+    pub in_server_views: bool,
     pub joined: bool,
     /// Who kicked you from this channel and why; cleared when you join it again. IRCord doesn't rejoin a channel you were kicked from.
     #[serde(skip_serializing_if = "Option::is_none")]

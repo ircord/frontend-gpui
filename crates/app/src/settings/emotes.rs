@@ -395,10 +395,12 @@ impl EmotesView {
 
     fn typed(&mut self, cx: &mut Context<Self>) {
         let text = self.discover_search.read(cx).value().trim().to_string();
+        // Every change starts the wait again, and one back to the text
+        // already searched for cancels a wait for text since deleted.
+        self.typing += 1;
         if text == self.discovery.query {
             return;
         }
-        self.typing += 1;
         let typing = self.typing;
         let runtime = self.session.read(cx).runtime.clone();
         let settle = runtime.spawn(async { tokio::time::sleep(DEBOUNCE).await });

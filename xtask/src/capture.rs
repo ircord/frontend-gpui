@@ -25,6 +25,10 @@
 //! Start encrypted chat on someone in the channel; `CAPTURE_ONLY=admin-locked`
 //! runs the backend with `IRCORD_E2EE` set and captures the section read-only.
 //! `CAPTURE_ONLY=passkeys` captures Settings → Account → Passkeys.
+//! `CAPTURE_ONLY=tags` tags `#capture` as News and captures its settings (the
+//! tag picker, Server-wide views and what they mean), the server-wide Links
+//! view with a `channel-tag:` filter, a tag no channel has, and the view
+//! following the channel's operators excluding it.
 //! `CAPTURE_ONLY=bots` adds a bot to the account over HTTP and captures Settings → Bots
 //! (the backend needs a home network, so it runs as for `e2ee`).
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
@@ -317,6 +321,61 @@ if [ "${CAPTURE_ONLY:-}" = bots ]; then
   sleep 3
   shot bots-1-settings
   stop_app bots
+  exit 0
+fi
+
+# `CAPTURE_ONLY=tags`: channel tags and server-wide views. The account opened
+# #capture, so it is its operator: the channel gets the News tag and a link
+# over HTTP. /settings shows the tag picker, Server-wide views and the line
+# saying what they mean; Links (the sidebar row) shows the server-wide view,
+# then narrowed with `channel-tag:`, then by a tag none of your channels has;
+# last the channel is excluded over HTTP and the open view follows.
+if [ "${CAPTURE_ONLY:-}" = tags ]; then
+  CONVERSATION=$(curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/bootstrap" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "capture"][0]["id"])')
+  settings() {
+    curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "$1" "$SERVER/api/v1/conversations/$CONVERSATION/channel-settings" \
+      || echo "note: the backend refused the channel settings $1"
+  }
+  settings '{"tags":["news"]}'
+  curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d '{"clientId":"capture-tags-1","text":"Release notes: https://ircord.com"}' \
+    "$SERVER/api/v1/conversations/$CONVERSATION/messages"
+  sleep 3
+  xdotool windowfocus --sync "$WIN"
+  # A command typed out in full takes Enter twice: the first takes it.
+  xdotool type --delay 30 "/settings"
+  xdotool key Return
+  sleep 0.5
+  xdotool key Return
+  sleep 2
+  shot tags-1-settings
+  xdotool mousemove --window "$WIN" 600 450
+  for n in 1 2 3 4 5 6 7 8 9 10; do xdotool click 5; sleep 0.1; done
+  sleep 1
+  shot tags-2-settings-tags
+  xdotool key Escape
+  sleep 1
+  xdotool mousemove --window "$WIN" ${LINKS_X:-57} ${LINKS_Y:-200} click 1
+  sleep 3
+  shot tags-3-links-server-wide
+  xdotool type --delay 30 "channel-tag:news "
+  sleep 3
+  shot tags-4-links-news
+  xdotool key BackSpace
+  sleep 1
+  xdotool type --delay 30 "channel-tag:gallery "
+  sleep 3
+  shot tags-5-links-no-tagged-channel
+  xdotool key BackSpace
+  sleep 2
+  settings '{"serverViews":"exclude"}'
+  sleep 3
+  shot tags-6-links-excluded
+  stop_app tags
   exit 0
 fi
 

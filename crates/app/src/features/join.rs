@@ -511,6 +511,13 @@ impl JoinView {
         if channel.nsfw {
             name = name.child(badge(t!("channels-guide-nsfw"), theme.danger, theme));
         }
+        for tag in &channel.tags {
+            name = name.child(badge(
+                crate::features::channel_tags::name(tag),
+                theme.muted,
+                theme,
+            ));
+        }
         div()
             .flex()
             .items_center()

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### New
+
+- Channel tags and server-wide views, as in the web client. Channel settings → Overview lets operators tag a channel as News or Gallery and choose whether it takes part in server-wide views (Auto, Include or Exclude); members see both read-only, with a line saying whether your server-wide views include the channel. Links without chosen channels is now the server-wide view: secret, private, invite-only and password-protected channels stay out unless their operators include them, and NSFW channels stay out until you turn on Include NSFW. `channel-tag:` narrows Links and search to tagged channels, Links keeps its tag filter and Include NSFW in your account's preferences, and the channel guide shows each channel's tags. Open views follow a channel's tags, NSFW mark, participation, hiding modes and membership as they change. It needs a server updated for it.
+
+### Fixed
+
+- Typing a filter into Links key by key (`in:`, `type:`, `channel-tag:`) no longer searches for the filter's name as text once typing pauses.
+- Text typed into Settings → Emotes → Discover and deleted again before the search starts is no longer searched for.
+- A quick second click on a channel's Mark as NSFW switch turns it back off instead of being lost.
+
 ## v0.15.0 — 2026-12-02
 
 ### New

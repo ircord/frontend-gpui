@@ -83,6 +83,17 @@ fn close_card(f: &Fixture, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// The frames' clock ([`frame_motion::align`]) is one for the whole test
+/// process: a test that sets it holds this, so one running beside it cannot
+/// move it into a glint (or out of one) halfway.
+static CLOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn clock() -> std::sync::MutexGuard<'static, ()> {
+    CLOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn painted(cx: &mut TestAppContext) -> (usize, usize, usize) {
     cx.update(|cx| frame_motion::painted(cx))
 }
@@ -158,6 +169,7 @@ fn baseline(cx: &mut TestAppContext) -> usize {
 
 #[gpui_kit::test]
 fn the_gold_frame_glints_now_and_then_and_is_idle_between(cx: &mut TestAppContext) {
+    let _clock = clock();
     let still = baseline(cx);
     let f = open(cx, "gold");
     open_card(&f, cx, "avatar-frame-profile-gold");
@@ -185,6 +197,7 @@ fn the_gold_frame_glints_now_and_then_and_is_idle_between(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn with_reduced_motion_the_card_keeps_its_frames_still(cx: &mut TestAppContext) {
+    let _clock = clock();
     let still = baseline(cx);
     for kind in ["gradient", "gold", "glow"] {
         let f = open(cx, kind);
@@ -208,6 +221,7 @@ fn with_reduced_motion_the_card_keeps_its_frames_still(cx: &mut TestAppContext) 
 
 #[gpui_kit::test]
 fn between_glints_the_window_is_woken_for_the_next_one_again_and_again(cx: &mut TestAppContext) {
+    let _clock = clock();
     let f = open(cx, "gold");
     open_card(&f, cx, "avatar-frame-profile-gold");
     for round in 1..=2 {

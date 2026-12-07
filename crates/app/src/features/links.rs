@@ -1,11 +1,19 @@
 //! The links view (package FD3), after `LinksPage.vue` and
 //! `LinkCatalogCard.vue` in the web client: the links posted in your
 //! channels, grouped by what they point to, newest post first. It lists the
-//! channel it was opened from, the channels you choose, or every channel,
-//! narrowed by text, type, network, site and the days they were posted.
-//! Filters are typed into the box as `in:#general`, `type:images`,
-//! `host:example.com`, `since:2026-11-08` (or started from the buttons
-//! under it) and show as removable chips.
+//! channel it was opened from, the channels you choose, or your server-wide
+//! channels, narrowed by channel tag, text, type, network, site and the days
+//! they were posted. Filters are typed into the box as `in:#general`,
+//! `channel-tag:news`, `type:images`, `host:example.com`, `since:2026-11-08`
+//! (or started from the buttons under it) and show as removable chips.
+//!
+//! Without chosen channels this is the server-wide view: secret, private,
+//! invite-only and keyed channels, and channels whose modes aren't confirmed
+//! yet, stay out unless their operators include them, and NSFW channels stay
+//! out until Include NSFW is on. Its channel tags and Include NSFW are kept
+//! in the account's preferences (`contentViews`); a channel's own view starts
+//! without tags. It asks again when a channel's classification changes
+//! (`tags.rs`).
 //!
 //! Each card shows a preview from the server's link-media service (the
 //! request and cache the timeline uses, so the linked site never sees you),
@@ -20,6 +28,10 @@
 //! The channel gallery (`gallery.rs`) shares the list, the previews and the
 //! covers below.
 
+use crate::features::channel_tags::{
+    ChannelTags, find as find_tag, get as channel_tags, name as tag_name,
+};
+
 use crate::menu_order;
 use crate::ui::focus::Reachable;
 use std::collections::HashSet;
@@ -30,12 +42,15 @@ use gpui_kit::TestSupportExt;
 use gpui_kit::component::input::{
     Backspace, Escape, Input, InputEvent, InputState, MoveDown, MoveUp,
 };
+use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ircord_client::Client;
-use ircord_client::api::links::{self as catalog, Cover, DateError, LinkFilter, Token};
+use ircord_client::api::links::{
+    self as catalog, Cover, DateError, LINKS_VIEW, LinkFilter, StoredView, Token,
+};
 use ircord_client::contract::{
-    ConversationKind, LinkCard, LinkCardKind, LinkMediaAssetKind, LinkMediaResponse,
+    ChannelTagUse, ConversationKind, LinkCard, LinkCardKind, LinkMediaAssetKind, LinkMediaResponse,
     LinkMediaResponseKind, LinkPage, LinkSource,
 };
 use ircord_client::documents;
@@ -106,8 +121,8 @@ pub fn init(cx: &mut App) {
     });
 }
 
-/// Show the links view: of `conversation` when it is a channel, else of
-/// every channel.
+/// Show the links view: of `conversation` when it is a channel, else the
+/// server-wide view.
 pub fn open(session: &Entity<Session>, conversation: Option<&str>, cx: &mut App) {
     let scope = conversation
         .filter(|id| is_channel(session, id, cx))
@@ -611,6 +626,7 @@ fn kind_label(kind: LinkCardKind) -> &'static str {
 #[derive(Clone, Debug, PartialEq)]
 enum Chip {
     In(String),
+    ChannelTag(String),
     Network,
     Kind(LinkCardKind),
     Host,
@@ -644,6 +660,16 @@ pub struct LinksView {
     /// The route's channel the filters were last set for.
     scope: Option<Option<String>>,
     chosen: Vec<String>,
+    /// Channel tag IDs; the server-wide view's are stored in the preferences.
+    chosen_tags: Vec<String>,
+    /// The stored filters last seen, to follow changes from another device.
+    stored: StoredView,
+    /// Whether the filters were last for the server-wide view.
+    server_wide: bool,
+    tags: Option<Entity<ChannelTags>>,
+    /// The tags' generation the list was last read for.
+    tags_generation: u64,
+    _tags_watch: Option<Subscription>,
     network: String,
     kinds: Vec<LinkCardKind>,
     host: String,
@@ -688,20 +714,35 @@ impl LinksView {
                     this.showing = showing;
                 }
                 SessionEvent::Connection => {
+                    this.watch_tags(cx);
                     this.ensure_loaded(cx);
                     cx.notify();
                 }
-                SessionEvent::Changed(changes) if changes.sidebar || changes.reset => {
-                    this.ensure_loaded(cx);
-                    cx.notify();
+                SessionEvent::Changed(changes) => {
+                    this.watch_tags(cx);
+                    // Only what the view shows redraws it, not every
+                    // typing indicator or timeline change.
+                    let stored = this.follow_stored(cx);
+                    if changes.sidebar || changes.reset {
+                        this.ensure_loaded(cx);
+                    }
+                    if stored || changes.sidebar || changes.reset {
+                        cx.notify();
+                    }
                 }
                 _ => {}
             }),
         ];
-        Self {
+        let mut view = Self {
             session,
             scope: None,
             chosen: Vec::new(),
+            chosen_tags: Vec::new(),
+            stored: StoredView::default(),
+            server_wide: true,
+            tags: None,
+            tags_generation: 0,
+            _tags_watch: None,
             network: String::new(),
             kinds: Vec::new(),
             host: String::new(),
@@ -716,7 +757,115 @@ impl LinksView {
             focus: true,
             typing: 0,
             _subscriptions: subscriptions,
+        };
+        view.watch_tags(cx);
+        view.stored = view.stored_view(cx);
+        view
+    }
+
+    /// Follow the signed-in client's channel tags: read the list, and read
+    /// the links again when what server-wide views list changes.
+    fn watch_tags(&mut self, cx: &mut Context<Self>) {
+        let Some(tags) = channel_tags(&self.session, cx) else {
+            return;
+        };
+        if self.tags.as_ref() == Some(&tags) {
+            return;
         }
+        tags.update(cx, |t, cx| t.want(cx));
+        self.tags_generation = tags.read(cx).generation;
+        self._tags_watch = Some(cx.observe(&tags, |this: &mut Self, tags, cx| {
+            let generation = tags.read(cx).generation;
+            if generation != this.tags_generation {
+                this.tags_generation = generation;
+                this.reload(cx);
+            } else {
+                this.ensure_loaded(cx);
+            }
+            cx.notify();
+        }));
+        self.tags = Some(tags);
+    }
+
+    /// The server's tag list, once read.
+    fn tag_list<'a>(&self, cx: &'a App) -> Option<&'a [ChannelTagUse]> {
+        self.tags.as_ref().and_then(|t| t.read(cx).list())
+    }
+
+    /// The chosen tags the server still offers.
+    fn active_tags(&self, cx: &App) -> Vec<String> {
+        catalog::active_tags(&self.chosen_tags, self.tag_list(cx))
+    }
+
+    /// The server-wide view's stored filters.
+    fn stored_view(&self, cx: &App) -> StoredView {
+        let Some(client) = self.client(cx) else {
+            return StoredView::default();
+        };
+        let w = client.read();
+        let prefs = w
+            .documents
+            .preferences
+            .value()
+            .and_then(|p| p.preferences.as_ref());
+        catalog::stored_view(prefs, LINKS_VIEW)
+    }
+
+    /// Keep the server-wide view's filters with `change` applied. Nothing is
+    /// saved before the preferences are read, which would replace the rest.
+    fn store(&mut self, change: impl FnOnce(&mut StoredView), cx: &mut Context<Self>) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        if client.read().documents.preferences.value().is_none() {
+            crate::sidebar::layout::watch_documents(Some(client), cx);
+            return;
+        }
+        let mut next = self.stored_view(cx);
+        change(&mut next);
+        self.stored = next.clone();
+        crate::settings::messages::edit_preferences(&client, |p| {
+            catalog::store_view(p, LINKS_VIEW, &next)
+        });
+    }
+
+    /// Preferences can arrive after the view opened, or change on another
+    /// device: the server-wide view follows its stored tags. Says whether
+    /// they changed.
+    fn follow_stored(&mut self, cx: &mut Context<Self>) -> bool {
+        let stored = self.stored_view(cx);
+        if stored == self.stored {
+            return false;
+        }
+        let tags_changed = stored.channel_tags != self.stored.channel_tags;
+        self.stored = stored;
+        if tags_changed && self.picked(cx).is_empty() {
+            self.chosen_tags = self.stored.channel_tags.clone();
+        }
+        self.ensure_loaded(cx);
+        true
+    }
+
+    /// Back from chosen channels to the server-wide view: its stored tags
+    /// apply again.
+    fn follow_scope(&mut self, cx: &App) {
+        let server_wide = self.picked(cx).is_empty();
+        if server_wide && !self.server_wide {
+            self.chosen_tags = self.stored_view(cx).channel_tags;
+        }
+        self.server_wide = server_wide;
+    }
+
+    fn set_tags(&mut self, tags: Vec<String>, cx: &mut Context<Self>) {
+        self.chosen_tags = tags.clone();
+        if self.picked(cx).is_empty() {
+            self.store(|v| v.channel_tags = tags, cx);
+        }
+    }
+
+    fn set_include_nsfw(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.store(|v| v.include_nsfw = on, cx);
+        self.changed(cx);
     }
 
     /// The route opened the view for `scope`: a new channel starts from it.
@@ -725,6 +874,14 @@ impl LinksView {
             return;
         }
         self.chosen = scope.clone().into_iter().collect();
+        // A channel's own view starts without tags; the server-wide view
+        // with its stored ones.
+        self.chosen_tags = if scope.is_some() {
+            Vec::new()
+        } else {
+            self.stored_view(cx).channel_tags
+        };
+        self.server_wide = scope.is_none();
         self.scope = Some(scope);
         self.selected = 0;
         self.showing = true;
@@ -770,8 +927,9 @@ impl LinksView {
             .to_string()
         })?;
         let conversations = self.picked(cx);
+        let server_wide = conversations.is_empty();
         Ok(LinkFilter {
-            network: if conversations.is_empty() {
+            network: if server_wide {
                 self.network.clone()
             } else {
                 String::new()
@@ -782,6 +940,8 @@ impl LinksView {
             host,
             since,
             until,
+            channel_tags: self.active_tags(cx),
+            include_nsfw: server_wide && self.stored_view(cx).include_nsfw,
         })
     }
 
@@ -814,6 +974,7 @@ impl LinksView {
 
     /// The filters changed.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.follow_scope(cx);
         self.selected = 0;
         self.ensure_loaded(cx);
         cx.notify();
@@ -832,10 +993,14 @@ impl LinksView {
             input.update(cx, |i, cx| i.set_value(typed.rest.clone(), window, cx));
             self.changed(cx);
         }
+        // Every change starts the wait again, and one back to the text
+        // already searched for cancels a wait for text that was a filter's
+        // key being typed (`channel-tag` before its colon).
+        self.typing += 1;
         if typed.text == self.text {
+            cx.notify();
             return;
         }
-        self.typing += 1;
         let typing = self.typing;
         let runtime = self.session.read(cx).runtime.clone();
         let settle = runtime.spawn(async { tokio::time::sleep(DEBOUNCE).await });
@@ -854,14 +1019,44 @@ impl LinksView {
     }
 
     /// Apply one typed filter, or say it named nothing.
-    fn take(&mut self, token: Token, cx: &App) {
+    fn take(&mut self, token: Token, cx: &mut Context<Self>) {
         let Some(client) = self.client(cx) else {
             return;
         };
-        let w = client.read();
         let unknown = |filter: &'static str, value: &str| {
             t!("links-view-unknown-filter", value = value, filter = filter).to_string()
         };
+        if let Token::ChannelTag(typed) = &token {
+            // A tag from the server's list (by ID or name); while it is
+            // read, any well-formed ID, which the server checks.
+            let found = match self.tag_list(cx) {
+                Some(list) => find_tag(list, typed).map(|t| t.id.clone()),
+                None => {
+                    let id = typed.trim().to_ascii_lowercase();
+                    catalog::valid_channel_tag(&id).then_some(id)
+                }
+            };
+            match found {
+                Some(id) if self.chosen_tags.contains(&id) => {}
+                Some(_) if self.chosen_tags.len() >= catalog::MAX_CHANNEL_TAGS => {
+                    self.notice = Some(
+                        t!(
+                            "links-view-too-many-tags",
+                            count = catalog::MAX_CHANNEL_TAGS
+                        )
+                        .to_string(),
+                    )
+                }
+                Some(id) => {
+                    let mut next = self.chosen_tags.clone();
+                    next.push(id);
+                    self.set_tags(next, cx);
+                }
+                None => self.notice = Some(unknown(t!("links-view-tag-channel-tag"), typed)),
+            }
+            return;
+        }
+        let w = client.read();
         match token {
             Token::In(name) => {
                 let wanted = name.trim_start_matches('#');
@@ -905,12 +1100,17 @@ impl LinksView {
             Token::Host(host) => self.host = host,
             Token::Since(day) => self.since = day,
             Token::Until(day) => self.until = day,
+            Token::ChannelTag(_) => {}
         }
     }
 
     fn chips(&self, cx: &App) -> Vec<Chip> {
         let mut chips: Vec<Chip> = self.picked(cx).into_iter().map(Chip::In).collect();
-        if !self.network.is_empty() && chips.is_empty() {
+        // The network filter applies only while no channel is chosen.
+        let no_channel = chips.is_empty();
+        // A chip only for a tag the request applies.
+        chips.extend(self.active_tags(cx).into_iter().map(Chip::ChannelTag));
+        if !self.network.is_empty() && no_channel {
             chips.push(Chip::Network);
         }
         chips.extend(self.kinds.iter().copied().map(Chip::Kind));
@@ -934,6 +1134,7 @@ impl LinksView {
                 t!("links-view-tag-in"),
                 w.map(|w| place(&w, id)).unwrap_or_default(),
             ),
+            Chip::ChannelTag(id) => (t!("links-view-tag-channel-tag"), tag_name(id)),
             Chip::Network => (
                 t!("links-view-tag-network"),
                 w.and_then(|w| w.network(&self.network).map(|n| n.name.clone()))
@@ -949,6 +1150,15 @@ impl LinksView {
     fn remove(&mut self, chip: &Chip, cx: &mut Context<Self>) {
         match chip {
             Chip::In(id) => self.chosen.retain(|c| c != id),
+            Chip::ChannelTag(id) => {
+                let next = self
+                    .chosen_tags
+                    .iter()
+                    .filter(|t| *t != id)
+                    .cloned()
+                    .collect();
+                self.set_tags(next, cx);
+            }
             Chip::Network => self.network.clear(),
             Chip::Kind(kind) => self.kinds.retain(|k| k != kind),
             Chip::Host => self.host.clear(),
@@ -976,6 +1186,9 @@ impl LinksView {
         self.until.clear();
         self.text.clear();
         self.notice = None;
+        if !self.chosen_tags.is_empty() {
+            self.set_tags(Vec::new(), cx);
+        }
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.changed(cx);
     }
@@ -1461,31 +1674,51 @@ impl Render for LinksView {
             )
         };
         let picked = self.picked(cx);
-        let mut starts = div().flex().flex_wrap().gap_1p5();
-        for (key, label, icon, show) in [
-            ("in", t!("links-view-tag-in"), None, channels > 1),
+        let tags_offered = self.tag_list(cx).is_some_and(catalog::tags_offered);
+        let active_tags = self.active_tags(cx);
+        let no_tagged_channel = catalog::no_tagged_channel(self.tag_list(cx), &active_tags);
+        let include_nsfw = self.stored_view(cx).include_nsfw;
+        let mut starts = div().flex().flex_wrap().items_center().gap_1p5();
+        /// What a start button shows before its label.
+        enum Mark {
+            Icon(IconName),
+            Glyph(&'static str),
+        }
+        for (key, label, mark, show) in [
+            (
+                "in",
+                t!("links-view-tag-in"),
+                Some(Mark::Glyph("#")),
+                channels > 1,
+            ),
+            (
+                "channel-tag",
+                t!("links-view-tag-channel-tag"),
+                None,
+                tags_offered,
+            ),
             (
                 "network",
                 t!("links-view-tag-network"),
-                Some(IconName::Globe),
+                Some(Mark::Icon(IconName::Globe)),
                 networks > 1 && picked.is_empty(),
             ),
             (
                 "host",
                 t!("links-view-tag-host"),
-                Some(IconName::Globe),
+                Some(Mark::Icon(IconName::Globe)),
                 true,
             ),
             (
                 "since",
                 t!("links-view-tag-since"),
-                Some(IconName::Calendar),
+                Some(Mark::Icon(IconName::Calendar)),
                 true,
             ),
             (
                 "until",
                 t!("links-view-tag-until"),
-                Some(IconName::Calendar),
+                Some(Mark::Icon(IconName::Calendar)),
                 true,
             ),
         ] {
@@ -1516,13 +1749,43 @@ impl Render for LinksView {
                         let (hover, text) = (theme.hover, theme.text);
                         move |d| d.bg(hover).text_color(text)
                     })
-                    .child(match icon {
-                        Some(icon) => ui::icon::icon(icon, theme.muted).into_any_element(),
-                        None => div().child("#").into_any_element(),
-                    })
+                    .children(mark.map(|mark| match mark {
+                        Mark::Icon(icon) => ui::icon::icon(icon, theme.muted).into_any_element(),
+                        Mark::Glyph(glyph) => div().child(glyph).into_any_element(),
+                    }))
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| this.start(key, window, cx))),
             );
+        }
+        if picked.is_empty() {
+            starts =
+                starts.child(
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted)
+                        .child(
+                            Switch::new("links-include-nsfw")
+                                .checked(include_nsfw)
+                                .accessibility_label(t!("links-view-include-nsfw"))
+                                .tooltip(t!("links-view-include-nsfw-about"))
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.set_include_nsfw(*on, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("links-include-nsfw-label")
+                                .tooltip(crate::ui::tooltip::text(t!(
+                                    "links-view-include-nsfw-about"
+                                )))
+                                .child(t!("links-view-include-nsfw")),
+                        ),
+                );
         }
         let mut kinds = div()
             .id("links-kinds")
@@ -1675,9 +1938,16 @@ impl Render for LinksView {
         } else if !l.loaded || (pending && l.items.is_empty()) {
             crate::features::inbox::loading("links-loading", t!("links-view-loading"), &theme)
         } else if l.items.is_empty() {
-            let narrowed = l.filter.as_ref().is_some_and(LinkFilter::narrowed);
+            let narrowed = no_tagged_channel || l.filter.as_ref().is_some_and(LinkFilter::narrowed);
             let w = client.read();
-            let title: String = if narrowed {
+            let mut hint: Option<String> = None;
+            let title: String = if no_tagged_channel {
+                if active_tags.len() == 1 {
+                    t!("links-view-no-tagged-channel").to_string()
+                } else {
+                    t!("links-view-no-tagged-channels").to_string()
+                }
+            } else if narrowed {
                 t!("links-view-no-matches").to_string()
             } else if picked.len() == 1 {
                 t!(
@@ -1687,14 +1957,25 @@ impl Render for LinksView {
             } else if !picked.is_empty() {
                 t!("links-view-none-in-channels").to_string()
             } else {
-                t!("links-view-none").to_string()
+                let mut text = t!("links-view-server-scope-hint").to_string();
+                if !include_nsfw {
+                    text.push(' ');
+                    text.push_str(t!("links-view-nsfw-scope-hint"));
+                }
+                hint = Some(text);
+                t!("links-view-none-server-wide").to_string()
             };
             drop(w);
             div()
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(ui::empty::empty("links-empty", title, None, &theme))
+                .child(ui::empty::empty(
+                    "links-empty",
+                    title,
+                    hint.map(SharedString::from),
+                    &theme,
+                ))
                 .when(narrowed, |d| {
                     d.child(crate::features::inbox::link_button(
                         "links-clear",

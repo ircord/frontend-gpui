@@ -336,6 +336,32 @@ fn a_pasted_link_imports_from_its_provider(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn text_typed_and_deleted_again_is_not_searched_for(cx: &mut TestAppContext) {
+    let f = open(cx);
+    let session = f.session.clone();
+    cx.update(|cx| emotes::show_tab(&session, Tab::Discover, cx));
+    shows(&f, cx, "discover-emoji.gg-g1");
+    f.server.wait_for("GET", "/api/v1/emotes/discover", WAIT);
+    click(&f, cx, "discover-search");
+    frame(&f, cx, |window, cx| window.input("dog", cx));
+    frame(&f, cx, |window, cx| {
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+    });
+    // Longer than the debounce: the wait for "dog" was cancelled.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    cx.run_until_parked();
+    let searched: Vec<_> = f
+        .server
+        .requests_to("GET", "/api/v1/emotes/discover")
+        .iter()
+        .filter_map(|r| r.query_param("query"))
+        .filter(|q| !q.is_empty())
+        .collect();
+    assert!(searched.is_empty(), "searched for {searched:?}");
+}
+
+#[gpui_kit::test]
 fn discover_filters_pages_and_adds(cx: &mut TestAppContext) {
     let f = open(cx);
     let session = f.session.clone();
