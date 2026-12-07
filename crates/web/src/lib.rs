@@ -1,8 +1,9 @@
 //! IRCord's own web engine, for embedded players: V8 for script, html5ever
 //! into its own document tree, an event loop, the network through reqwest,
 //! and bindings generated from WebIDL. No GPUI: the app runs it in a child
-//! process (`ircord --web-engine`, [`child`]) and is meant to show the
-//! pictures it sends ([`protocol`]); that side of the app is still to come.
+//! process (`ircord --web-engine`, [`child`]), speaking [`protocol`], whose
+//! home is `ircord_platform::web_engine` so the app reads the same bytes
+//! without V8; the app shows the page in `features::link_cards`.
 //!
 //! It shows YouTube's embed page and nothing else, also where a redirect
 //! would lead (`Config::allow`), names itself honestly
@@ -23,8 +24,8 @@ pub mod input;
 pub mod js;
 pub mod net;
 pub mod page;
-pub mod protocol;
 pub mod render;
 pub mod ump;
 
+pub use ircord_platform::web_engine::protocol;
 pub use page::{Config, Page};

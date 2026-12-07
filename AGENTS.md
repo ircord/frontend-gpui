@@ -112,8 +112,10 @@ client; it never speaks IRC itself. Layout and commands are in
   `https://com.ircord.gpui/` on every redirect hop, shows only embed URLs
   (`Config::allow`, checked after redirects too), injects and filters
   nothing on purpose, and asks the app for the link card
-  (`FromEngine::Fallback`) when it cannot play honestly. The app side that
-  spawns the child and shows the card is not written yet.
+  (`FromEngine::Fallback`) when it cannot play honestly. The protocol lives
+  in `ircord_platform::web_engine` (no V8), which both sides use; the app
+  shows the page in `features/link_cards.rs`, started by
+  `ircord_web::child::launch`.
 - The sign-in lives in the OS credential store; there is deliberately no file
   fallback. A Linux session without a keyring service shows the error.
 

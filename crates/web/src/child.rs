@@ -5,10 +5,17 @@
 //! to load or was redirected elsewhere, or YouTube's media answers carry a
 //! protection status other than 1 (section 2 of the design: never work
 //! around it). After asking, it stops.
+//!
+//! [`launch`] is the app's side: it starts that process and hands back the
+//! page's [`Connection`].
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use ircord_platform::web_engine::Connection;
 use url::Url;
 
 use crate::host::Wake;
@@ -23,6 +30,41 @@ pub fn allowed(url: &Url) -> bool {
             Some("www.youtube.com") | Some("www.youtube-nocookie.com")
         )
         && url.path().starts_with("/embed/")
+}
+
+/// Start the engine as a child of the running app (this executable with
+/// `--web-engine`) and connect to it. The child ends when the connection
+/// is dropped, as its input closes.
+pub fn launch() -> Result<Connection, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("the app cannot find itself: {e}"))?;
+    launch_program(&exe, ["--web-engine"])
+}
+
+/// [`launch`] with any program that speaks the protocol on its stdin and
+/// stdout.
+pub fn launch_program(
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<Connection, String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| format!("the engine did not start: {e}"))?;
+    let (Some(to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        return Err("the engine has no pipes".into());
+    };
+    // Reap it when it ends, so no finished engine lingers.
+    std::thread::Builder::new()
+        .name("web-engine-wait".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map_err(|e| format!("the engine could not be watched: {e}"))?;
+    Ok(Connection::over(from, to))
 }
 
 /// The process's entry: stdin and stdout, exit code.
@@ -127,6 +169,20 @@ mod tests {
             Some("gone")
         );
         assert_eq!(fallback_for(&FromEngine::Ready("x".into())), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launched_engine_that_ends_is_reported() {
+        // The status a build without the engine exits with.
+        let c = launch_program(Path::new("/bin/sh"), ["-c", "exit 2"]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while c.failed().is_none() {
+            assert!(Instant::now() < deadline, "no failure reported");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(c.failed().as_deref(), Some("the engine stopped"));
+        assert!(launch_program(Path::new("/nonexistent/ircord"), ["--web-engine"]).is_err());
     }
 
     #[test]

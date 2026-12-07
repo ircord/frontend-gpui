@@ -5636,6 +5636,7 @@ dependencies = [
  "anyhow",
  "cookie_store",
  "html5ever 0.40.1",
+ "ircord-platform",
  "ircord-web-bindgen",
  "log",
  "reqwest 0.13.5",
