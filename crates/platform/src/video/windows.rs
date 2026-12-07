@@ -31,6 +31,7 @@ struct Shared {
     failed: bool,
     ended: bool,
     seeks: u64,
+    asked: u64,
 }
 
 struct Target {
@@ -155,6 +156,7 @@ fn open_inner(url: &str, width: u32, height: u32) -> Result<WinVideo> {
         failed: false,
         ended: false,
         seeks: 0,
+        asked: 0,
     }));
     let slot = shared.clone();
     player.VideoFrameAvailable(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
@@ -193,7 +195,11 @@ fn open_inner(url: &str, width: u32, height: u32) -> Result<WinVideo> {
         .PlaybackSession()?
         .SeekCompleted(
             &TypedEventHandler::<MediaPlaybackSession, IInspectable>::new(move |_, _| {
-                slot.lock().unwrap().seeks += 1;
+                // One per seek asked for; one that replaced another may
+                // finish without a word for the first, which the element
+                // notices from the position.
+                let mut shared = slot.lock().unwrap();
+                shared.seeks = (shared.seeks + 1).min(shared.asked);
                 Ok(())
             }),
         )?;
@@ -221,7 +227,11 @@ impl Video for WinVideo {
         let _ = self.player.Pause();
     }
     fn seek(&self, to: Duration) {
-        self.shared.lock().unwrap().ended = false;
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.ended = false;
+            shared.asked += 1;
+        }
         if let Ok(session) = self.player.PlaybackSession() {
             let _ = session.SetPosition(span(to));
         }
@@ -280,6 +290,9 @@ impl Video for WinVideo {
     }
     fn seeks_done(&self) -> Option<u64> {
         Some(self.shared.lock().unwrap().seeks)
+    }
+    fn seeks_asked(&self) -> Option<u64> {
+        Some(self.shared.lock().unwrap().asked)
     }
     fn set_rate(&self, rate: f64) -> bool {
         rate.is_finite()

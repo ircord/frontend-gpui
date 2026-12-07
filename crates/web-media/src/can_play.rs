@@ -2,6 +2,11 @@
 //! player behind `ircord_platform::video` decodes, MP4 with H.264 and AAC.
 //! Anything else is "": a format one system could play and another could
 //! not would make the page pick something that fails there.
+//!
+//! On Linux that holds only where GStreamer has the parts the helper needs
+//! (`ircord_platform::video::probe()` is `Ready`; the libav plugins are the
+//! H.264 and AAC decoders). The engine gives a page a `<video>` only then;
+//! elsewhere the link stays today's card.
 
 /// The three answers `canPlayType` gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -51,8 +51,23 @@ pub trait Video {
         None
     }
     /// How many seeks have finished since the video opened; `None` where the
-    /// backend does not say.
+    /// backend does not say. A seek is finished once this reaches what
+    /// [`Video::seeks_asked`] said right after asking for it (a seek asked
+    /// for while another runs replaces it, so both finish together).
     fn seeks_done(&self) -> Option<u64> {
+        None
+    }
+    /// How many seeks have been asked for since the video opened, the last
+    /// one included; `None` where the backend does not count them.
+    fn seeks_asked(&self) -> Option<u64> {
+        None
+    }
+    /// Where the server sent the request instead: the address of an HTTP
+    /// redirect the player did not follow, because the request carries the
+    /// page's cookies, which are chosen for each address. Once this is set
+    /// the video has stopped; the caller opens the new address with the
+    /// headers for it.
+    fn redirect(&self) -> Option<String> {
         None
     }
     /// Play at `rate` times normal speed, keeping the pitch. False where the
@@ -232,9 +247,11 @@ pub fn open(url: &str, width: u32, height: u32) -> Result<Box<dyn Video>, String
 
 /// [`open`], sending `headers` with every request for the video.
 ///
-/// Linux sends all three. Windows and macOS do not send them yet: their
-/// players make their requests under their own names, and a request that
-/// needs the page's cookies is refused there rather than sent without them.
+/// Only Linux sends them. With a cookie it does not follow redirects
+/// either: it reports them through [`Video::redirect`], so that the cookies
+/// for the new address can be chosen. Windows and macOS cannot send them
+/// yet (their players make their requests under their own names), so a
+/// request with any header is refused there rather than sent without it.
 pub fn open_with(
     url: &str,
     headers: &Headers,
@@ -243,8 +260,8 @@ pub fn open_with(
 ) -> Result<Box<dyn Video>, String> {
     headers.check()?;
     #[cfg(not(target_os = "linux"))]
-    if headers.cookie.is_some() {
-        return Err("this system's player cannot send the page's cookies".into());
+    if !headers.is_empty() {
+        return Err("this system's player cannot send the page's headers".into());
     }
     #[cfg(windows)]
     return windows::open(url, width, height).map(|v| Box::new(v) as Box<dyn Video>);

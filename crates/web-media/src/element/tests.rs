@@ -9,7 +9,11 @@ struct Inner {
     duration: Option<Duration>,
     natural: Option<(u32, u32)>,
     buffered: Option<(Duration, Duration)>,
+    /// Finished seeks; `None` for a player that does not count them.
     seeks: Option<u64>,
+    /// Seeks asked for, counted where `seeks` is.
+    asked: u64,
+    redirect: Option<String>,
     rates: bool,
     calls: Vec<String>,
 }
@@ -26,11 +30,9 @@ impl Video for Fake {
         self.0.lock().unwrap().calls.push("pause".into());
     }
     fn seek(&self, to: Duration) {
-        self.0
-            .lock()
-            .unwrap()
-            .calls
-            .push(format!("seek {}", to.as_millis()));
+        let mut inner = self.0.lock().unwrap();
+        inner.asked += 1;
+        inner.calls.push(format!("seek {}", to.as_millis()));
     }
     fn set_volume(&self, volume: f32) {
         self.0
@@ -63,6 +65,13 @@ impl Video for Fake {
     fn seeks_done(&self) -> Option<u64> {
         self.0.lock().unwrap().seeks
     }
+    fn seeks_asked(&self) -> Option<u64> {
+        let inner = self.0.lock().unwrap();
+        inner.seeks.map(|_| inner.asked)
+    }
+    fn redirect(&self) -> Option<String> {
+        self.0.lock().unwrap().redirect.clone()
+    }
     fn set_rate(&self, rate: f64) -> bool {
         let mut inner = self.0.lock().unwrap();
         inner.calls.push(format!("rate {rate}"));
@@ -93,6 +102,14 @@ impl Opener for FakeOpener {
         if self.fails {
             return Err("no".into());
         }
+        // A new player: no redirect yet, and its own count of seeks.
+        let mut inner = self.player.lock().unwrap();
+        inner.redirect = None;
+        inner.asked = 0;
+        if inner.seeks.is_some() {
+            inner.seeks = Some(0);
+        }
+        drop(inner);
         Ok(Box::new(Fake(self.player.clone())))
     }
 }
@@ -128,6 +145,8 @@ fn test_with(fails: bool, seeks: Option<u64>) -> Test {
         natural: None,
         buffered: None,
         seeks,
+        asked: 0,
+        redirect: None,
         rates: true,
         calls: Vec::new(),
     }));
@@ -396,6 +415,84 @@ fn a_seek_the_player_never_settles_ends_after_a_while() {
     assert_eq!(t.tick(0), ["seeking"]);
     assert!(t.tick(14_000).is_empty());
     assert_eq!(t.tick(1_000), ["timeupdate", "seeked"]);
+    // The page's seeked handler reads the target, not where the player
+    // was left.
+    assert_eq!(t.element.current_time(), 10.0);
+    t.tick(100);
+    assert_eq!(t.element.current_time(), 10.0);
+    // Once the player gets there, its position counts again.
+    t.set(|p| p.position = Duration::from_millis(10_100));
+    t.tick(100);
+    assert_eq!(t.element.current_time(), 10.1);
+}
+
+#[test]
+fn a_second_seek_is_not_finished_by_the_first() {
+    let mut t = test();
+    t.ready();
+    t.element.set_current_time(10.0);
+    assert_eq!(t.tick(0), ["seeking"]);
+    t.element.set_current_time(20.0);
+    assert_eq!(t.tick(0), ["seeking"]);
+    // The first seek finishes; the second has not.
+    t.set(|p| {
+        p.seeks = Some(1);
+        p.position = Duration::from_secs(10);
+    });
+    let tasks = t.tick(100);
+    assert!(
+        tasks.is_empty(),
+        "the second seek finished early: {tasks:?}"
+    );
+    assert!(t.element.seeking());
+    assert_eq!(t.element.current_time(), 20.0);
+    t.set(|p| {
+        p.seeks = Some(2);
+        p.position = Duration::from_secs(20);
+    });
+    assert_eq!(t.tick(100), ["timeupdate", "seeked"]);
+    assert_eq!(t.element.current_time(), 20.0);
+}
+
+#[test]
+fn a_counted_seek_whose_count_never_comes_settles_by_the_position() {
+    let mut t = test();
+    t.ready();
+    t.element.set_current_time(10.0);
+    assert_eq!(t.tick(0), ["seeking"]);
+    t.set(|p| p.position = Duration::from_secs(10));
+    assert!(t.tick(500).is_empty());
+    assert_eq!(t.tick(600), ["timeupdate", "seeked"]);
+}
+
+#[test]
+fn a_missed_count_while_playing_settles_as_the_player_goes_on() {
+    let mut t = test();
+    t.playing();
+    t.element.set_current_time(10.0);
+    assert_eq!(t.tick(0), ["seeking"]);
+    t.set(|p| p.position = Duration::from_millis(10_500));
+    assert!(t.tick(500).is_empty());
+    t.set(|p| p.position = Duration::from_millis(11_100));
+    assert_eq!(t.tick(600), ["timeupdate", "seeked"]);
+    assert_eq!(t.element.current_time(), 11.1);
+}
+
+#[test]
+fn a_huge_seek_on_an_endless_video_does_not_panic() {
+    let mut t = test();
+    t.element.set_src(Some(SRC));
+    // Settled with no length: endless.
+    t.set(|p| p.state = State::Paused);
+    t.tick(0);
+    assert!(t.element.duration().is_infinite());
+    t.calls();
+    t.element.set_current_time(1e300);
+    // As far as the player's milliseconds go.
+    let calls = t.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].starts_with("seek 18446744073709"), "{calls:?}");
+    assert!(t.element.current_time() >= 1.8e16);
 }
 
 #[test]
@@ -660,6 +757,172 @@ fn autoplay_plays_once_there_is_enough() {
     );
     assert!(!t.element.paused());
     assert!(t.calls().contains(&"play".to_string()));
+}
+
+#[test]
+fn autoplaying_keeps_the_autoplay_attribute_and_the_next_load_autoplays_too() {
+    let mut t = test();
+    t.element.set_autoplay(true);
+    t.element.set_src(Some(SRC));
+    t.set(|p| {
+        p.state = State::Paused;
+        p.duration = Some(Duration::from_secs(60));
+    });
+    t.tick(0);
+    assert!(!t.element.paused());
+    assert!(t.element.autoplay());
+    t.element.set_src(Some("https://media.example/next"));
+    assert!(t.element.paused());
+    t.tick(0);
+    assert!(!t.element.paused(), "the next video did not autoplay");
+}
+
+#[test]
+fn pause_before_the_data_cancels_autoplay() {
+    let mut t = test();
+    t.element.set_autoplay(true);
+    t.element.set_src(Some(SRC));
+    t.element.pause();
+    t.set(|p| {
+        p.state = State::Paused;
+        p.duration = Some(Duration::from_secs(60));
+    });
+    t.tick(0);
+    assert!(t.element.paused(), "autoplay ran after pause()");
+}
+
+#[test]
+fn the_metadata_waits_for_the_picture_size() {
+    let mut t = test();
+    t.element.set_src(Some(SRC));
+    t.set(|p| p.duration = Some(Duration::from_secs(60)));
+    // A length but no size yet, still loading.
+    assert_eq!(t.tick(0), ["loadstart"]);
+    assert_eq!(t.element.ready_state(), ReadyState::HaveNothing);
+    t.set(|p| p.natural = Some((640, 360)));
+    assert_eq!(t.tick(0), ["durationchange", "loadedmetadata", "resize"]);
+    assert_eq!(t.element.video_width(), 640);
+}
+
+#[test]
+fn fetching_again_after_a_seek_past_what_was_held_is_loading() {
+    let mut t = test();
+    t.ready();
+    t.set(|p| p.buffered = Some((Duration::ZERO, Duration::from_secs(60))));
+    assert_eq!(t.tick(0), ["progress", "suspend"]);
+    assert_eq!(t.element.network_state(), NetworkState::Idle);
+    assert!(t.tick(400).is_empty());
+    // The player fetches again from 30 s.
+    t.set(|p| p.buffered = Some((Duration::from_secs(30), Duration::from_secs(31))));
+    assert_eq!(t.tick(400), ["progress"]);
+    assert_eq!(t.element.network_state(), NetworkState::Loading);
+    t.set(|p| p.buffered = Some((Duration::from_secs(30), Duration::from_secs(40))));
+    assert_eq!(t.tick(400), ["progress"]);
+}
+
+#[test]
+fn a_failure_while_seeking_ends_the_seek() {
+    let mut t = test();
+    t.ready();
+    t.element.set_current_time(30.0);
+    assert_eq!(t.tick(0), ["seeking"]);
+    t.set(|p| p.state = State::Failed);
+    assert_eq!(t.tick(100), ["error"]);
+    assert!(!t.element.seeking());
+}
+
+#[test]
+fn a_redirect_is_followed_with_the_headers_for_the_new_address() {
+    let mut t = test();
+    t.element
+        .set_src(Some("https://first.example/videoplayback?itag=18"));
+    t.tick(0);
+    t.set(|p| p.redirect = Some("https://media.example/videoplayback?itag=18&r=1".into()));
+    assert!(t.tick(100).is_empty());
+    {
+        let opened = t.opened.lock().unwrap();
+        assert_eq!(opened.len(), 2);
+        // No cookie for the first host, the second's own for the second.
+        assert_eq!(opened[0].1.cookie, None);
+        assert_eq!(
+            opened[1].0,
+            "https://media.example/videoplayback?itag=18&r=1"
+        );
+        assert_eq!(opened[1].1.cookie.as_deref(), Some("k=v"));
+    }
+    // currentSrc stays the address the page gave.
+    assert_eq!(
+        t.element.current_src(),
+        "https://first.example/videoplayback?itag=18"
+    );
+    t.set(|p| {
+        p.state = State::Paused;
+        p.duration = Some(Duration::from_secs(60));
+    });
+    assert_eq!(
+        t.tick(0),
+        [
+            "durationchange",
+            "loadedmetadata",
+            "loadeddata",
+            "canplay",
+            "canplaythrough"
+        ]
+    );
+}
+
+#[test]
+fn a_cookie_leaves_with_a_redirect_only_to_where_the_jar_gives_it() {
+    // From the cookie's host to another: the other host's (none).
+    let mut t = test();
+    t.element.set_src(Some(SRC));
+    t.set(|p| p.redirect = Some("//elsewhere.example/v".into()));
+    t.tick(0);
+    let opened = t.opened.lock().unwrap();
+    assert_eq!(opened[1].0, "https://elsewhere.example/v");
+    assert_eq!(opened[1].1.cookie, None);
+}
+
+#[test]
+fn a_redirect_down_to_http_or_without_end_fails() {
+    let mut t = test();
+    t.element.set_src(Some(SRC));
+    t.set(|p| p.redirect = Some("http://media.example/v".into()));
+    assert_eq!(t.tick(0), ["loadstart", "error"]);
+    assert_eq!(
+        t.element.error().unwrap().code,
+        MediaErrorCode::SrcNotSupported
+    );
+    assert_eq!(t.opened.lock().unwrap().len(), 1);
+
+    let mut t = test();
+    t.element.set_src(Some(SRC));
+    t.tick(0);
+    for _ in 0..REDIRECTS {
+        t.set(|p| p.redirect = Some("/again".into()));
+        assert!(t.tick(0).is_empty());
+    }
+    t.set(|p| p.redirect = Some("/again".into()));
+    assert_eq!(t.tick(0), ["error"]);
+    assert_eq!(t.opened.lock().unwrap().len(), 1 + REDIRECTS as usize);
+}
+
+#[test]
+fn a_redirect_while_playing_picks_up_where_the_page_is() {
+    let mut t = test();
+    t.playing();
+    t.set(|p| p.position = Duration::from_secs(12));
+    t.tick(300);
+    t.set(|p| {
+        p.redirect = Some("https://media.example/r2".into());
+        p.state = State::Loading;
+        p.position = Duration::ZERO;
+    });
+    assert!(t.tick(100).is_empty());
+    assert_eq!(t.calls(), ["volume 1", "mute false", "seek 12000", "play"]);
+    // The page's time holds while the new player gets there.
+    assert_eq!(t.element.current_time(), 12.0);
+    assert!(!t.element.paused());
 }
 
 #[test]

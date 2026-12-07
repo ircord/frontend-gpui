@@ -20,6 +20,9 @@ struct Shared {
     natural: Option<(u32, u32)>,
     buffered: Option<(Duration, Duration)>,
     seeks: u64,
+    /// The `seek` lines written, which the helper counts the same way.
+    asked: u64,
+    redirect: Option<String>,
 }
 
 pub struct HelperVideo {
@@ -149,6 +152,8 @@ pub(crate) fn spawn(args: &[&str]) -> Result<HelperVideo, String> {
         natural: None,
         buffered: None,
         seeks: 0,
+        asked: 0,
+        redirect: None,
     }));
     let slot = shared.clone();
     std::thread::Builder::new()
@@ -232,6 +237,22 @@ pub(crate) fn spawn(args: &[&str]) -> Result<HelperVideo, String> {
                         }
                         slot.lock().unwrap().seeks = u64::from_le_bytes(body);
                     }
+                    b'R' => {
+                        let mut head = [0u8; 4];
+                        if stdout.read_exact(&mut head).is_err() {
+                            break;
+                        }
+                        let length = u32::from_le_bytes(head) as usize;
+                        if length > 16 * 1024 {
+                            break;
+                        }
+                        let mut url = vec![0u8; length];
+                        if stdout.read_exact(&mut url).is_err() {
+                            break;
+                        }
+                        slot.lock().unwrap().redirect =
+                            Some(String::from_utf8_lossy(&url).into_owned());
+                    }
                     _ => break,
                 }
             }
@@ -280,7 +301,11 @@ impl Video for HelperVideo {
         self.send("pause")
     }
     fn seek(&self, to: Duration) {
-        self.send(&format!("seek {}", to.as_millis()))
+        // Counted before it is sent: the helper's count of finished seeks
+        // can then never pass this one.
+        self.shared.lock().unwrap().asked += 1;
+        let ms = u64::try_from(to.as_millis()).unwrap_or(u64::MAX);
+        self.send(&format!("seek {ms}"))
     }
     fn set_volume(&self, volume: f32) {
         self.send(&format!("volume {}", volume.clamp(0.0, 1.0)))
@@ -309,6 +334,12 @@ impl Video for HelperVideo {
     }
     fn seeks_done(&self) -> Option<u64> {
         Some(self.shared.lock().unwrap().seeks)
+    }
+    fn seeks_asked(&self) -> Option<u64> {
+        Some(self.shared.lock().unwrap().asked)
+    }
+    fn redirect(&self) -> Option<String> {
+        self.shared.lock().unwrap().redirect.clone()
     }
     fn set_rate(&self, rate: f64) -> bool {
         if !(rate.is_finite() && rate > 0.0) {

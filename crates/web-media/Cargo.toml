@@ -8,4 +8,4 @@ publish.workspace = true
 [dependencies]
 ircord-platform = { path = "../platform" }
 log = "0.4"
-url = "2"
+url.workspace = true

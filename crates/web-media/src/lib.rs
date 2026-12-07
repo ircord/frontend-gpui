@@ -11,7 +11,11 @@
 //!   `play()` promises to settle, as a browser would queue them.
 //! - The request for the video is made by the player, with the headers the
 //!   page's engine gives it through [`Requests`]: its own name, the page as
-//!   referrer and its cookies for the address.
+//!   referrer and its cookies for the address. A redirect is followed here,
+//!   with the headers for the new address, so a cookie never goes to an
+//!   address it was not chosen for. Only the Linux player sends headers; on
+//!   Windows and macOS a request with any is refused, and the page falls
+//!   back as for a source it cannot play.
 //! - [`compose`] puts the video picture under the page picture, which shows
 //!   it through the transparent hole the page's painter leaves in the
 //!   `<video>` element's content box.

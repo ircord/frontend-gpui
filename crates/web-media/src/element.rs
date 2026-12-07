@@ -19,9 +19,17 @@ const STALL: Duration = Duration::from_millis(500);
 /// Where the player does not count finished seeks: how long after a seek
 /// the position must have settled near the target.
 const SEEK_SETTLE: Duration = Duration::from_millis(200);
-/// Where the player does not count finished seeks: when a seek is taken
-/// as finished anyway.
+/// Where the player counts finished seeks but missed one: how long the
+/// position must have settled near the target before the seek is taken as
+/// finished.
+const SEEK_SETTLE_COUNTED: Duration = Duration::from_secs(1);
+/// When a seek is taken as finished anyway; also how long `currentTime`
+/// keeps a finished seek's target while the player has not got there.
 const SEEK_GIVE_UP: Duration = Duration::from_secs(15);
+/// The player's unit is the millisecond in 64 bits: nothing lies further.
+const FARTHEST: f64 = u64::MAX as f64 / 1000.0;
+/// Redirects followed for one source, as browsers allow.
+const REDIRECTS: u32 = 20;
 /// The rates browsers accept besides 0 (Chrome's bounds).
 const RATES: std::ops::RangeInclusive<f64> = 0.0625..=16.0;
 
@@ -53,7 +61,10 @@ impl Opener for System {
 
 /// What the page's engine sends with a request for `url` made by this
 /// element: its own User-Agent, the referrer its policy gives, and the
-/// cookies its jar holds for the address.
+/// cookies its jar holds for the address. Asked again for each address a
+/// redirect leads to. Only the Linux player sends them; elsewhere a
+/// request with any of them is refused (`ircord_platform::video::open_with`)
+/// and the page falls back as for a source it cannot play.
 pub trait Requests {
     fn media_headers(&self, url: &Url) -> Headers;
 }
@@ -184,8 +195,9 @@ pub enum Task {
 
 struct Seek {
     target: f64,
-    /// The player's count of finished seeks when this one was asked for.
-    baseline: Option<u64>,
+    /// The player's count of seeks asked for right after this one: it is
+    /// finished once the count of finished ones gets there.
+    ticket: Option<u64>,
     /// When the first tick saw it.
     seen: Option<Instant>,
 }
@@ -197,11 +209,19 @@ pub struct MediaElement {
     picture_box: (u32, u32),
     src: Option<String>,
     current_src: String,
+    /// The address the player fetches: `current_src`, or where redirects
+    /// led from it.
+    fetching: Option<Url>,
+    redirects: u32,
     video: Option<Box<dyn Video>>,
     network: NetworkState,
     ready: ReadyState,
     paused: bool,
     seek: Option<Seek>,
+    /// `currentTime` kept while the player has not reached it (a finished
+    /// seek's target, the place a redirected player starts again from),
+    /// and when the first tick saw it.
+    hold: Option<(f64, Option<Instant>)>,
     /// The default playback start position: `currentTime` set before the
     /// length was known.
     start_at: f64,
@@ -213,6 +233,9 @@ pub struct MediaElement {
     default_rate: f64,
     looping: bool,
     autoplay: bool,
+    /// The standard's "can autoplay" flag: set by a load, cleared by
+    /// `play()`, `pause()` and autoplaying.
+    can_autoplay: bool,
     error: Option<MediaError>,
     natural: (u32, u32),
     buffered: Option<(f64, f64)>,
@@ -240,11 +263,14 @@ impl MediaElement {
             picture_box,
             src: None,
             current_src: String::new(),
+            fetching: None,
+            redirects: 0,
             video: None,
             network: NetworkState::Empty,
             ready: ReadyState::HaveNothing,
             paused: true,
             seek: None,
+            hold: None,
             start_at: 0.0,
             time: 0.0,
             duration: f64::NAN,
@@ -254,6 +280,7 @@ impl MediaElement {
             default_rate: 1.0,
             looping: false,
             autoplay: false,
+            can_autoplay: true,
             error: None,
             natural: (0, 0),
             buffered: None,
@@ -422,6 +449,7 @@ impl MediaElement {
                 self.reject_pending(Rejection::Abort);
             }
             self.seek = None;
+            self.hold = None;
             if self.time != 0.0 {
                 self.time = 0.0;
                 self.fire(Event::TimeUpdate);
@@ -432,6 +460,7 @@ impl MediaElement {
             }
         }
         self.rate = self.default_rate;
+        self.can_autoplay = true;
         self.error = None;
         self.start_at = 0.0;
         self.natural = (0, 0);
@@ -457,6 +486,7 @@ impl MediaElement {
             return;
         }
         self.pending.push(promise);
+        self.can_autoplay = false;
         if self.network == NetworkState::Empty {
             self.select_resource();
             if self.error.is_some() {
@@ -485,6 +515,7 @@ impl MediaElement {
         if self.network == NetworkState::Empty {
             self.select_resource();
         }
+        self.can_autoplay = false;
         if !self.paused {
             self.paused = true;
             self.fire(Event::TimeUpdate);
@@ -588,13 +619,20 @@ impl MediaElement {
         let (duration, position) = (video.duration(), video.position());
         let (natural, buffered, seeks) =
             (video.natural_size(), video.buffered(), video.seeks_done());
+        if let Some(location) = video.redirect() {
+            return self.follow(&location);
+        }
         if state == State::Failed {
-            return self.failed();
+            return self.failed("the system's player stopped");
         }
         let settled = matches!(state, State::Paused | State::Playing | State::Ended);
 
-        // The length, and with it the metadata.
-        if self.ready == ReadyState::HaveNothing && (duration.is_some() || settled) {
+        // The length and the picture size, and with them the metadata
+        // (which a page reads `videoWidth` in). A player that never names a
+        // size has its metadata once it has settled.
+        if self.ready == ReadyState::HaveNothing
+            && ((duration.is_some() && natural.is_some()) || settled)
+        {
             self.duration = duration.map_or(f64::INFINITY, |d| d.as_secs_f64());
             self.fire(Event::DurationChange);
             self.ready = ReadyState::HaveMetadata;
@@ -630,27 +668,31 @@ impl MediaElement {
         // A seek finishes.
         if let Some(seek) = &mut self.seek {
             let seen = *seek.seen.get_or_insert(now);
-            let done = match (seek.baseline, seeks) {
-                (Some(before), Some(now_done)) => now_done > before,
-                _ => {
-                    let near = (position.as_secs_f64() - seek.target).abs() < 0.5;
-                    let waited = now.duration_since(seen);
-                    (settled && near && waited >= SEEK_SETTLE) || waited >= SEEK_GIVE_UP
+            let waited = now.duration_since(seen);
+            let near = reached(
+                position.as_secs_f64(),
+                seek.target,
+                moved(state, waited, self.rate),
+            );
+            let done = match (seek.ticket, seeks) {
+                (Some(ticket), Some(done)) => {
+                    done >= ticket || (settled && near && waited >= SEEK_SETTLE_COUNTED)
                 }
-            };
+                _ => settled && near && waited >= SEEK_SETTLE,
+            } || waited >= SEEK_GIVE_UP;
             if done {
-                // The target, unless the player is already near it: a
-                // player that counts a seek done a moment early still
-                // reports where it was.
+                // The target, unless the player is already near it; the
+                // page keeps hearing the target until the player gets
+                // there (or never does, as when the seek was given up).
                 let at = position.as_secs_f64();
-                let target = seek.target;
+                let target = seek.target.min(self.duration);
                 self.seek = None;
-                let time = if (at - target).abs() < 0.5 {
-                    at
+                if near {
+                    self.time = at.min(self.duration);
                 } else {
-                    target
-                };
-                self.time = time.min(self.duration);
+                    self.time = target;
+                    self.hold = Some((target, Some(now)));
+                }
                 self.fire(Event::TimeUpdate);
                 self.fire(Event::Seeked);
                 self.last_time_update = Some(now);
@@ -658,7 +700,19 @@ impl MediaElement {
         }
         let seeking = self.seek.is_some();
         if !seeking {
-            self.time = position.as_secs_f64().min(self.duration);
+            let at = position.as_secs_f64().min(self.duration);
+            self.time = match &mut self.hold {
+                Some((kept, since)) => {
+                    let held = now.duration_since(*since.get_or_insert(now));
+                    if reached(at, *kept, moved(state, held, self.rate)) || held >= SEEK_GIVE_UP {
+                        self.hold = None;
+                        at
+                    } else {
+                        *kept
+                    }
+                }
+                None => at,
+            };
         }
 
         // Enough to play, at first or again after a stall.
@@ -675,8 +729,8 @@ impl MediaElement {
                 self.notify_playing();
             }
             self.fire(Event::CanPlayThrough);
-            if self.paused && self.autoplay {
-                self.autoplay = false;
+            if self.paused && self.autoplay && self.can_autoplay {
+                self.can_autoplay = false;
                 self.paused = false;
                 self.fire(Event::Play);
                 self.notify_playing();
@@ -695,7 +749,16 @@ impl MediaElement {
             self.loading_since = None;
         }
 
-        // Fetching.
+        // Fetching. A stretch that ends before the last one did is a new
+        // one, from a seek past what was held: fetching again.
+        if let Some((_, to)) = self.buffered
+            && to + 0.001 < self.progressed_to
+        {
+            self.progressed_to = 0.0;
+            if self.network == NetworkState::Idle {
+                self.network = NetworkState::Loading;
+            }
+        }
         if self.network == NetworkState::Loading
             && let Some((_, to)) = self.buffered
         {
@@ -710,6 +773,7 @@ impl MediaElement {
             }
             if self.duration.is_finite() && to + 0.05 >= self.duration {
                 self.network = NetworkState::Idle;
+                self.progressed_to = self.progressed_to.max(to);
                 self.fire(Event::Suspend);
             }
         }
@@ -795,9 +859,18 @@ impl MediaElement {
             _ => return self.source_failed("only http and https addresses play"),
         };
         self.current_src = url.to_string();
+        self.redirects = 0;
+        self.open(url);
+    }
+
+    /// Have the player fetch `url`, with the headers the page's engine
+    /// gives for it.
+    fn open(&mut self, url: Url) {
         let headers = self.requests.media_headers(&url);
         let (width, height) = self.picture_box;
-        match self.opener.open(url.as_str(), &headers, width, height) {
+        let opened = self.opener.open(url.as_str(), &headers, width, height);
+        self.fetching = Some(url);
+        match opened {
             Ok(video) => {
                 video.set_volume(self.volume as f32);
                 video.set_muted(self.muted);
@@ -807,7 +880,50 @@ impl MediaElement {
                 }
                 self.video = Some(video);
             }
-            Err(why) => self.source_failed(&why),
+            Err(why) => self.failed(&why),
+        }
+    }
+
+    /// The server sent the request on to `location`, which the player did
+    /// not follow because the cookies were chosen for the first address.
+    /// Follow it as a browser does: the headers for the new address, http
+    /// and https only, never from https down to http, and not for ever.
+    /// After the metadata, the new player picks up where the page is.
+    fn follow(&mut self, location: &str) {
+        self.video = None;
+        self.redirects += 1;
+        let from = self.fetching.clone();
+        let to = match from.as_ref().map(|from| (from, from.join(location))) {
+            Some((from, Ok(to)))
+                if matches!(to.scheme(), "http" | "https")
+                    && !(from.scheme() == "https" && to.scheme() == "http") =>
+            {
+                to
+            }
+            _ => return self.failed("a redirect to an address that does not play"),
+        };
+        if self.redirects > REDIRECTS {
+            return self.failed("too many redirects");
+        }
+        log::info!("video redirected");
+        self.open(to);
+        if self.ready == ReadyState::HaveNothing {
+            return;
+        }
+        let Some(video) = &self.video else { return };
+        let at = self.seek.as_ref().map_or(self.time, |seek| seek.target);
+        if at > 0.0 {
+            video.seek(Duration::try_from_secs_f64(at).unwrap_or(Duration::MAX));
+            match &mut self.seek {
+                Some(seek) => {
+                    seek.ticket = video.seeks_asked();
+                    seek.seen = None;
+                }
+                None => self.hold = Some((at, None)),
+            }
+        }
+        if !self.paused && self.rate != 0.0 {
+            video.play();
         }
     }
 
@@ -827,15 +943,17 @@ impl MediaElement {
     /// The player failed: before the metadata the source is unusable;
     /// after it, fetching failed (the system players do not tell a broken
     /// network from a broken file).
-    fn failed(&mut self) {
+    fn failed(&mut self, why: &str) {
         if self.ready == ReadyState::HaveNothing {
-            return self.source_failed("the system's player could not open the video");
+            return self.source_failed(why);
         }
-        log::info!("video failed while playing");
+        log::info!("video failed while playing: {why}");
         self.video = None;
+        self.seek = None;
+        self.hold = None;
         self.error = Some(MediaError {
             code: MediaErrorCode::Network,
-            message: "the system's player stopped".into(),
+            message: why.to_string(),
         });
         self.network = NetworkState::Idle;
         self.fire(Event::Error);
@@ -846,23 +964,39 @@ impl MediaElement {
             return;
         }
         let end = if self.duration.is_finite() {
-            self.duration
+            self.duration.min(FARTHEST)
         } else {
-            f64::MAX
+            FARTHEST
         };
         let to = to.clamp(0.0, end);
         self.ended = false;
         self.time = to;
+        self.hold = None;
         self.fire(Event::Seeking);
-        let baseline = self.video.as_ref().and_then(|v| v.seeks_done());
-        if let Some(video) = &self.video {
-            video.seek(Duration::from_secs_f64(to));
-        }
+        let ticket = self.video.as_ref().and_then(|video| {
+            video.seek(Duration::try_from_secs_f64(to).unwrap_or(Duration::MAX));
+            video.seeks_asked()
+        });
         self.seek = Some(Seek {
             target: to,
-            baseline,
+            ticket,
             seen: None,
         });
+    }
+}
+
+/// Whether a player at `at` has got to `target`: near it, or gone on from
+/// it by no more than it can have `moved` since.
+fn reached(at: f64, target: f64, moved: f64) -> bool {
+    at > target - 0.5 && at < target + 0.5 + moved
+}
+
+/// How far a player in `state` can have played in `time` at `rate`.
+fn moved(state: State, time: Duration, rate: f64) -> f64 {
+    if state == State::Playing {
+        time.as_secs_f64() * rate.max(0.0)
+    } else {
+        0.0
     }
 }
 

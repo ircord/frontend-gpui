@@ -5,7 +5,11 @@
 //! the headers to send read from the first lines of stdin, so that neither
 //! shows on the command line: `url <url>`, then any of `user-agent <value>`,
 //! `referer <value>` and `cookie <value>`, then an empty line. Every request
-//! for the video carries them.
+//! for the video carries them: when the element GStreamer would fetch the
+//! address with cannot take one, the helper exits 1 before fetching. With a
+//! cookie it does not follow redirects, which would take the cookie to
+//! another address: it reports the new address (`R`) and stops, and the app
+//! asks again with the cookies for that one.
 //!
 //! `playbin` fetches, decodes and plays the sound. Its pictures are
 //! converted to BGRA, scaled down into the box asked for and written out.
@@ -20,10 +24,14 @@
 //!   `B` u64 from ms, u64 to ms                         the stretch held, with
 //!       each `S` once known
 //!   `K` u64 count                                      seeks finished so far,
-//!       after each one finishes
+//!       counting the `seek` lines read; a seek that replaced earlier ones
+//!       finishes them too
+//!   `R` u32 length, that many bytes                    the `Location` of a
+//!       redirect not followed (as sent: it may be relative); state 4 follows
 //! In (text lines): `play`, `pause`, `seek <ms>`, `volume <0..1>`,
 //! `mute <0|1>`, `rate <speed>` (above 0; the pitch is kept where GStreamer
-//! has `scaletempo`). End of input ends the program.
+//! has `scaletempo`, which is why a rate change is a seek to the same place:
+//! `scaletempo` takes no instant rate change). End of input ends the program.
 //!
 //! `ircord-video --camera <width> <height>` turns on the first camera
 //! (`v4l2src` on the lowest `/dev/videoN` that opens as one) and writes its pictures the same way, with the same `S`
@@ -49,7 +57,7 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -187,9 +195,14 @@ mod linux {
     }
 
     /// Give `source`, the element playbin made to fetch the video, the
-    /// request's headers. False when it has nowhere to put one: a request
-    /// is never sent without the headers it asked for.
+    /// request's headers. False when it has nowhere to put one; [`play`]
+    /// checks that before it starts, so that a request is never sent
+    /// without the headers it asked for.
     fn set_headers(source: &gst::Element, request: &Request) -> bool {
+        // No browser asks for internet radio metadata (`Icy-MetaData: 1`).
+        if source.find_property("iradio-mode").is_some() {
+            source.set_property("iradio-mode", false);
+        }
         if let Some(agent) = &request.user_agent {
             if source.find_property("user-agent").is_none() {
                 return false;
@@ -204,6 +217,12 @@ mod linux {
                 return false;
             }
             source.set_property("cookies", gst::glib::StrV::from(vec![cookie.as_str()]));
+            // The cookie was chosen for this address: a redirect is reported
+            // (see `redirect_to`), not followed with it.
+            if source.find_property("automatic-redirect").is_none() {
+                return false;
+            }
+            source.set_property("automatic-redirect", false);
         }
         let mut extra = gst::Structure::new_empty("extra-headers");
         if let Some(referer) = &request.referer {
@@ -380,16 +399,14 @@ mod linux {
         let bus = pipeline.bus().ok_or("no bus")?;
         let mut failed = None;
         while !gone.load(Ordering::Relaxed) && failed.is_none() {
-            while let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
-                match message.view() {
-                    gst::MessageView::Error(e) => {
-                        eprintln!("ircord-video: {}", e.error());
-                        failed = Some(camera_failure(&e.error()));
-                    }
-                    gst::MessageView::Eos(_) => failed = Some(4),
-                    _ => {}
+            round(&bus, |message| match message.view() {
+                gst::MessageView::Error(e) => {
+                    eprintln!("ircord-video: {}", e.error());
+                    failed = Some(camera_failure(&e.error()));
                 }
-            }
+                gst::MessageView::Eos(_) => failed = Some(4),
+                _ => {}
+            });
             if failed.is_none() && started.is_err() {
                 failed = Some(4);
             }
@@ -403,7 +420,99 @@ mod linux {
         Ok(())
     }
 
+    /// Handle the bus's messages for one round of status, at most 100 ms
+    /// however busy it is: while playing it is never quiet for long, and
+    /// status goes out ten times a second.
+    fn round(bus: &gst::Bus, mut handle: impl FnMut(&gst::Message)) {
+        let end = std::time::Instant::now() + Duration::from_millis(100);
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let Some(message) = bus.timed_pop(gst::ClockTime::from_nseconds(
+                u64::try_from(left.as_nanos()).unwrap_or(u64::MAX),
+            )) else {
+                break;
+            };
+            handle(&message);
+        }
+    }
+
+    /// The seeks asked for and not yet finished, and how many have finished.
+    #[derive(Default)]
+    struct Seeks {
+        /// `seek` lines read: the app counts the ones it writes.
+        asked: u64,
+        done: u64,
+        /// The seek events sent, oldest first: seqnum, the count it finishes
+        /// at, and where it goes.
+        running: Vec<(gst::Seqnum, u64, gst::ClockTime)>,
+        /// The seqnum of the newest segment to reach the picture or the
+        /// sound: a seek's own, once the seek has got that far.
+        segment: Option<gst::Seqnum>,
+    }
+
+    impl Seeks {
+        /// The seek whose segment reached the sinks has finished once the
+        /// pipeline is done changing state (AsyncDone, which in GStreamer
+        /// 1.22 carries a seqnum of its own), and so has every seek before
+        /// it, which it replaced.
+        fn finished(&mut self) {
+            let Some(seqnum) = self.segment else { return };
+            if let Some(at) = self.running.iter().position(|(s, _, _)| *s == seqnum) {
+                self.done = self.done.max(self.running[at].1);
+                self.running.drain(..=at);
+            }
+        }
+
+        /// A seek that will never finish (it could not be sent, or named no
+        /// place) counts as finished at once.
+        fn dropped(&mut self, ticket: u64) {
+            self.running.retain(|(_, t, _)| *t != ticket);
+            self.done = self.done.max(ticket);
+        }
+    }
+
+    /// The `Location` of a redirect `message` reports: souphttpsrc's
+    /// `http-headers` message for a 3xx answer it did not follow.
+    fn redirect_to(message: &gst::Message) -> Option<String> {
+        let gst::MessageView::Element(element) = message.view() else {
+            return None;
+        };
+        let headers = element.structure()?;
+        if headers.name() != "http-headers" {
+            return None;
+        }
+        let status = headers.get::<u32>("http-status-code").ok()?;
+        if !(300..400).contains(&status) {
+            return None;
+        }
+        let response = headers.get::<gst::Structure>("response-headers").ok()?;
+        response
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            .and_then(|(_, value)| value.get::<String>().ok())
+    }
+
     fn play(request: &Request, width: u32, height: u32) -> Result<(), String> {
+        // The element GStreamer picks to fetch the address must take every
+        // header asked for, or nothing is fetched at all.
+        let wanted =
+            request.user_agent.is_some() || request.referer.is_some() || request.cookie.is_some();
+        if wanted {
+            let probe = gst::Element::make_from_uri(gst::URIType::Src, &request.url, None)
+                .map_err(|e| e.to_string())?;
+            if !set_headers(&probe, request) {
+                return Err(format!(
+                    "{} cannot send the request's headers",
+                    probe
+                        .factory()
+                        .map(|f| f.name().to_string())
+                        .unwrap_or_default()
+                ));
+            }
+        }
         let description = format!(
             "videoconvert name=convert ! videoscale ! appsink name=pictures max-buffers=2 drop=true \
              caps=video/x-raw,format=BGRA,width=[1,{width}],height=[1,{height}],pixel-aspect-ratio=1/1"
@@ -433,6 +542,8 @@ mod linux {
         playbin.connect("source-setup", false, move |values| {
             let source = values.get(1).and_then(|v| v.get::<gst::Element>().ok())?;
             if !set_headers(&source, &headers) {
+                // Not the element checked above: it never starts, so it
+                // fetches nothing, and the video fails.
                 eprintln!(
                     "ircord-video: {} cannot send the request's headers",
                     source
@@ -440,6 +551,7 @@ mod linux {
                         .map(|f| f.name().to_string())
                         .unwrap_or_default()
                 );
+                source.set_locked_state(true);
                 refused.store(true, Ordering::Relaxed);
             }
             watch_fetching(&source, &watched);
@@ -451,21 +563,52 @@ mod linux {
 
         // Commands. A seek keeps the rate; a rate keeps the place.
         let (commands, closed) = (playbin.clone(), gone.clone());
-        let asked = Arc::new(AtomicU64::new(0));
-        let seeks_asked = asked.clone();
+        let seeks = Arc::new(Mutex::new(Seeks::default()));
+        // A seek's segment carries its seqnum down to the sinks.
+        let audio = playbin.property::<Option<gst::Element>>("audio-filter");
+        for pad in [
+            bin.static_pad("sink"),
+            audio.and_then(|a| a.static_pad("sink")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let noted = seeks.clone();
+            pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(event) = info.event()
+                    && event.type_() == gst::EventType::Segment
+                {
+                    noted.lock().unwrap().segment = Some(event.seqnum());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        let asked = seeks.clone();
         std::thread::spawn(move || {
             let mut rate = 1.0f64;
-            let seek = |rate: f64, to: gst::ClockTime| {
-                commands
-                    .seek(
-                        rate,
-                        gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-                        gst::SeekType::Set,
-                        to,
-                        gst::SeekType::None,
-                        gst::ClockTime::NONE,
-                    )
-                    .is_ok()
+            // Send a flushing seek finishing at `ticket`; false when it
+            // was not sent.
+            let seek = |rate: f64, to: gst::ClockTime, ticket: u64| {
+                let event = gst::event::Seek::builder(
+                    rate,
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                    gst::SeekType::Set,
+                    to,
+                    gst::SeekType::None,
+                    gst::ClockTime::NONE,
+                )
+                .seqnum(gst::Seqnum::next())
+                .build();
+                asked
+                    .lock()
+                    .unwrap()
+                    .running
+                    .push((event.seqnum(), ticket, to));
+                let sent = commands.send_event(event);
+                if !sent {
+                    asked.lock().unwrap().dropped(ticket);
+                }
+                sent
             };
             for line in std::io::stdin().lock().lines() {
                 let Ok(line) = line else { break };
@@ -473,13 +616,15 @@ mod linux {
                 match (words.next(), words.next()) {
                     (Some("play"), _) => drop(commands.set_state(gst::State::Playing)),
                     (Some("pause"), _) => drop(commands.set_state(gst::State::Paused)),
-                    (Some("seek"), Some(ms)) => {
-                        if let Ok(ms) = ms.parse::<u64>() {
-                            seeks_asked.fetch_add(1, Ordering::Relaxed);
-                            if !seek(rate, gst::ClockTime::from_mseconds(ms)) {
-                                // It will not finish: count it done.
-                                seeks_asked.fetch_sub(1, Ordering::Relaxed);
-                            }
+                    (Some("seek"), ms) => {
+                        let ticket = {
+                            let mut seeks = asked.lock().unwrap();
+                            seeks.asked += 1;
+                            seeks.asked
+                        };
+                        match ms.and_then(|ms| ms.parse::<u64>().ok()) {
+                            Some(ms) => drop(seek(rate, gst::ClockTime::from_mseconds(ms), ticket)),
+                            None => asked.lock().unwrap().dropped(ticket),
                         }
                     }
                     (Some("rate"), Some(r)) => {
@@ -487,10 +632,22 @@ mod linux {
                             && r.is_finite()
                             && r > 0.0
                         {
-                            let at = commands
-                                .query_position::<gst::ClockTime>()
-                                .unwrap_or(gst::ClockTime::ZERO);
-                            if seek(r, at) {
+                            // Where the page is: a seek still running goes
+                            // on at the new rate and finishes as itself;
+                            // otherwise the position, which before the
+                            // first picture is the start.
+                            let running = asked.lock().unwrap().running.last().copied();
+                            let sent = match running {
+                                Some((_, ticket, to)) => seek(r, to, ticket),
+                                None => {
+                                    let at = commands
+                                        .query_position::<gst::ClockTime>()
+                                        .unwrap_or(gst::ClockTime::ZERO);
+                                    // Finishes no seek of the app's.
+                                    seek(r, at, 0)
+                                }
+                            };
+                            if sent {
                                 rate = r;
                             }
                         }
@@ -511,52 +668,50 @@ mod linux {
         let bus = playbin.bus().ok_or("no bus")?;
         let (mut ended, mut failed) = (false, false);
         let mut natural = None;
-        let mut seeks_done = 0u64;
+        let mut reported = 0u64;
+        let (mut redirect, mut redirected) = (None, false);
+        let following = request.cookie.is_none();
         while !gone.load(Ordering::Relaxed) {
-            let mut finished = false;
-            // Ten rounds a second, however busy the bus is: while playing
-            // it is never quiet for long.
-            let round = std::time::Instant::now() + Duration::from_millis(100);
-            loop {
-                let left = round.saturating_duration_since(std::time::Instant::now());
-                if left.is_zero() {
-                    break;
+            round(&bus, |message| match message.view() {
+                gst::MessageView::Eos(_) => ended = true,
+                gst::MessageView::Error(e) => {
+                    eprintln!("ircord-video: {}", e.error());
+                    failed = true;
                 }
-                let Some(message) = bus.timed_pop(gst::ClockTime::from_nseconds(
-                    u64::try_from(left.as_nanos()).unwrap_or(u64::MAX),
-                )) else {
-                    break;
-                };
-                match message.view() {
-                    gst::MessageView::Eos(_) => ended = true,
-                    gst::MessageView::Error(e) => {
-                        eprintln!("ircord-video: {}", e.error());
+                gst::MessageView::AsyncDone(_) => {
+                    ended = false;
+                    seeks.lock().unwrap().finished();
+                }
+                _ => {
+                    if !following
+                        && !redirected
+                        && let Some(to) = redirect_to(message)
+                    {
+                        (redirect, redirected) = (Some(to), true);
                         failed = true;
                     }
-                    gst::MessageView::AsyncDone(_) => {
-                        ended = false;
-                        finished = true;
-                    }
-                    _ => {}
                 }
-            }
+            });
             failed |= unsent.load(Ordering::Relaxed);
-            let mut extra = Vec::new();
-            // A finished flushing seek posts AsyncDone; every seek asked for
-            // before it is done then.
-            let asked_now = asked.load(Ordering::Relaxed);
-            if finished && asked_now > seeks_done {
-                seeks_done = asked_now;
-                extra.push(b'K');
-                extra.extend_from_slice(&seeks_done.to_le_bytes());
+            let mut message = Vec::new();
+            if let Some(to) = redirect.take() {
+                message.push(b'R');
+                message.extend_from_slice(&(to.len() as u32).to_le_bytes());
+                message.extend_from_slice(to.as_bytes());
+            }
+            let done = seeks.lock().unwrap().done;
+            if done > reported {
+                reported = done;
+                message.push(b'K');
+                message.extend_from_slice(&done.to_le_bytes());
             }
             let size = own_size(&bin);
             if size.is_some() && size != natural {
                 natural = size;
                 let (w, h) = size.unwrap_or_default();
-                extra.push(b'D');
-                extra.extend_from_slice(&w.to_le_bytes());
-                extra.extend_from_slice(&h.to_le_bytes());
+                message.push(b'D');
+                message.extend_from_slice(&w.to_le_bytes());
+                message.extend_from_slice(&h.to_le_bytes());
             }
             let (_, current, pending) = playbin.state(gst::ClockTime::ZERO);
             let state: u8 = if failed {
@@ -576,7 +731,6 @@ mod linux {
             let duration = playbin
                 .query_duration::<gst::ClockTime>()
                 .map_or(u64::MAX, |t| t.mseconds());
-            let mut message = extra;
             message.push(b'S');
             message.push(state);
             message.extend_from_slice(&position.to_le_bytes());
@@ -649,12 +803,14 @@ mod linux {
         if duration == u64::MAX {
             return None;
         }
-        let fetched = fetched.lock().unwrap();
-        let (from, to) = fetched.range?;
-        let total = *fetched
-            .source
-            .as_ref()?
-            .query_duration::<gst::format::Bytes>()?;
+        // Copied out: the streaming thread takes the lock for every buffer,
+        // and is not held up while the source is asked its size.
+        let (range, source) = {
+            let fetched = fetched.lock().unwrap();
+            (fetched.range, fetched.source.clone())
+        };
+        let (from, to) = range?;
+        let total = *source?.query_duration::<gst::format::Bytes>()?;
         if total == 0 {
             return None;
         }
