@@ -106,6 +106,80 @@ impl EventData {
     }
 }
 
+/// What the UI event interfaces add to an event (`EventData::extra`):
+/// one record for the whole family, each interface reading its part.
+#[derive(Default)]
+pub struct UiFields {
+    /// `CustomEvent.detail`.
+    pub detail_value: Option<v8::Global<v8::Value>>,
+    pub view: Option<RealmId>,
+    pub detail: i32,
+    pub screen_x: f64,
+    pub screen_y: f64,
+    pub client_x: f64,
+    pub client_y: f64,
+    pub movement_x: f64,
+    pub movement_y: f64,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+    pub button: i32,
+    pub buttons: u32,
+    pub related_target: Option<Target>,
+    pub key: String,
+    pub code: String,
+    pub location: u32,
+    pub repeat: bool,
+    pub is_composing: bool,
+    pub char_code: u32,
+    pub key_code: u32,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub delta_z: f64,
+    pub delta_mode: u32,
+    pub pointer_id: i32,
+    pub width: f64,
+    pub height: f64,
+    pub pressure: f64,
+    pub tangential_pressure: f64,
+    pub tilt_x: i32,
+    pub tilt_y: i32,
+    pub twist: i32,
+    pub pointer_type: String,
+    pub is_primary: bool,
+    /// `InputEvent.data`, `CompositionEvent.data`.
+    pub data: Option<String>,
+    pub input_type: String,
+    /// `TransitionEvent.propertyName`, `AnimationEvent.animationName`.
+    pub name: String,
+    pub elapsed_time: f64,
+    pub pseudo_element: String,
+    /// `getCoalescedEvents()` and `getPredictedEvents()` of a
+    /// constructed `PointerEvent`.
+    pub coalesced: Vec<PlatformRef>,
+    pub predicted: Vec<PlatformRef>,
+}
+
+impl EventData {
+    /// The UI event fields, made on first use.
+    pub fn ui(&mut self) -> &mut UiFields {
+        if !self.extra.as_ref().is_some_and(|x| x.is::<UiFields>()) {
+            self.extra = Some(Box::new(UiFields::default()));
+        }
+        self.extra
+            .as_mut()
+            .and_then(|x| x.downcast_mut::<UiFields>())
+            .expect("just made")
+    }
+
+    pub fn ui_ref(&self) -> Option<&UiFields> {
+        self.extra
+            .as_ref()
+            .and_then(|x| x.downcast_ref::<UiFields>())
+    }
+}
+
 pub const NONE: u16 = 0;
 pub const CAPTURING: u16 = 1;
 pub const AT_TARGET: u16 = 2;
@@ -120,9 +194,9 @@ pub fn add_listener(
     capture: bool,
     once: bool,
     passive: bool,
-) {
+) -> Option<Rc<Listener>> {
     if !callback.is_function() && !callback.is_object() {
-        return;
+        return None;
     }
     let host = glue::host(scope);
     let mut all = host.listeners.borrow_mut();
@@ -131,11 +205,11 @@ pub fn add_listener(
         if !l.handler && l.ty == ty && l.capture == capture {
             let existing = v8::Local::new(scope, &l.callback);
             if existing.strict_equals(callback) {
-                return;
+                return None;
             }
         }
     }
-    list.push(Rc::new(Listener {
+    let listener = Rc::new(Listener {
         ty: ty.to_string(),
         callback: v8::Global::new(scope, callback),
         capture,
@@ -143,7 +217,20 @@ pub fn add_listener(
         passive,
         removed: Cell::new(false),
         handler: false,
-    }));
+    });
+    list.push(listener.clone());
+    Some(listener)
+}
+
+/// Remove exactly `listener` (the one an aborted signal added), not
+/// whatever listener now has the same type, callback and capture.
+pub fn remove_listener_exact(scope: &mut Scope<'_, '_>, target: Target, listener: &Rc<Listener>) {
+    let host = glue::host(scope);
+    let mut all = host.listeners.borrow_mut();
+    if let Some(list) = all.get_mut(&target) {
+        list.retain(|l| !Rc::ptr_eq(l, listener));
+    }
+    listener.removed.set(true);
 }
 
 pub fn remove_listener(
@@ -252,6 +339,22 @@ pub fn new_event(scope: &mut Scope<'_, '_>, iface: u16, data: EventData) -> Plat
     host.new_object(realm, iface, Box::new(data))
 }
 
+/// Fire an event of interface `iface` made by the engine from what the
+/// person did (`isTrusted`); false when a listener canceled it.
+pub fn fire_trusted(
+    scope: &mut Scope<'_, '_>,
+    target: Target,
+    iface: u16,
+    mut data: EventData,
+) -> bool {
+    let host = glue::host(scope);
+    data.trusted = true;
+    let event = new_event(scope, iface, data);
+    let result = dispatch(scope, event, target).unwrap_or(true);
+    host.free_unseen(event);
+    result
+}
+
 /// Fire a plain `Event` from the engine or the person (`isTrusted`);
 /// false when a listener canceled it.
 pub fn fire(
@@ -274,6 +377,31 @@ pub fn fire_synthetic(
     cancelable: bool,
 ) -> bool {
     fire_as(scope, target, ty, bubbles, cancelable, false)
+}
+
+/// Queue a trusted plain `Event` as a task of `realm`, as the HTML and
+/// Fullscreen specs queue element tasks (`error` for a picture,
+/// `fullscreenerror`). `composed` lets it leave a shadow tree.
+pub fn queue_trusted(
+    host: &Rc<Host>,
+    realm: RealmId,
+    target: Target,
+    ty: &'static str,
+    bubbles: bool,
+    composed: bool,
+) {
+    host.queue_task(
+        realm,
+        Box::new(move |scope| {
+            let host = glue::host(scope);
+            let mut data = EventData::new(ty, bubbles, false, host.now_ms());
+            data.trusted = true;
+            data.composed = composed;
+            let event = new_event(scope, iface::Event, data);
+            let _ = dispatch(scope, event, target);
+            host.free_unseen(event);
+        }),
+    );
 }
 
 fn fire_as(

@@ -180,6 +180,22 @@ fn is_node(model: &Model, name: &str) -> bool {
 }
 
 /// `appendChild` → `append_child`, `HTMLElement` → `html_element`.
+/// The Rust name of an attribute's trait methods. CSSOM's dashed
+/// attributes (`background-color`) get their own, apart from the
+/// camel-cased ones (`backgroundColor`).
+fn member_id(attr: &str) -> String {
+    if attr.contains('-') {
+        format!("{}_dashed", snake(attr))
+    } else {
+        snake(attr)
+    }
+}
+
+/// An attribute name as part of a generated function's name.
+fn fn_part(attr: &str) -> String {
+    attr.replace('-', "__")
+}
+
 pub fn snake(name: &str) -> String {
     // Words written in capitals inside a run of capitals.
     let mut name = name.to_string();
@@ -241,7 +257,7 @@ fn rust_ty(t: &Ty) -> String {
         Ty::I32 => "i32".into(),
         Ty::U32 => "u32".into(),
         Ty::F64 => "f64".into(),
-        Ty::String => "String".into(),
+        Ty::String | Ty::NullToEmptyString => "String".into(),
         Ty::Node(_) => "NodeId".into(),
         Ty::Platform(_) => "PlatformRef".into(),
         Ty::Value => "Value<'s>".into(),
@@ -313,8 +329,63 @@ fn emit_trait(b: &mut String, model: &Model, iface: &Interface) {
             );
         }
     }
+    for (factory, args) in &iface.factories {
+        let ret = this.unwrap_or("PlatformRef");
+        let values = args.iter().any(|a| a.ty.has_value());
+        let (lt, sc) = lifetimes(values);
+        let params: String = args
+            .iter()
+            .map(|a| format!(", {}: {}", escape(&snake(&a.name)), arg_ty(a)))
+            .collect();
+        let _ = writeln!(
+            b,
+            "    fn factory_{}{lt}(scope: &mut {sc}{params}) -> Result<{ret}> {{ Err(glue::Error::Unimplemented(\"{factory}\")) }}",
+            snake(factory)
+        );
+    }
+    if iface
+        .members
+        .iter()
+        .any(|m| matches!(m, Member::NamedGetter { .. }))
+    {
+        let _ = writeln!(
+            b,
+            "    fn supported_property_names(scope: &mut Scope<'_, '_>{this_param}) -> Result<Vec<String>> {{ Err(glue::Error::Unimplemented(\"{name} supported property names\")) }}"
+        );
+    }
     for m in &iface.members {
         match m {
+            Member::NamedGetter {
+                operation: None,
+                ret,
+            } => {
+                let (lt, sc) = lifetimes(ret.has_value());
+                let ret = match ret {
+                    Ty::Nullable(_) => rust_ty(ret),
+                    t => format!("Option<{}>", rust_ty(t)),
+                };
+                let _ = writeln!(
+                    b,
+                    "    fn named_getter{lt}(scope: &mut {sc}{this_param}, name: String) -> Result<{ret}> {{ Err(glue::Error::Unimplemented(\"{name}[name]\")) }}"
+                );
+            }
+            Member::NamedSetter {
+                operation: None,
+                ty,
+            } => {
+                let (lt, sc) = lifetimes(ty.has_value());
+                let _ = writeln!(
+                    b,
+                    "    fn named_setter{lt}(scope: &mut {sc}{this_param}, name: String, value: {}) -> Result<()> {{ Err(glue::Error::Unimplemented(\"{name} named setter\")) }}",
+                    rust_ty(ty)
+                );
+            }
+            Member::NamedDeleter { operation: None } => {
+                let _ = writeln!(
+                    b,
+                    "    fn named_deleter(scope: &mut Scope<'_, '_>{this_param}, name: String) -> Result<()> {{ Err(glue::Error::Unimplemented(\"{name} named deleter\")) }}"
+                );
+            }
             Member::Attribute {
                 name: attr,
                 ty,
@@ -323,7 +394,7 @@ fn emit_trait(b: &mut String, model: &Model, iface: &Interface) {
                 ..
             } => {
                 let (lt, sc) = lifetimes(ty.has_value());
-                let id = snake(attr);
+                let id = member_id(attr);
                 let (prefix, tp) = if *is_static && !iface.namespace {
                     ("static_", String::new())
                 } else {
@@ -387,7 +458,13 @@ fn emit_trait(b: &mut String, model: &Model, iface: &Interface) {
                     "    fn pairs<'s>(scope: &mut Scope<'s, '_>{this_param}) -> Result<Vec<(Value<'s>, Value<'s>)>> {{ Err(glue::Error::Unimplemented(\"{name} iteration\")) }}"
                 );
             }
-            Member::Const { .. } | Member::IndexedGetter { .. } | Member::ValueIterable => {}
+            // Named forms of regular operations call the operation.
+            Member::Const { .. }
+            | Member::IndexedGetter { .. }
+            | Member::ValueIterable
+            | Member::NamedGetter { .. }
+            | Member::NamedSetter { .. }
+            | Member::NamedDeleter { .. } => {}
         }
     }
     let _ = writeln!(b, "}}");
@@ -402,6 +479,7 @@ fn convert(t: &Ty, ctx: &str) -> String {
         Ty::U32 => "glue::to_u32(scope, v)?".into(),
         Ty::F64 => "glue::to_f64(scope, v)?".into(),
         Ty::String => "glue::to_string(scope, v)?".into(),
+        Ty::NullToEmptyString => "glue::to_string_null_empty(scope, v)?".into(),
         Ty::Node(i) => format!("glue::to_node(scope, v, iface::{i}, {ctx:?})?"),
         Ty::Platform(i) => format!("glue::to_platform(scope, v, iface::{i}, {ctx:?})?"),
         Ty::Value => "v".into(),
@@ -529,20 +607,163 @@ fn emit_glue(b: &mut String, model: &Model, iface: &Interface) {
             }
         }
     }
+    for (factory, params) in &iface.factories {
+        let fname = format!("__factory_{name}_{factory}");
+        glue_fn(b, &fname);
+        let _ = writeln!(
+            b,
+            "    if !args.is_construct_call() {{ return Err(glue::Error::Type(\"Failed to construct '{factory}': Please use the 'new' operator.\".into())); }}"
+        );
+        let list = emit_args(b, params, &format!("{factory} constructor"));
+        let _ = writeln!(
+            b,
+            "    let made = {tr}::factory_{}(scope{list})?;",
+            snake(factory)
+        );
+        let _ = writeln!(b, "    glue::ToJs::to_js(made, scope)\n}}");
+    }
+    let this_expr = |holder: &str, what: &str| match this_ty(model, iface) {
+        Some("NodeId") => {
+            format!("glue::this_node(scope, args.{holder}(), iface::{name}, \"{name}{what}\")")
+        }
+        _ => {
+            format!("glue::this_platform(scope, args.{holder}(), iface::{name}, \"{name}{what}\")")
+        }
+    };
     for m in &iface.members {
         match m {
+            Member::NamedGetter { operation, ret } => {
+                let call = match operation {
+                    Some(op) => escape(&snake(op)),
+                    None => "named_getter".into(),
+                };
+                let optional = operation.is_none() || matches!(ret, Ty::Nullable(_));
+                let _ = writeln!(
+                    b,
+                    "fn __named_get_{name}_by<'s>(scope: &mut v8::PinScope<'s, '_>, key: String, args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<v8::Value>) -> v8::Intercepted {{"
+                );
+                let _ = writeln!(
+                    b,
+                    "    let Ok(this) = {} else {{ return v8::Intercepted::kNo; }};",
+                    this_expr("holder", "[name]")
+                );
+                // Only a supported property name is a named property
+                // (WebIDL's named property visibility).
+                let _ = writeln!(
+                    b,
+                    "    match {tr}::supported_property_names(scope, this) {{\n        Ok(names) if names.contains(&key) => {{}}\n        Ok(_) => return v8::Intercepted::kNo,\n        Err(e) => {{ glue::noted(scope, &e); return v8::Intercepted::kNo; }}\n    }}"
+                );
+                let _ = writeln!(b, "    match {tr}::{call}(scope, this, key) {{");
+                if optional {
+                    let _ = writeln!(b, "        Ok(None) => v8::Intercepted::kNo,");
+                    let _ = writeln!(
+                        b,
+                        "        Ok(Some(r)) => {{ let v = glue::ToJs::to_js(r, scope); glue::intercepted(scope, v, rv) }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        b,
+                        "        Ok(r) => {{ let v = glue::ToJs::to_js(r, scope); glue::intercepted(scope, v, rv) }}"
+                    );
+                }
+                let _ = writeln!(
+                    b,
+                    "        Err(e) => {{ glue::noted(scope, &e); v8::Intercepted::kNo }}\n    }}\n}}"
+                );
+                // The property's attributes: read-only without a named
+                // setter, hidden from enumeration when the interface says.
+                let has_setter = iface
+                    .members
+                    .iter()
+                    .any(|m| matches!(m, Member::NamedSetter { .. }));
+                let attrs = i32::from(!has_setter) | (i32::from(iface.unenumerable_named) << 1);
+                let _ = writeln!(
+                    b,
+                    "fn __named_query_{name}_by<'s>(scope: &mut v8::PinScope<'s, '_>, key: String, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<v8::Integer>) -> v8::Intercepted {{"
+                );
+                let _ = writeln!(
+                    b,
+                    "    let Ok(this) = {} else {{ return v8::Intercepted::kNo; }};",
+                    this_expr("holder", "[name]")
+                );
+                let _ = writeln!(
+                    b,
+                    "    match {tr}::supported_property_names(scope, this) {{\n        Ok(names) if names.contains(&key) => {{ rv.set_int32({attrs}); v8::Intercepted::kYes }}\n        Ok(_) => v8::Intercepted::kNo,\n        Err(e) => {{ glue::noted(scope, &e); v8::Intercepted::kNo }}\n    }}\n}}"
+                );
+                let _ = writeln!(
+                    b,
+                    "fn __named_enum_{name}<'s>(scope: &mut v8::PinScope<'s, '_>, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<v8::Array>) {{"
+                );
+                let _ = writeln!(
+                    b,
+                    "    let Ok(this) = {} else {{ return; }};",
+                    this_expr("holder", "[names]")
+                );
+                let _ = writeln!(
+                    b,
+                    "    let names = match {tr}::supported_property_names(scope, this) {{ Ok(n) => n, Err(e) => {{ glue::noted(scope, &e); return; }} }};"
+                );
+                let _ = writeln!(
+                    b,
+                    "    let items: Vec<v8::Local<v8::Value>> = names.iter().map(|n| glue::string(scope, n).into()).collect();\n    rv.set(v8::Array::new_with_elements(scope, &items));\n}}"
+                );
+                named_wrappers(b, iface);
+            }
+            Member::NamedSetter { operation, ty } => {
+                let ctx = format!("{name}[name]");
+                let call = match operation {
+                    Some(op) => escape(&snake(op)),
+                    None => "named_setter".into(),
+                };
+                let _ = writeln!(
+                    b,
+                    "fn __named_set_{name}_by<'s>(scope: &mut v8::PinScope<'s, '_>, key: String, value: v8::Local<'s, v8::Value>, args: v8::PropertyCallbackArguments<'s>, _rv: v8::ReturnValue<v8::Boolean>) -> v8::Intercepted {{"
+                );
+                let _ = writeln!(
+                    b,
+                    "    let Ok(this) = {} else {{ return v8::Intercepted::kNo; }};",
+                    this_expr("holder", "[name]")
+                );
+                let _ = writeln!(
+                    b,
+                    "    let r = (|| -> Result<()> {{ let v = value; let value = {}; {tr}::{call}(scope, this, key, value) }})();",
+                    convert(ty, &ctx)
+                );
+                let _ = writeln!(b, "    glue::intercepted_unit(scope, r)\n}}");
+            }
+            Member::NamedDeleter { operation } => {
+                let call = match operation {
+                    Some(op) => escape(&snake(op)),
+                    None => "named_deleter".into(),
+                };
+                let _ = writeln!(
+                    b,
+                    "fn __named_delete_{name}_by<'s>(scope: &mut v8::PinScope<'s, '_>, key: String, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<v8::Boolean>) -> v8::Intercepted {{"
+                );
+                let _ = writeln!(
+                    b,
+                    "    let Ok(this) = {} else {{ return v8::Intercepted::kNo; }};",
+                    this_expr("holder", "[name]")
+                );
+                let _ = writeln!(
+                    b,
+                    "    let r = {tr}::{call}(scope, this, key);\n    if r.is_ok() {{ rv.set_bool(true); }}\n    glue::intercepted_unit(scope, r)\n}}"
+                );
+            }
             Member::Attribute {
                 name: attr,
                 ty,
                 readonly,
                 is_static,
                 stringifier,
+                put_forwards,
             } => {
-                let id = snake(attr);
+                let id = member_id(attr);
+                let fattr = fn_part(attr);
                 let static_ = *is_static && !iface.namespace;
                 let prefix = if static_ { "static_" } else { "" };
                 let ctx = format!("{name}.{attr}");
-                let fname = format!("__get_{name}_{attr}");
+                let fname = format!("__get_{name}_{fattr}");
                 glue_fn(b, &fname);
                 let this = if static_ {
                     String::new()
@@ -554,8 +775,40 @@ fn emit_glue(b: &mut String, model: &Model, iface: &Interface) {
                 let _ = writeln!(b, "    let _ = args;");
                 let _ = writeln!(b, "    let r = {tr}::get_{prefix}{id}(scope{sep}{this})?;");
                 let _ = writeln!(b, "    glue::ToJs::to_js(r, scope)\n}}");
+                if let Some(fwd) = put_forwards.as_ref().filter(|_| *readonly) {
+                    // `[PutForwards]`: set the forwarded attribute on the
+                    // object this attribute holds.
+                    let fname = format!("__set_{name}_{fattr}");
+                    glue_fn(b, &fname);
+                    // The receiver must be one of this interface's objects,
+                    // as for any attribute setter.
+                    if !static_ && !emit_this(b, model, iface, &ctx).is_empty() {
+                        let _ = writeln!(b, "    let _ = this;");
+                    }
+                    let _ = writeln!(
+                        b,
+                        "    let held = {{ let k = glue::name(scope, {attr:?}); args.this().get(scope, k.into()).ok_or(glue::Error::Thrown)? }};"
+                    );
+                    let _ = writeln!(
+                        b,
+                        "    let Ok(held) = v8::Local::<v8::Object>::try_from(held) else {{ return Err(glue::Error::Type(\"{name}.{attr} is not an object\".into())); }};"
+                    );
+                    let _ = writeln!(
+                        b,
+                        "    let k = glue::name(scope, {fwd:?});\n    held.set(scope, k.into(), args.get(0)).ok_or(glue::Error::Thrown)?;\n    Ok(v8::undefined(scope).into())\n}}"
+                    );
+                }
+                if *readonly && put_forwards.is_none() && iface.lenient_setters.contains(attr) {
+                    // `[LegacyLenientSetter]`: the assignment is ignored.
+                    let fname = format!("__set_{name}_{fattr}");
+                    glue_fn(b, &fname);
+                    let _ = writeln!(
+                        b,
+                        "    let _ = args;\n    Ok(v8::undefined(scope).into())\n}}"
+                    );
+                }
                 if !readonly {
-                    let fname = format!("__set_{name}_{attr}");
+                    let fname = format!("__set_{name}_{fattr}");
                     glue_fn(b, &fname);
                     let this = if static_ {
                         String::new()
@@ -638,6 +891,15 @@ fn emit_glue(b: &mut String, model: &Model, iface: &Interface) {
                     b,
                     "    let Ok(this) = {this_expr} else {{ return v8::Intercepted::kNo; }};"
                 );
+                if has_length(iface) {
+                    // Only supported indices are properties: past `length`
+                    // a getter that never returns null (CSSOM's `item`)
+                    // must not answer.
+                    let _ = writeln!(
+                        b,
+                        "    if !matches!({tr}::get_length(scope, this), Ok(n) if index < n) {{ return v8::Intercepted::kNo; }}"
+                    );
+                }
                 let _ = writeln!(b, "    match {tr}::{id}(scope, this, index) {{");
                 if nullable {
                     let _ = writeln!(b, "        Ok(None) => v8::Intercepted::kNo,");
@@ -651,7 +913,33 @@ fn emit_glue(b: &mut String, model: &Model, iface: &Interface) {
                         "        Ok(r) => {{ let v = glue::ToJs::to_js(r, scope); glue::intercepted(scope, v, rv) }}"
                     );
                 }
-                let _ = writeln!(b, "        Err(_) => v8::Intercepted::kNo,\n    }}\n}}");
+                let _ = writeln!(
+                    b,
+                    "        Err(e) => {{ glue::noted(scope, &e); v8::Intercepted::kNo }}\n    }}\n}}"
+                );
+                // No indexed setter: WebIDL's [[DefineOwnProperty]] refuses
+                // every array index, so `list[9] = x` leaves no expando.
+                let _ = writeln!(
+                    b,
+                    "fn __idx_set_{name}<'s>(_scope: &mut v8::PinScope<'s, '_>, _index: u32, _value: v8::Local<'s, v8::Value>, _args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<v8::Boolean>) -> v8::Intercepted {{\n    glue::refuse_index(rv)\n}}"
+                );
+                let _ = writeln!(
+                    b,
+                    "fn __idx_define_{name}<'s>(_scope: &mut v8::PinScope<'s, '_>, _index: u32, _desc: &v8::PropertyDescriptor, _args: v8::PropertyCallbackArguments<'s>, rv: v8::ReturnValue<v8::Boolean>) -> v8::Intercepted {{\n    glue::refuse_index(rv)\n}}"
+                );
+                if has_length(iface) {
+                    // The indices, for `Object.keys` and `for…in`.
+                    let _ = writeln!(
+                        b,
+                        "fn __idx_enum_{name}<'s>(scope: &mut v8::PinScope<'s, '_>, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<v8::Array>) {{\n    let Ok(this) = {this_expr} else {{ return; }};\n    let Ok(n) = {tr}::get_length(scope, this) else {{ return; }};\n    let items: Vec<v8::Local<v8::Value>> = (0..n).map(|i| v8::Integer::new_from_unsigned(scope, i).into()).collect();\n    rv.set(v8::Array::new_with_elements(scope, &items));\n}}"
+                    );
+                    // WebIDL: a supported index is enumerable and, with no
+                    // indexed setter, read-only.
+                    let _ = writeln!(
+                        b,
+                        "fn __idx_query_{name}<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, args: v8::PropertyCallbackArguments<'s>, mut rv: v8::ReturnValue<v8::Integer>) -> v8::Intercepted {{\n    let Ok(this) = {this_expr} else {{ return v8::Intercepted::kNo; }};\n    match {tr}::get_length(scope, this) {{\n        Ok(n) if index < n => {{ rv.set_int32(1); v8::Intercepted::kYes }}\n        _ => v8::Intercepted::kNo,\n    }}\n}}"
+                    );
+                }
             }
             Member::PairIterable => {
                 // One function lists the pairs; the iteration methods are
@@ -749,19 +1037,24 @@ fn emit_templates(b: &mut String, model: &Model, order: &[String]) {
                     readonly,
                     is_static,
                     stringifier,
+                    put_forwards,
                     ..
                 } => {
+                    let fattr = fn_part(attr);
                     let target = if *is_static { "t" } else { "proto" };
-                    let setter = if *readonly {
+                    let setter = if *readonly
+                        && put_forwards.is_none()
+                        && !iface.lenient_setters.contains(attr)
+                    {
                         "None".to_string()
                     } else {
                         format!(
-                            "Some(v8::FunctionTemplate::builder(__set_{name}_{attr}).length(1).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope))"
+                            "Some(v8::FunctionTemplate::builder(__set_{name}_{fattr}).length(1).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope))"
                         )
                     };
                     let _ = writeln!(
                         b,
-                        "        {{ let g = v8::FunctionTemplate::builder(__get_{name}_{attr}).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope); let s = {setter}; {target}.set_accessor_property(glue::name(scope, {attr:?}).into(), Some(g), s, v8::PropertyAttribute::NONE); }}"
+                        "        {{ let g = v8::FunctionTemplate::builder(__get_{name}_{fattr}).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope); let s = {setter}; {target}.set_accessor_property(glue::name(scope, {attr:?}).into(), Some(g), s, v8::PropertyAttribute::NONE); }}"
                     );
                     if *stringifier {
                         let _ = writeln!(
@@ -801,10 +1094,24 @@ fn emit_templates(b: &mut String, model: &Model, order: &[String]) {
                     );
                 }
                 Member::IndexedGetter { .. } => {
+                    let enumerator = if has_length(iface) {
+                        format!(".query(__idx_query_{name}).enumerator(__idx_enum_{name})")
+                    } else {
+                        String::new()
+                    };
                     let _ = writeln!(
                         b,
-                        "        t.instance_template(scope).set_indexed_property_handler(v8::IndexedPropertyHandlerConfiguration::new().getter(__idx_{name}));"
+                        "        t.instance_template(scope).set_indexed_property_handler(v8::IndexedPropertyHandlerConfiguration::new().getter(__idx_{name}){enumerator}.setter(__idx_set_{name}).definer(__idx_define_{name}));"
                     );
+                    // WebIDL: an indexed getter without `iterable<>` still
+                    // makes the object iterable, with Array's iterator.
+                    if !iface
+                        .members
+                        .iter()
+                        .any(|m| matches!(m, Member::ValueIterable))
+                    {
+                        let _ = writeln!(b, "        glue::array_iterator(scope, proto);");
+                    }
                 }
                 Member::PairIterable => {
                     for (method, len) in
@@ -820,6 +1127,48 @@ fn emit_templates(b: &mut String, model: &Model, order: &[String]) {
                         "        proto.set_with_attr(v8::Symbol::get_iterator(scope).into(), v8::FunctionTemplate::builder(__entries_{name}).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope).into(), v8::PropertyAttribute::DONT_ENUM);"
                     );
                 }
+                Member::NamedGetter { .. } => {
+                    let has = |f: fn(&Member) -> bool| iface.members.iter().any(f);
+                    let mut config = format!(
+                        "v8::NamedPropertyHandlerConfiguration::new().getter(__named_get_{name}).query(__named_query_{name}).enumerator(__named_enum_{name})"
+                    );
+                    if has(|m| matches!(m, Member::NamedSetter { .. })) {
+                        let _ = write!(config, ".setter(__named_set_{name})");
+                    }
+                    if has(|m| matches!(m, Member::NamedDeleter { .. })) {
+                        let _ = write!(config, ".deleter(__named_delete_{name})");
+                    }
+                    let flags = if iface.override_builtins {
+                        "v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS"
+                    } else {
+                        "v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS | v8::PropertyHandlerFlags::NON_MASKING"
+                    };
+                    let _ = writeln!(
+                        b,
+                        "        t.instance_template(scope).set_named_property_handler({config}.flags({flags}));"
+                    );
+                    if named_indexed(iface) {
+                        let mut config = format!(
+                            "v8::IndexedPropertyHandlerConfiguration::new().getter(__named_idx_get_{name}).query(__named_idx_query_{name})"
+                        );
+                        if has(|m| matches!(m, Member::NamedSetter { .. })) {
+                            let _ = write!(config, ".setter(__named_idx_set_{name})");
+                        }
+                        if has(|m| matches!(m, Member::NamedDeleter { .. })) {
+                            let _ = write!(config, ".deleter(__named_idx_delete_{name})");
+                        }
+                        let flags = if iface.override_builtins {
+                            ""
+                        } else {
+                            ".flags(v8::PropertyHandlerFlags::NON_MASKING)"
+                        };
+                        let _ = writeln!(
+                            b,
+                            "        t.instance_template(scope).set_indexed_property_handler({config}{flags});"
+                        );
+                    }
+                }
+                Member::NamedSetter { .. } | Member::NamedDeleter { .. } => {}
                 Member::ValueIterable => {
                     if iface
                         .members
@@ -837,6 +1186,78 @@ fn emit_templates(b: &mut String, model: &Model, order: &[String]) {
         b,
         "    made.into_iter().map(|t| v8::Global::new(scope, t)).collect()\n}}"
     );
+}
+
+/// The named-property interceptors V8 calls, around the `_by` bodies that
+/// take the name as a string. A named-only interface (`dataset`) gets
+/// indexed ones too, as V8 sends names like `0` down the indexed path.
+fn named_wrappers(b: &mut String, iface: &Interface) {
+    let name = &iface.name;
+    let has = |f: fn(&Member) -> bool| iface.members.iter().any(f);
+    let mut kinds = vec![
+        ("get", "rv: v8::ReturnValue<v8::Value>", "", "rv", "Value"),
+        (
+            "query",
+            "rv: v8::ReturnValue<v8::Integer>",
+            "",
+            "rv",
+            "Integer",
+        ),
+    ];
+    if has(|m| matches!(m, Member::NamedSetter { .. })) {
+        kinds.push((
+            "set",
+            "rv: v8::ReturnValue<v8::Boolean>",
+            "value: v8::Local<'s, v8::Value>, ",
+            "value, args, rv",
+            "Boolean",
+        ));
+    }
+    if has(|m| matches!(m, Member::NamedDeleter { .. })) {
+        kinds.push((
+            "delete",
+            "rv: v8::ReturnValue<v8::Boolean>",
+            "",
+            "rv",
+            "Boolean",
+        ));
+    }
+    let indexed = named_indexed(iface);
+    for (kind, rv, value, pass, _) in kinds {
+        let call = if value.is_empty() {
+            format!("args, {pass}")
+        } else {
+            pass.to_string()
+        };
+        let _ = writeln!(
+            b,
+            "fn __named_{kind}_{name}<'s>(scope: &mut v8::PinScope<'s, '_>, key: v8::Local<'s, v8::Name>, {value}args: v8::PropertyCallbackArguments<'s>, {rv}) -> v8::Intercepted {{\n    let key = key.to_rust_string_lossy(scope);\n    __named_{kind}_{name}_by(scope, key, {call})\n}}"
+        );
+        if indexed {
+            let _ = writeln!(
+                b,
+                "fn __named_idx_{kind}_{name}<'s>(scope: &mut v8::PinScope<'s, '_>, index: u32, {value}args: v8::PropertyCallbackArguments<'s>, {rv}) -> v8::Intercepted {{\n    __named_{kind}_{name}_by(scope, index.to_string(), {call})\n}}"
+            );
+        }
+    }
+}
+
+/// Whether a named-property interface also takes array-index names
+/// through V8's indexed interceptors: it has no indexed getter of its own.
+fn named_indexed(iface: &Interface) -> bool {
+    !iface
+        .members
+        .iter()
+        .any(|m| matches!(m, Member::IndexedGetter { .. }))
+}
+
+/// Whether an interface has its own `length` attribute, which an indexed
+/// getter's enumerator counts to.
+fn has_length(iface: &Interface) -> bool {
+    iface
+        .members
+        .iter()
+        .any(|m| matches!(m, Member::Attribute { name, is_static: false, .. } if name == "length"))
 }
 
 fn emit_install(b: &mut String, model: &Model, order: &[String]) {
@@ -868,9 +1289,10 @@ fn emit_install(b: &mut String, model: &Model, order: &[String]) {
                         );
                     }
                     Member::Attribute { name: attr, .. } => {
+                        let fattr = fn_part(attr);
                         let _ = writeln!(
                             b,
-                            "        {{ let g = v8::FunctionTemplate::builder(__get_{name}_{attr}).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope); if let Some(g) = g.get_function(scope) {{ let k = glue::name(scope, {attr:?}); o.set_accessor_property(k.into(), Some(g), None, v8::PropertyAttribute::NONE); }} }}"
+                            "        {{ let g = v8::FunctionTemplate::builder(__get_{name}_{fattr}).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope); if let Some(g) = g.get_function(scope) {{ let k = glue::name(scope, {attr:?}); o.set_accessor_property(k.into(), Some(g), None, v8::PropertyAttribute::NONE); }} }}"
                         );
                     }
                     _ => {}
@@ -885,6 +1307,29 @@ fn emit_install(b: &mut String, model: &Model, order: &[String]) {
                 b,
                 "    {{ let t = v8::Local::new(scope, &templates[{i}]); if let Some(f) = t.get_function(scope) {{ let k = glue::name(scope, {name:?}); global.define_own_property(scope, k.into(), f.into(), v8::PropertyAttribute::DONT_ENUM); }} }}"
             );
+            if !iface.unscopable.is_empty() {
+                // WebIDL: `Symbol.unscopables` on the prototype, a
+                // null-prototype object naming the `[Unscopable]` members.
+                let names = iface
+                    .unscopable
+                    .iter()
+                    .map(|n| format!("{n:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    b,
+                    "    {{ let t = v8::Local::new(scope, &templates[{i}]); glue::unscopables(scope, t, &[{names}]); }}"
+                );
+            }
+            for (factory, args) in &iface.factories {
+                // The factory shares the interface's prototype, so what it
+                // makes is `instanceof` the interface.
+                let _ = writeln!(
+                    b,
+                    "    {{ let t = v8::Local::new(scope, &templates[{i}]); let ft = v8::FunctionTemplate::builder(__factory_{name}_{factory}).length({}).build(scope); ft.set_class_name(glue::name(scope, {factory:?})); if let (Some(iface_fn), Some(f)) = (t.get_function(scope), ft.get_function(scope)) {{ let pk = glue::name(scope, \"prototype\"); if let Some(p) = iface_fn.get(scope, pk.into()) {{ f.define_own_property(scope, pk.into(), p, v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM | v8::PropertyAttribute::DONT_DELETE); }} let k = glue::name(scope, {factory:?}); global.define_own_property(scope, k.into(), f.into(), v8::PropertyAttribute::DONT_ENUM); }} }}",
+                    required(args)
+                );
+            }
         }
     }
     let _ = writeln!(b, "}}");
@@ -992,6 +1437,107 @@ mod tests {
             .err()
             .expect("an error");
         assert!(err.contains("nodde"), "{err}");
+    }
+
+    #[test]
+    fn put_forwards_gets_a_setter() {
+        let out = make(
+            "interface E { [PutForwards=value] readonly attribute L classList; }; interface L { attribute DOMString value; };",
+        );
+        let b = &out.bindings;
+        assert!(b.contains("fn __set_E_classList<'s>"), "{b}");
+        assert!(b.contains("Some(v8::FunctionTemplate::builder(__set_E_classList)"));
+        assert!(b.contains("glue::name(scope, \"value\")"));
+    }
+
+    #[test]
+    fn named_properties() {
+        let out = make(
+            "[LegacyOverrideBuiltIns] interface M { getter DOMString (DOMString name); setter undefined (DOMString name, DOMString value); deleter undefined (DOMString name); };
+             interface C { getter C? namedItem(DOMString name); };",
+        );
+        let b = &out.bindings;
+        assert!(b.contains("fn named_getter(scope: &mut Scope<'_, '_>, this: PlatformRef, name: String) -> Result<Option<String>>"), "{b}");
+        assert!(b.contains("fn named_setter(scope: &mut Scope<'_, '_>, this: PlatformRef, name: String, value: String) -> Result<()>"));
+        assert!(b.contains("fn named_deleter(scope: &mut Scope<'_, '_>, this: PlatformRef, name: String) -> Result<()>"));
+        assert!(b.contains("fn supported_property_names(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<Vec<String>>"));
+        assert!(b.contains(".getter(__named_get_M).query(__named_query_M).enumerator(__named_enum_M).setter(__named_set_M).deleter(__named_delete_M).flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS))"));
+        // A named getter that is also an operation calls it, and does not
+        // hide what the prototype has.
+        assert!(b.contains("match <Impl as CImpl>::named_item(scope, this, key)"));
+        assert!(b.contains(".getter(__named_get_C).query(__named_query_C).enumerator(__named_enum_C).flags(v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS | v8::PropertyHandlerFlags::NON_MASKING)"));
+        // Writable with a setter; read-only and, when the interface says,
+        // not enumerable without.
+        assert!(b.contains("rv.set_int32(0)"));
+        let hidden = make(
+            "[LegacyUnenumerableNamedProperties] interface H { getter H? namedItem(DOMString name); };",
+        );
+        assert!(hidden.bindings.contains("rv.set_int32(3)"));
+        // A setter and deleter that are also operations (`Storage`) call
+        // them, and are methods too.
+        let ops = make(
+            "interface S { getter DOMString? getItem(DOMString key); setter undefined setItem(DOMString key, DOMString value); deleter undefined removeItem(DOMString key); };",
+        );
+        let b = &ops.bindings;
+        assert!(
+            b.contains("<Impl as SImpl>::set_item(scope, this, key, value)"),
+            "{b}"
+        );
+        assert!(b.contains("<Impl as SImpl>::remove_item(scope, this, key)"));
+        assert!(b.contains("fn set_item(scope: &mut Scope<'_, '_>, this: PlatformRef, key: String, value: String) -> Result<()>"));
+        assert!(!b.contains("fn named_setter") && !b.contains("fn named_deleter"));
+        assert!(b.contains(".setter(__named_set_S).deleter(__named_delete_S)"));
+    }
+
+    #[test]
+    fn indexed_getters_make_objects_iterable() {
+        let plain = make(
+            "interface L { getter L? item(unsigned long index); readonly attribute unsigned long length; };",
+        );
+        assert!(
+            plain
+                .bindings
+                .contains("glue::array_iterator(scope, proto);")
+        );
+        assert!(
+            plain
+                .bindings
+                .contains(".getter(__idx_L).query(__idx_query_L).enumerator(__idx_enum_L).setter(__idx_set_L).definer(__idx_define_L)")
+        );
+        assert!(
+            plain
+                .bindings
+                .contains("<Impl as LImpl>::get_length(scope, this)")
+        );
+        let declared = make(
+            "interface L { getter L? item(unsigned long index); readonly attribute unsigned long length; iterable<L>; };",
+        );
+        assert!(
+            !declared
+                .bindings
+                .contains("glue::array_iterator(scope, proto);")
+        );
+        assert!(
+            declared
+                .bindings
+                .contains("glue::array_like_iteration(scope, proto);")
+        );
+    }
+
+    #[test]
+    fn legacy_factory_functions() {
+        let out = make(
+            "[LegacyFactoryFunction=Image(optional unsigned long width)] interface I : Node {}; interface Node {};",
+        );
+        let b = &out.bindings;
+        assert!(
+            b.contains(
+                "fn factory_image(scope: &mut Scope<'_, '_>, width: Option<u32>) -> Result<NodeId>"
+            ),
+            "{b}"
+        );
+        assert!(b.contains("fn __factory_I_Image<'s>"));
+        assert!(b.contains("FunctionTemplate::builder(__factory_I_Image)"));
     }
 
     #[test]

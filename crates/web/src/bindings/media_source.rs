@@ -7,7 +7,7 @@ use super::html_element::handlers;
 use super::source_buffer_list::ListData;
 use crate::events::{self, Target};
 use crate::fetch;
-use crate::js::glue::{self, Error, PlatformRef, Result, Scope, Value};
+use crate::js::glue::{self, Error, PlatformRef, Result, Scope};
 use crate::media::{self, MediaSourceData, SourceBufferData};
 
 fn with<R>(

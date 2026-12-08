@@ -15,7 +15,7 @@ fn get(scope: &mut Scope<'_, '_>, this: NodeId, name: &str) -> String {
 }
 
 fn set(scope: &mut Scope<'_, '_>, this: NodeId, name: &str, value: &str) {
-    glue::host(scope).dom.borrow_mut().set_attribute(this, name, value);
+    super::attr::set_local(scope, this, name, value);
 }
 
 impl HTMLIFrameElementImpl for Impl {

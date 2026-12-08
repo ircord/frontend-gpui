@@ -123,6 +123,10 @@ impl Page {
             visible: true.into(),
             focused: false.into(),
             current_script: RefCell::new(Vec::new()),
+            active_element: Default::default(),
+            hovered: Default::default(),
+            pointer_capture: Default::default(),
+            pointer: Default::default(),
             same_object: RefCell::new(HashMap::new()),
             allow: config.allow,
             timer_nesting: Default::default(),
@@ -1192,6 +1196,15 @@ pub fn inserted(scope: &mut v8::PinScope<'_, '_>, host: &Rc<Host>, nodes: &[Node
 /// realms.
 pub fn removed(host: &Host) {
     let dom = host.dom.borrow();
+    // HTML's focus fixup: a focused element taken out of the document
+    // leaves the focus with the document, without any events.
+    if host
+        .active_element
+        .get()
+        .is_some_and(|a| !dom.is_connected(a))
+    {
+        host.active_element.set(None);
+    }
     for r in host.realms.borrow_mut().iter_mut() {
         if let Some(f) = r.frame
             && !r.detached

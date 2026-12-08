@@ -15,7 +15,7 @@ use html5ever::tokenizer::{BufferQueue, Tokenizer, TokenizerOpts};
 use html5ever::tree_builder::{
     ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink,
 };
-use html5ever::{Attribute, QualName, local_name, ns};
+use html5ever::{Attribute, LocalName, QualName, local_name, ns};
 
 use crate::dom::{Attr, Dom, NodeData, NodeId};
 
@@ -61,9 +61,7 @@ impl TreeSink for Sink {
         let el = dom.create_element(self.document, name, attrs(list));
         if flags.template {
             let contents = dom.create_fragment(self.document);
-            if let Some(e) = dom.element_mut(el) {
-                e.template_contents = Some(contents);
-            }
+            dom.set_template_contents(el, contents);
         }
         if is_script && let Some(e) = dom.element_mut(el) {
             e.parser_inserted = true;
@@ -265,6 +263,180 @@ impl DocumentParser {
     }
 }
 
+/// Parse `text` as the children of an element named `context`
+/// (`innerHTML`, `insertAdjacentHTML`) into a new fragment owned by
+/// `owner`. Scripts in it never run.
+pub fn parse_fragment(
+    dom: &Rc<RefCell<Dom>>,
+    owner: NodeId,
+    context: QualName,
+    text: &str,
+) -> NodeId {
+    use html5ever::tendril::TendrilSink;
+    // The tree builder puts its own root element into a document of its
+    // own; the fragment takes that root's children.
+    let scratch = dom.borrow_mut().create_document(None);
+    let ctx = dom
+        .borrow_mut()
+        .create_element(scratch, context, Vec::new());
+    let sink = Sink {
+        dom: dom.clone(),
+        document: scratch,
+    };
+    let opts = html5ever::ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    html5ever::driver::parse_fragment_for_element(sink, opts, ctx, true, None).one(text);
+    let mut d = dom.borrow_mut();
+    let frag = d.create_fragment(owner);
+    if let Some(root) = d.document_element(scratch) {
+        let children: Vec<_> = d.children(root).collect();
+        for c in children {
+            d.append(frag, c);
+        }
+    }
+    let scripts: Vec<_> = d
+        .descendants(frag)
+        .filter(|n| d.node(*n).html_name() == Some("script"))
+        .collect();
+    for s in scripts {
+        if let Some(e) = d.element_mut(s) {
+            e.script_started = true;
+            e.parser_inserted = false;
+        }
+    }
+    frag
+}
+
+/// `node` as HTML (`outerHTML`), or only its children (`innerHTML`).
+pub fn serialize(dom: &Dom, node: NodeId, include_node: bool) -> String {
+    use html5ever::serialize::{SerializeOpts, TraversalScope};
+    let mut out = Vec::new();
+    let opts = SerializeOpts {
+        traversal_scope: if include_node {
+            TraversalScope::IncludeNode
+        } else {
+            // The element's name, so the text of `style`, `script` and
+            // the other raw-text elements is written unescaped.
+            TraversalScope::ChildrenOnly(dom.node(node).element().map(|e| e.name.clone()))
+        },
+        create_missing_parent: true,
+        ..Default::default()
+    };
+    let _ = html5ever::serialize::serialize(&mut out, &Tree { dom, node }, opts);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+struct Tree<'a> {
+    dom: &'a Dom,
+    node: NodeId,
+}
+
+impl html5ever::serialize::Serialize for Tree<'_> {
+    fn serialize<S: html5ever::serialize::Serializer>(
+        &self,
+        s: &mut S,
+        scope: html5ever::serialize::TraversalScope,
+    ) -> std::io::Result<()> {
+        let start = match scope {
+            html5ever::serialize::TraversalScope::IncludeNode => vec![Emit::Node(self.node)],
+            html5ever::serialize::TraversalScope::ChildrenOnly(_) => children(self.dom, self.node),
+        };
+        write(self.dom, start, s)
+    }
+}
+
+enum Emit {
+    Node(NodeId),
+    End(QualName),
+}
+
+/// A node's children to write, last first; a `<template>`'s are its
+/// contents.
+fn children(dom: &Dom, node: NodeId) -> Vec<Emit> {
+    let parent = dom
+        .node(node)
+        .element()
+        .and_then(|e| e.template_contents)
+        .unwrap_or(node);
+    let mut v: Vec<Emit> = dom.children(parent).map(Emit::Node).collect();
+    v.reverse();
+    v
+}
+
+/// Write the nodes on `stack`, with a stack of its own rather than
+/// recursion: a tree script built deep cannot overflow this one.
+/// HTML's serialized name of an element outside the HTML, SVG and
+/// MathML namespaces: its qualified name (the serializer writes only the
+/// local name).
+fn serialized_element(name: &QualName) -> QualName {
+    match (&name.ns, &name.prefix) {
+        (ns, Some(prefix)) if *ns != ns!(html) && *ns != ns!(svg) && *ns != ns!(mathml) => {
+            QualName::new(
+                None,
+                name.ns.clone(),
+                LocalName::from(format!("{prefix}:{}", name.local)),
+            )
+        }
+        _ => name.clone(),
+    }
+}
+
+/// HTML's serialized name of an attribute: the serializer knows the XML,
+/// XMLNS and XLink namespaces; any other is written as the qualified name
+/// (it would write `unknown_namespace:`).
+fn serialized_attribute(name: &QualName) -> QualName {
+    if name.ns == ns!() || name.ns == ns!(xml) || name.ns == ns!(xmlns) || name.ns == ns!(xlink) {
+        return name.clone();
+    }
+    let local = match &name.prefix {
+        Some(prefix) => format!("{prefix}:{}", name.local),
+        None => name.local.to_string(),
+    };
+    QualName::new(None, ns!(), LocalName::from(local))
+}
+
+fn write<S: html5ever::serialize::Serializer>(
+    dom: &Dom,
+    mut stack: Vec<Emit>,
+    s: &mut S,
+) -> std::io::Result<()> {
+    while let Some(step) = stack.pop() {
+        let node = match step {
+            Emit::End(name) => {
+                s.end_elem(name)?;
+                continue;
+            }
+            Emit::Node(n) => n,
+        };
+        match &dom.node(node).data {
+            NodeData::Element(e) => {
+                let name = serialized_element(&e.name);
+                let attrs: Vec<(QualName, &str)> = e
+                    .attrs
+                    .iter()
+                    .map(|a| (serialized_attribute(&a.name), a.value.as_str()))
+                    .collect();
+                s.start_elem(name.clone(), attrs.iter().map(|(n, v)| (n, *v)))?;
+                stack.push(Emit::End(name));
+                stack.extend(children(dom, node));
+            }
+            NodeData::Text(t) => s.write_text(t)?,
+            NodeData::Comment(t) => s.write_comment(t)?,
+            NodeData::Doctype { name, .. } => s.write_doctype(name)?,
+            NodeData::ProcessingInstruction { target, data } => {
+                s.write_processing_instruction(target, data)?
+            }
+            NodeData::Document(_) | NodeData::Fragment => stack.extend(children(dom, node)),
+        }
+    }
+    Ok(())
+}
+
 /// Parse a whole document without running scripts (tests, `about:blank`).
 pub fn parse_inert(dom: &Rc<RefCell<Dom>>, document: NodeId, text: &str) {
     let mut p = DocumentParser::new(dom.clone(), document);
@@ -303,6 +475,37 @@ mod tests {
         assert!(d.node(first).element().unwrap().parser_inserted);
         let html = d.document_element(doc).unwrap();
         assert_eq!(d.node(html).html_name(), Some("html"));
+    }
+
+    #[test]
+    fn fragments_parse_in_context_and_serialize_back() {
+        let dom = Rc::new(RefCell::new(Dom::new()));
+        let doc = dom.borrow_mut().create_document(None);
+        let div = QualName::new(None, ns!(html), local_name!("div"));
+        let frag = parse_fragment(
+            &dom,
+            doc,
+            div,
+            "<b class=\"x\">a &amp; b</b><br><script>run()</script><svg><path d=M0></path></svg>",
+        );
+        let d = dom.borrow();
+        assert_eq!(d.children(frag).count(), 4);
+        let script = d.find_html(frag, "script").unwrap();
+        assert!(d.node(script).element().unwrap().script_started);
+        assert_eq!(
+            serialize(&d, frag, false),
+            "<b class=\"x\">a &amp; b</b><br><script>run()</script><svg><path d=\"M0\"></path></svg>"
+        );
+        let b = d.children(frag).next().unwrap();
+        assert_eq!(d.node(b).owner, doc);
+        assert_eq!(serialize(&d, b, true), "<b class=\"x\">a &amp; b</b>");
+        // A table row parses as a row only in a table's context.
+        drop(d);
+        let tbody = QualName::new(None, ns!(html), local_name!("tbody"));
+        let rows = parse_fragment(&dom, doc, tbody, "<tr><td>1</td></tr>");
+        let d = dom.borrow();
+        let tr = d.children(rows).next().unwrap();
+        assert_eq!(d.node(tr).html_name(), Some("tr"));
     }
 
     #[test]

@@ -216,6 +216,15 @@ pub struct Host {
     pub focused: Cell<bool>,
     /// The scripts running, innermost last (`document.currentScript`).
     pub current_script: RefCell<Vec<NodeId>>,
+    /// The focused element (`document.activeElement`), if not the body.
+    pub active_element: Cell<Option<NodeId>>,
+    /// The element under the pointer, for `mouseover` and `mouseout`.
+    pub hovered: Cell<Option<NodeId>>,
+    /// Pointers captured by an element (`setPointerCapture`), by id: the
+    /// pending capture, which takes effect at the next pointer event.
+    pub pointer_capture: RefCell<HashMap<i32, NodeId>>,
+    /// The mouse's state between the person's input messages.
+    pub pointer: RefCell<crate::input::PointerState>,
     /// `[SameObject]` attributes of nodes (`childNodes`, `children`): one
     /// object per node and attribute.
     pub same_object: RefCell<HashMap<(NodeId, u16), PlatformRef>>,
@@ -276,7 +285,19 @@ impl Host {
         iface: u16,
         data: impl FnOnce() -> Box<dyn Any>,
     ) -> PlatformRef {
-        if let Some(r) = self.same_object.borrow().get(&(node, iface)) {
+        self.same_object_keyed(node, iface, iface, data)
+    }
+
+    /// [`Host::same_object`] for a node with more than one attribute of
+    /// one interface (`classList` and `relList`): `key` tells them apart.
+    pub fn same_object_keyed(
+        &self,
+        node: NodeId,
+        key: u16,
+        iface: u16,
+        data: impl FnOnce() -> Box<dyn Any>,
+    ) -> PlatformRef {
+        if let Some(r) = self.same_object.borrow().get(&(node, key)) {
             return *r;
         }
         let realm = {
@@ -285,7 +306,7 @@ impl Host {
         }
         .unwrap_or(RealmId(0));
         let r = self.new_object(realm, iface, data());
-        self.same_object.borrow_mut().insert((node, iface), r);
+        self.same_object.borrow_mut().insert((node, key), r);
         r
     }
 

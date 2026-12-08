@@ -19,6 +19,7 @@ fn code(name: &str) -> u32 {
         ("NoModificationAllowedError", 7),
         ("NotFoundError", 8),
         ("NotSupportedError", 9),
+        ("InUseAttributeError", 10),
         ("InvalidStateError", 11),
         ("SyntaxError", 12),
         ("InvalidModificationError", 13),

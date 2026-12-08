@@ -90,15 +90,39 @@ pub fn throw(scope: &mut Scope<'_, '_>, e: Error) {
     scope.throw_exception(exception);
 }
 
+/// A promise already settled with `value`: fulfilled, or rejected when
+/// `reject`.
+pub fn settled<'s>(scope: &mut Scope<'s, '_>, value: Value<'s>, reject: bool) -> Result<Value<'s>> {
+    let resolver = v8::PromiseResolver::new(scope).ok_or(Error::Thrown)?;
+    if reject {
+        resolver.reject(scope, value);
+    } else {
+        resolver.resolve(scope, value);
+    }
+    Ok(resolver.get_promise(scope).into())
+}
+
+/// A promise rejected with a `TypeError` saying `message`.
+pub fn rejected_type_error<'s>(scope: &mut Scope<'s, '_>, message: &str) -> Result<Value<'s>> {
+    let msg = string(scope, message);
+    let e = v8::Exception::type_error(scope, msg);
+    settled(scope, e, true)
+}
+
 /// A `DOMException` when the realm has the interface, else an `Error`
 /// with the name set.
 pub fn dom_exception<'s>(scope: &mut Scope<'s, '_>, kind: &str, message: &str) -> Value<'s> {
-    let global = scope.get_current_context().global(scope);
-    let key = name(scope, "DOMException");
+    // The realm's own constructor, from its template: never whatever page
+    // script has put at `window.DOMException`.
     let msg = string(scope, message);
-    if let Some(ctor) = global.get(scope, key.into())
-        && let Ok(ctor) = v8::Local::<v8::Function>::try_from(ctor)
-    {
+    let template = {
+        let host = host(scope);
+        let templates = host.templates.borrow();
+        templates
+            .get(crate::bindings::generated::iface::DOMException as usize)
+            .map(|t| v8::Local::new(scope, t))
+    };
+    if let Some(ctor) = template.and_then(|t| t.get_function(scope)) {
         let kind_s = string(scope, kind);
         if let Some(e) = ctor.new_instance(scope, &[msg.into(), kind_s.into()]) {
             return e.into();
@@ -128,6 +152,49 @@ pub fn finish<'s>(
 }
 
 /// An indexed getter's answer.
+/// Record what an error says about the engine without throwing it: an
+/// interceptor that declines a property must not throw, yet a member the
+/// engine lacks is still counted.
+pub fn noted(scope: &mut Scope<'_, '_>, e: &Error) {
+    if let Error::Unimplemented(what) = e {
+        host(scope).diagnostics.borrow_mut().unimplemented(what);
+    }
+}
+
+/// An indexed write the object refuses: intercepted and failed, so V8
+/// ignores it, or throws a `TypeError` where the language says to (strict
+/// code, `Object.defineProperty`).
+pub fn refuse_index(mut rv: v8::ReturnValue<v8::Boolean>) -> v8::Intercepted {
+    rv.set_bool(false);
+    v8::Intercepted::kYes
+}
+
+/// Put `Symbol.unscopables` on the prototype of the interface `t` makes:
+/// a null-prototype object with each name set to true.
+pub fn unscopables(scope: &mut Scope<'_, '_>, t: v8::Local<v8::FunctionTemplate>, names: &[&str]) {
+    let Some(f) = t.get_function(scope) else {
+        return;
+    };
+    let pk = name(scope, "prototype");
+    let Some(proto) = f.get(scope, pk.into()).and_then(|p| p.to_object(scope)) else {
+        return;
+    };
+    let keys: Vec<v8::Local<v8::Name>> = names.iter().map(|n| name(scope, n).into()).collect();
+    let values: Vec<v8::Local<v8::Value>> = names
+        .iter()
+        .map(|_| v8::Boolean::new(scope, true).into())
+        .collect();
+    let null = v8::null(scope).into();
+    let list = v8::Object::with_prototype_and_properties(scope, null, &keys, &values);
+    let key = v8::Symbol::get_unscopables(scope);
+    proto.define_own_property(
+        scope,
+        key.into(),
+        list.into(),
+        v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
+    );
+}
+
 pub fn intercepted<'s>(
     scope: &mut Scope<'s, '_>,
     result: Result<Value<'s>>,
@@ -145,6 +212,25 @@ pub fn intercepted<'s>(
     }
 }
 
+/// A named setter's or deleter's answer: handled, or the error thrown.
+pub fn intercepted_unit(scope: &mut Scope<'_, '_>, result: Result<()>) -> v8::Intercepted {
+    if let Err(e) = result {
+        throw(scope, e);
+    }
+    v8::Intercepted::kYes
+}
+
+/// `@@iterator` from `Array.prototype.values`, for interfaces with an
+/// indexed getter and a length but no `iterable<>` (`HTMLCollection`).
+pub fn array_iterator(scope: &mut v8::PinScope<'_, '_, ()>, proto: v8::Local<v8::ObjectTemplate>) {
+    let iter = v8::Symbol::get_iterator(scope);
+    proto.set_intrinsic_data_property(
+        iter.into(),
+        v8::Intrinsic::ArrayProtoValues,
+        v8::PropertyAttribute::DONT_ENUM,
+    );
+}
+
 /// `forEach`, `keys`, `values`, `entries` and iteration taken from
 /// `Array.prototype`, for interfaces with an indexed getter and a length.
 pub fn array_like_iteration(
@@ -152,8 +238,7 @@ pub fn array_like_iteration(
     proto: v8::Local<v8::ObjectTemplate>,
 ) {
     let attr = || v8::PropertyAttribute::DONT_ENUM;
-    let iter = v8::Symbol::get_iterator(scope);
-    proto.set_intrinsic_data_property(iter.into(), v8::Intrinsic::ArrayProtoValues, attr());
+    array_iterator(scope, proto);
     for (key, intrinsic) in [
         ("forEach", v8::Intrinsic::ArrayProtoForEach),
         ("keys", v8::Intrinsic::ArrayProtoKeys),
@@ -329,6 +414,14 @@ pub fn to_string(scope: &mut Scope<'_, '_>, v: Value<'_>) -> Result<String> {
     }
     let s = v.to_string(scope).ok_or(Error::Thrown)?;
     Ok(s.to_rust_string_lossy(scope))
+}
+
+/// `[LegacyNullToEmptyString] DOMString`: `null` is `""`.
+pub fn to_string_null_empty(scope: &mut Scope<'_, '_>, v: Value<'_>) -> Result<String> {
+    if v.is_null() {
+        return Ok(String::new());
+    }
+    to_string(scope, v)
 }
 
 pub fn to_node(scope: &mut Scope<'_, '_>, v: Value<'_>, iface: u16, ctx: &str) -> Result<NodeId> {
