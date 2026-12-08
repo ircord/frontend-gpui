@@ -136,6 +136,12 @@ client; it never speaks IRC itself. Layout and commands are in
   two trees are kept in step) and, when `Config::video` is set (the child
   the app starts), plays media through `src/video.rs`; without it media run
   in the decode-nothing shell of `src/media/`. Tests: `crates/web/tests/render.rs`.
+- `crates/web-decode` (no GPUI, no V8, no C) decodes what Media Source
+  Extensions append, on the processor: its `Player` is a
+  `ircord_platform::video::Video` that source buffers feed through
+  `need`/`push`, and `support::supports` is the engine's whole
+  `isTypeSupported` answer. A codec or a larger picture is promised there
+  only after its ignored `bench` test shows it decodes in time.
 - The sign-in lives in the OS credential store; there is deliberately no file
   fallback. A Linux session without a keyring service shows the error.
 

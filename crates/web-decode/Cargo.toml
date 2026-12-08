@@ -1,0 +1,28 @@
+[package]
+name = "ircord-web-decode"
+description = "The web engine's own decoders for Media Source Extensions: AV1, VP9, Opus and AAC in pure Rust, played with picture and sound in step. No GPUI, no JavaScript engine."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Sound out (`ircord_platform::audio::Stream`) and the `Video` trait the
+# media element drives.
+ircord-platform = { path = "../platform" }
+libc = "0.2"
+log = "0.4"
+# Opus, in Rust, with no C library.
+opus-pure = "0.2.6"
+# AV1: the Rust port of dav1d. Without its assembly: that needs nasm in
+# every build image, and the Rust paths are fast enough for the 1080p30
+# this decoder promises (`support`).
+rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8"] }
+# AAC-LC, the decoder `rodio` already brings for the platform's sound.
+symphonia-codec-aac = "0.5.5"
+symphonia-core = "0.5.5"
+# VP9, in Rust, with no C library.
+rusty_vp9 = "0.3.0"
+
+[dev-dependencies]
+# The AV1 test vectors' reference sums.
+md-5 = "0.10"
