@@ -17,11 +17,10 @@
 //! - [`Feed`] is the other side: it hands the frames around the playback
 //!   position to the decode path, from a random access point, and starts
 //!   over at a seek.
-//! - [`decode`] is that decode path's interface. The software decoders and
-//!   the audio output are another stream of work (ircord/issues#246, stream
-//!   C2); until it lands, [`decode::Measure`] decodes nothing and only keeps
-//!   time, for tests and measurements. The engine the app starts offers a
-//!   `MediaSource` only with real decoders.
+//! - [`decode`] is that decode path's interface. The engine's own decoders
+//!   (`ircord_web_decode`) implement it in `crates/web`'s `media::decode`;
+//!   [`decode::Measure`] decodes nothing and only keeps time, for tests and
+//!   measurements.
 //!
 //! The V8 bindings in `ircord-web` (`bindings/media_source.rs`,
 //! `bindings/source_buffer.rs`) are the thin layer over this: the checks

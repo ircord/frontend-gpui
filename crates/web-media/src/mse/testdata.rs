@@ -236,6 +236,12 @@ pub mod mp4 {
     }
 
     fn fragment(track: u32, base: Option<u64>, samples: &[S], cut: usize) -> Vec<u8> {
+        let size: u32 = samples.iter().map(|s| s.size).sum();
+        let payload = vec![0xA5u8; (size as usize).saturating_sub(cut)];
+        fragment_of(track, base, samples, &payload)
+    }
+
+    fn fragment_of(track: u32, base: Option<u64>, samples: &[S], payload: &[u8]) -> Vec<u8> {
         let tfhd = mp4_box(b"tfhd", &full(0, 0x2_0000, &track.to_be_bytes()));
         let tfdt = base.map(|b| mp4_box(b"tfdt", &full(1, 0, &b.to_be_bytes())));
         let trun = |offset: u32| {
@@ -265,14 +271,18 @@ pub mod mp4 {
             )
         };
         let len = moof(0).len() as u32;
-        let size: u32 = samples.iter().map(|s| s.size).sum();
-        let payload = vec![0xA5u8; (size as usize).saturating_sub(cut)];
         [
             mp4_box(b"styp", b"msdh\0\0\0\0msdhmsix"),
             moof(len + 8),
-            mp4_box(b"mdat", &payload),
+            mp4_box(b"mdat", payload),
         ]
         .concat()
+    }
+
+    /// A segment of real samples: each of `samples` (its size included)
+    /// takes its bytes from `data`, in order.
+    pub fn segment_of(track: u32, base: u64, samples: &[S], data: &[u8]) -> Vec<u8> {
+        fragment_of(track, Some(base), samples, data)
     }
 
     /// `styp`, `moof` and `mdat`: `samples` of `track` from `base` (in

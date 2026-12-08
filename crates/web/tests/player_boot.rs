@@ -15,8 +15,10 @@
 //! `IRCORD_WEB_MSE=1` gives the page Media Source Extensions
 //! (`ircord_web::media::MediaMode::Adaptive`) on decoders that decode
 //! nothing (`ircord_web_media::mse::Measure`): the player takes its
-//! adaptive streams, which are parsed into the source buffers and timed;
-//! without it the player takes its plain media URL.
+//! adaptive streams, which are parsed into the source buffers and timed.
+//! `IRCORD_WEB_MSE=decode` does the same on the engine's own decoders
+//! (`ircord_web::media::decode`, sound to no device), as the app does;
+//! without either the player takes its plain media URL.
 //!
 //! The player asks for media only once played: 12 s after the load the
 //! test presses the middle of a 640×360 viewport, YouTube's play button,
@@ -43,12 +45,18 @@ fn player_boot() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
     let url = Url::parse(&format!("https://www.youtube.com/embed/{video}")).unwrap();
-    let media = match std::env::var("IRCORD_WEB_MSE").as_deref() {
-        Ok("1" | "count" | "adaptive") => MediaMode::Adaptive,
+    let mse = std::env::var("IRCORD_WEB_MSE").ok();
+    let media = match mse.as_deref() {
+        Some("1" | "count" | "adaptive" | "decode") => MediaMode::Adaptive,
         _ => MediaMode::Plain,
     };
+    let decoders = (mse.as_deref() == Some("decode")).then(|| {
+        std::rc::Rc::new(ircord_web::media::decode::Engine::silent())
+            as std::rc::Rc<dyn ircord_web_media::mse::Decoders>
+    });
     let mut page = Page::new(Config {
         media,
+        decoders,
         ..Config::default()
     })
     .expect("a page");

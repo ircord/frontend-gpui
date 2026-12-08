@@ -1,10 +1,9 @@
 //! The decode path a media source plays through.
 //!
-//! STUB(C2): ircord/issues#246 builds the real one in a parallel stream
-//! (C2: software decoding of AV1, VP9, H.264, Opus and AAC, sound output,
-//! picture and sound in step, capped honestly at 1080p30). This is the
-//! smallest interface the media source side needs from it, and what it
-//! assumes:
+//! The engine's own decoders (`ircord_web_decode`, AV1, VP9, Opus and AAC
+//! on the processor, with sound out) sit behind it in `crates/web`
+//! (`media::decode`). This is all the media source side needs of a decode
+//! path, and what it assumes:
 //!
 //! - [`Decoders::supports`] is the honest answer to "does this decode
 //!   here?" for one codec and the picture or sound the page asks about.
@@ -101,7 +100,7 @@ pub struct Measure {
 }
 
 impl Default for Measure {
-    /// The codecs and limits of the software decode path planned in C2.
+    /// Codecs and limits like the engine's own decoders' (plus H.264).
     fn default() -> Self {
         Self {
             codecs: vec![Codec::H264, Codec::Vp9, Codec::Av1, Codec::Aac, Codec::Opus],

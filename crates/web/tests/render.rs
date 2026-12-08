@@ -1004,3 +1004,92 @@ fn clearing_src_object_detaches_the_media_source() {
     assert_eq!(p.eval("v.currentTime").unwrap(), t);
     assert!(fake.lock().unwrap().opened.is_empty());
 }
+
+/// The frames of an IVF file.
+fn ivf(bytes: &[u8]) -> Vec<&[u8]> {
+    let header = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let mut at = header;
+    let mut frames = Vec::new();
+    while at + 12 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        frames.push(&bytes[at + 12..at + 12 + size]);
+        at += 12 + size;
+    }
+    frames
+}
+
+#[test]
+fn a_media_source_plays_vp9_through_the_engines_own_decoders() {
+    use ircord_web_media::mse::testdata::mp4::{self, S};
+    // libvpx's ball: a white ball on black, 176×144, a key frame every six.
+    let stream = include_bytes!("../../web-decode/tests/data/vp9-176x144.ivf");
+    let frames = ivf(stream);
+    assert_eq!(frames.len(), 12);
+    let samples: Vec<S> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let size = f.len() as u32;
+            if i % 6 == 0 {
+                S::key(3000, size)
+            } else {
+                S::delta(3000, size)
+            }
+        })
+        .collect();
+    let data = frames.concat();
+    let init = mp4::init(&[mp4::vp9(1, 90_000)], None);
+    // The twelve frames five times over: two seconds.
+    let segments: Vec<String> = (0..5)
+        .map(|i| js_bytes(&mp4::segment_of(1, i * 12 * 3000, &samples, &data)))
+        .collect();
+    let fake = Shared::default();
+    let mut p = page_from(Config {
+        allow: Box::new(|_| true),
+        video: player(&fake),
+        media: ircord_web::media::MediaMode::Adaptive,
+        decoders: Some(Rc::new(ircord_web::media::decode::Engine::silent())),
+        ..Config::default()
+    });
+    p.load_html(
+        Url::parse("https://example.test/embed").unwrap(),
+        &format!(
+            r#"<body style="margin:0;background:rgb(255,0,0)"><video id=v style="display:block;width:320px;height:180px"></video>{LOG}</body>"#
+        ),
+    );
+    run(&mut p, Duration::from_millis(300));
+    p.eval(&format!(
+        "const ms = new MediaSource();
+         ms.addEventListener('sourceopen', () => {{
+           const sb = ms.addSourceBuffer('video/mp4; codecs=\"vp09.00.40.08\"');
+           const parts = [{}, {}];
+           const next = () => parts.length ? sb.appendBuffer(parts.shift()) : ms.endOfStream();
+           sb.addEventListener('updateend', next);
+           next();
+         }}, {{ once: true }});
+         v.src = URL.createObjectURL(ms);
+         v.play().then(() => log.push('resolved'));",
+        js_bytes(&init),
+        segments.join(", "),
+    ))
+    .unwrap();
+    let msgs = run_until(&mut p, "log.includes('resolved') && v.currentTime > 0.3");
+    assert_eq!(fallbacks(&msgs), 0, "{msgs:?}");
+    assert!(fake.lock().unwrap().opened.is_empty());
+    let (picture, _) = run(&mut p, Duration::from_millis(300));
+    let picture = picture.expect("a picture");
+    // The decoded picture's black where the video is; the page's red
+    // (which shows through the video's box without a picture) beside it.
+    let dark = (0..180)
+        .flat_map(|y| (0..320).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&picture, x, y)[..3].iter().all(|c| *c < 64))
+        .count();
+    assert!(
+        dark > 320 * 180 / 2,
+        "{dark} dark pixels in the video's box"
+    );
+    assert_eq!(pixel(&picture, 360, 50), RED);
+    // It plays on to the end.
+    run_until(&mut p, "v.ended");
+    assert_eq!(p.eval("v.error").unwrap(), "null");
+}

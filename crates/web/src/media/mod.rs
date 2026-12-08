@@ -27,6 +27,7 @@
 //! The formats the shell says it plays without a media source are ones it
 //! can name honestly: the H.264 and AAC MP4 the app's video layer plays.
 
+pub mod decode;
 pub mod mp4;
 
 use std::cell::RefCell;
@@ -56,15 +57,13 @@ pub enum MediaMode {
     Adaptive,
 }
 
-/// The decoders the engine the app starts plays media sources with.
-///
-/// STUB(C2): stream C2 (software decoding, `yt-engine-c2`) provides them,
-/// as an `ircord_web_media::mse::Decoders`; until it lands there are none,
-/// and the engine offers no Media Source Extensions (the player keeps its
-/// plain media URL), since offering codecs it cannot decode would not be
-/// honest. C2 replaces this body.
+/// The decoders the engine the app starts plays media sources with: the
+/// engine's own ([`decode::Engine`], the same Rust on every system), with
+/// sound to the system's output device. `None` would mean the engine
+/// offers no Media Source Extensions (the player keeps its plain media
+/// URL): offering codecs nothing decodes would not be honest.
 pub fn system_decoders() -> Option<Rc<dyn Decoders>> {
-    None
+    Some(Rc::new(decode::Engine::new()))
 }
 
 /// What media sources decode with

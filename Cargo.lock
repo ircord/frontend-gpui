@@ -6031,6 +6031,7 @@ dependencies = [
  "html5ever 0.40.1",
  "ircord-platform",
  "ircord-web-bindgen",
+ "ircord-web-decode",
  "ircord-web-media",
  "ircord-web-render",
  "log",

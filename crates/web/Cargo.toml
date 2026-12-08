@@ -19,6 +19,8 @@ encoding_rs = "0.8"
 html5ever = "0.40"
 # The app's and the engine's protocol, and the app's side of a page.
 ircord-platform = { path = "../platform" }
+# Media sources' decoders: AV1, VP9, Opus and AAC in Rust.
+ircord-web-decode = { path = "../web-decode" }
 # Layout and paint (Blitz), and `<video>` on the system's player.
 ircord-web-media = { path = "../web-media" }
 ircord-web-render = { path = "../web-render" }
