@@ -14,7 +14,7 @@
 //! `async` and inserted ones when they arrive. Module scripts are not
 //! supported and are listed in the diagnostics.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,6 +45,9 @@ pub struct Config {
     /// ([`crate::child::allowed`]).
     pub allow: Box<dyn Fn(&Url) -> bool>,
     pub renderer: Box<dyn Renderer>,
+    /// Whether pages get Media Source Extensions (`crate::media`): by
+    /// default not, and players use their plain media URL.
+    pub media: crate::media::MediaMode,
 }
 
 impl Default for Config {
@@ -53,6 +56,7 @@ impl Default for Config {
             jitless: false,
             allow: Box::new(crate::child::allowed),
             renderer: Box::new(NoRenderer),
+            media: Default::default(),
         }
     }
 }
@@ -107,6 +111,7 @@ impl Page {
             frame_callbacks: RefCell::new(Vec::new()),
             next_frame_callback: Default::default(),
             requests: RefCell::new(HashMap::new()),
+            handling: Cell::new(None),
             listeners: RefCell::new(HashMap::new()),
             handlers: RefCell::new(HashMap::new()),
             diagnostics: RefCell::new(Diagnostics::default()),
@@ -129,6 +134,7 @@ impl Page {
         isolate.set_promise_reject_callback(promise_rejected);
         isolate.add_message_listener(uncaught);
         isolate.set_slot(host.clone());
+        isolate.set_slot(config.media);
         let top = {
             v8::scope!(let scope, &mut isolate);
             let templates = idl::create_templates(scope);
@@ -460,6 +466,11 @@ impl Page {
                 self.scanners.remove(&id);
             }
         }
+        // Canceled requests send nothing more: their scanners go.
+        let requests = self.host.requests.borrow();
+        self.scanners
+            .retain(|r, _| *r == id || requests.contains_key(r));
+        drop(requests);
         let realm = match self.host.requests.borrow().get(&id) {
             Some((realm, _)) => *realm,
             None => return,
@@ -471,8 +482,11 @@ impl Page {
             Box::new(move |scope| {
                 let taken = host.requests.borrow_mut().remove(&id);
                 if let Some((realm, mut handler)) = taken {
+                    host.handling.set(Some((id, false)));
                     handler(scope, event);
-                    if !finished {
+                    // A handler may cancel its own request (`Host::cancel`).
+                    let canceled = host.handling.take().is_some_and(|(_, c)| c);
+                    if !finished && !canceled {
                         host.requests.borrow_mut().insert(id, (realm, handler));
                     }
                 }
@@ -652,6 +666,7 @@ impl Drop for Page {
         self.host.requests.borrow_mut().clear();
         self.host.objects.borrow_mut().clear();
         *self.host.security_token.borrow_mut() = None;
+        crate::fetch::drop_state(&mut self.isolate);
         self.isolate.remove_slot::<Rc<Host>>();
     }
 }
@@ -720,6 +735,7 @@ pub fn create_realm(
         let templates = host.templates.borrow();
         idl::install(scope, global, &templates);
     }
+    crate::media::realm_created(scope, global);
     let realm = Realm {
         context: v8::Global::new(scope, ctx),
         window: v8::Global::new(scope, global),

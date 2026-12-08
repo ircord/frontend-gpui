@@ -39,7 +39,7 @@ impl DocumentImpl for Impl {
     }
 
     fn get_document_uri(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<String> {
-        Self::get_url(scope, this)
+        <Impl as DocumentImpl>::get_url(scope, this)
     }
 
     fn get_compat_mode(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<String> {

@@ -163,6 +163,55 @@ pub fn array_like_iteration(
     }
 }
 
+/// What a pair iterator (`iterable<K, V>`) yields.
+#[derive(Clone, Copy)]
+pub enum PairKind {
+    Entries,
+    Keys,
+    Values,
+}
+
+/// An iterator over `pairs`, as `entries()`, `keys()` or `values()`
+/// return it: an array iterator over a snapshot taken now.
+pub fn pair_iterator<'s>(
+    scope: &mut Scope<'s, '_>,
+    pairs: Vec<(Value<'s>, Value<'s>)>,
+    kind: PairKind,
+) -> Result<Value<'s>> {
+    let items: Vec<Value<'s>> = pairs
+        .into_iter()
+        .map(|(k, v)| match kind {
+            PairKind::Entries => v8::Array::new_with_elements(scope, &[k, v]).into(),
+            PairKind::Keys => k,
+            PairKind::Values => v,
+        })
+        .collect();
+    let array = v8::Array::new_with_elements(scope, &items);
+    let key = v8::Symbol::get_iterator(scope);
+    let f = array.get(scope, key.into()).ok_or(Error::Thrown)?;
+    let f = v8::Local::<v8::Function>::try_from(f).map_err(|_| Error::Thrown)?;
+    f.call(scope, array.into(), &[]).ok_or(Error::Thrown)
+}
+
+/// `forEach(callback, thisArg)` over `pairs`: `callback(value, key, this)`.
+pub fn pair_for_each<'s>(
+    scope: &mut Scope<'s, '_>,
+    args: &Args<'s>,
+    pairs: Vec<(Value<'s>, Value<'s>)>,
+) -> Result<Value<'s>> {
+    let callback = v8::Local::<v8::Function>::try_from(args.get(0)).map_err(|_| {
+        Error::Type("Failed to execute 'forEach': parameter 1 is not of type 'Function'.".into())
+    })?;
+    let this_arg = args.get(1);
+    let me: Value<'s> = args.this().into();
+    for (k, v) in pairs {
+        callback
+            .call(scope, this_arg, &[v, k, me])
+            .ok_or(Error::Thrown)?;
+    }
+    Ok(v8::undefined(scope).into())
+}
+
 pub fn require_args(args: &Args<'_>, n: usize, ctx: &str) -> Result<()> {
     let have = args.length().max(0) as usize;
     if have < n {

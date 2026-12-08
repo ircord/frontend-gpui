@@ -89,6 +89,9 @@ pub enum Member {
     /// `iterable<T>` on an interface with an indexed getter: iterates like
     /// an array.
     ValueIterable,
+    /// `iterable<K, V>`: `entries`, `keys`, `values`, `forEach` and
+    /// `@@iterator` over the pairs the implementation lists.
+    PairIterable,
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +418,9 @@ impl Conv<'_, '_> {
                 }
             }
             InterfaceMember::Stringifier(_) => iface.members.push(Member::Stringifier),
+            InterfaceMember::Iterable(weedle::interface::IterableInterfaceMember::Double(_)) => {
+                iface.members.push(Member::PairIterable)
+            }
             InterfaceMember::Iterable(_) => iface.members.push(Member::ValueIterable),
             InterfaceMember::AsyncIterable(_) => iface.skipped.push("async iterable".into()),
             InterfaceMember::Maplike(_) => iface.skipped.push("maplike".into()),

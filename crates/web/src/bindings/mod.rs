@@ -221,8 +221,8 @@ mod tests {
         assert_eq!(name(&dom, custom), "HTMLElement");
         assert_eq!(name(&dom, section), "HTMLElement");
         assert_eq!(name(&dom, blink), "HTMLUnknownElement");
-        // Not declared yet, but HTML's: never "unknown".
-        assert_eq!(name(&dom, video), "HTMLElement");
+        assert_eq!(name(&dom, video), "HTMLVideoElement");
+        // Not declared, but HTML's: never "unknown".
         assert_eq!(name(&dom, center), "HTMLElement");
         assert_eq!(name(&dom, text), "Text");
     }

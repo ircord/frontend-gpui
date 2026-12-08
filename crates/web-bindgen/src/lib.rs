@@ -381,6 +381,12 @@ fn emit_trait(b: &mut String, model: &Model, iface: &Interface) {
                     "    fn stringify(scope: &mut Scope<'_, '_>{this_param}) -> Result<String> {{ Err(glue::Error::Unimplemented(\"{name} stringifier\")) }}"
                 );
             }
+            Member::PairIterable => {
+                let _ = writeln!(
+                    b,
+                    "    fn pairs<'s>(scope: &mut Scope<'s, '_>{this_param}) -> Result<Vec<(Value<'s>, Value<'s>)>> {{ Err(glue::Error::Unimplemented(\"{name} iteration\")) }}"
+                );
+            }
             Member::Const { .. } | Member::IndexedGetter { .. } | Member::ValueIterable => {}
         }
     }
@@ -647,6 +653,45 @@ fn emit_glue(b: &mut String, model: &Model, iface: &Interface) {
                 }
                 let _ = writeln!(b, "        Err(_) => v8::Intercepted::kNo,\n    }}\n}}");
             }
+            Member::PairIterable => {
+                // One function lists the pairs; the iteration methods are
+                // the runtime's (`glue::pair_iterator`, `glue::pair_for_each`).
+                let fname = format!("__pairs_{name}");
+                let _ = writeln!(
+                    b,
+                    "fn {fname}<'s>(scope: &mut v8::PinScope<'s, '_>, this: v8::Local<'s, v8::Object>) -> Result<Vec<(Value<'s>, Value<'s>)>> {{"
+                );
+                let ctx = format!("{name}.entries");
+                match this_ty(model, iface) {
+                    Some("NodeId") => {
+                        let _ = writeln!(
+                            b,
+                            "    let this = glue::this_node(scope, this, iface::{name}, {ctx:?})?;"
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            b,
+                            "    let this = glue::this_platform(scope, this, iface::{name}, {ctx:?})?;"
+                        );
+                    }
+                }
+                let _ = writeln!(b, "    {tr}::pairs(scope, this)\n}}");
+                for (kind, method) in [
+                    ("Entries", "entries"),
+                    ("Keys", "keys"),
+                    ("Values", "values"),
+                ] {
+                    let _ = writeln!(
+                        b,
+                        "fn __{method}_{name}<'s>(scope: &mut v8::PinScope<'s, '_>, args: v8::FunctionCallbackArguments<'s>, rv: v8::ReturnValue<'s, v8::Value>) {{\n    let r = __pairs_{name}(scope, args.this()).and_then(|p| glue::pair_iterator(scope, p, glue::PairKind::{kind}));\n    glue::finish(scope, r, rv);\n}}"
+                    );
+                }
+                let _ = writeln!(
+                    b,
+                    "fn __forEach_{name}<'s>(scope: &mut v8::PinScope<'s, '_>, args: v8::FunctionCallbackArguments<'s>, rv: v8::ReturnValue<'s, v8::Value>) {{\n    let r = __pairs_{name}(scope, args.this()).and_then(|p| glue::pair_for_each(scope, &args, p));\n    glue::finish(scope, r, rv);\n}}"
+                );
+            }
             Member::Const { .. } | Member::ValueIterable => {}
         }
     }
@@ -759,6 +804,20 @@ fn emit_templates(b: &mut String, model: &Model, order: &[String]) {
                     let _ = writeln!(
                         b,
                         "        t.instance_template(scope).set_indexed_property_handler(v8::IndexedPropertyHandlerConfiguration::new().getter(__idx_{name}));"
+                    );
+                }
+                Member::PairIterable => {
+                    for (method, len) in
+                        [("entries", 0), ("keys", 0), ("values", 0), ("forEach", 1)]
+                    {
+                        let _ = writeln!(
+                            b,
+                            "        proto.set_with_attr(glue::name(scope, {method:?}).into(), v8::FunctionTemplate::builder(__{method}_{name}).length({len}).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope).into(), v8::PropertyAttribute::NONE);"
+                        );
+                    }
+                    let _ = writeln!(
+                        b,
+                        "        proto.set_with_attr(v8::Symbol::get_iterator(scope).into(), v8::FunctionTemplate::builder(__entries_{name}).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope).into(), v8::PropertyAttribute::DONT_ENUM);"
                     );
                 }
                 Member::ValueIterable => {
@@ -889,6 +948,23 @@ mod tests {
             b.contains("fn log<'s>(scope: &mut Scope<'s, '_>, data: Vec<Value<'s>>) -> Result<()>")
         );
         assert!(b.contains("pub const GLOBAL: Option<u16> = Some(iface::Window);"));
+    }
+
+    #[test]
+    fn pair_iterables_list_their_pairs() {
+        let out = make("interface H { iterable<ByteString, ByteString>; };");
+        let b = &out.bindings;
+        assert!(b.contains("fn pairs<'s>(scope: &mut Scope<'s, '_>, this: PlatformRef) -> Result<Vec<(Value<'s>, Value<'s>)>>"), "{b}");
+        assert!(
+            b.contains("v8::FunctionTemplate::builder(__forEach_H).length(1)"),
+            "{b}"
+        );
+        assert!(
+            b.contains(
+                "v8::Symbol::get_iterator(scope).into(), v8::FunctionTemplate::builder(__entries_H)"
+            ),
+            "{b}"
+        );
     }
 
     #[test]
