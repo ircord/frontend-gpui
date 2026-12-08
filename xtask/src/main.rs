@@ -157,7 +157,9 @@ fn check(root: &std::path::Path) -> Result<()> {
             "warnings",
         ],
     )?;
-    step("cargo clippy for macOS and Windows (ircord-platform)");
+    // The web engine's decoders too: the same code runs on all three, and
+    // nothing else compiles it for the other two.
+    step("cargo clippy for macOS and Windows (ircord-platform, ircord-web-decode)");
     container::run(
         root,
         &[
@@ -167,6 +169,8 @@ fn check(root: &std::path::Path) -> Result<()> {
             "aarch64-apple-darwin",
             "-p",
             "ircord-platform",
+            "-p",
+            "ircord-web-decode",
             "--",
             "-D",
             "warnings",
@@ -182,6 +186,8 @@ fn check(root: &std::path::Path) -> Result<()> {
             container::WINDOWS_TARGET,
             "-p",
             "ircord-platform",
+            "-p",
+            "ircord-web-decode",
             "--",
             "-D",
             "warnings",

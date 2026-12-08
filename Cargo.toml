@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/contract", "crates/client", "crates/app", "crates/dev", "crates/platform", "crates/video-gst", "crates/web", "crates/web-bindgen", "crates/web-media", "crates/web-render", "xtask"]
+members = ["crates/contract", "crates/client", "crates/app", "crates/dev", "crates/platform", "crates/video-gst", "crates/web", "crates/web-bindgen", "crates/web-decode", "crates/web-media", "crates/web-render", "xtask"]
 default-members = ["crates/contract", "crates/client", "crates/app"]
 
 [workspace.package]
@@ -181,3 +181,18 @@ opt-level = 1
 
 [profile.dev.package.async-executor]
 opt-level = 1
+
+# The web engine's decoders (crates/web-decode), optimised as they ship: their
+# tests play video in real time, which they cannot at a lower level on a
+# 2- or 4-processor CI runner.
+[profile.dev.package.rav1d]
+opt-level = 3
+
+[profile.dev.package.rusty_vp9]
+opt-level = 3
+
+[profile.dev.package.opus-pure]
+opt-level = 3
+
+[profile.dev.package.symphonia-codec-aac]
+opt-level = 3
