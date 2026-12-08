@@ -1,0 +1,9 @@
+[package]
+name = "ircord-web-bindgen"
+description = "Generates the V8 bindings of IRCord's web engine (crates/web) from WebIDL."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+weedle2 = "5"

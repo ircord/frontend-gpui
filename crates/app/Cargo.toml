@@ -7,6 +7,9 @@ publish.workspace = true
 
 [features]
 hot-reload = ["dep:gpui-pre", "gpui-pre/hot-reload"]
+# IRCord's own web engine (crates/web) for playing embedded videos inline:
+# experimental, and off by default while it grows.
+web-engine = ["dep:ircord-web"]
 
 [[bin]]
 name = "ircord"
@@ -18,6 +21,7 @@ path = "src/main.rs"
 # version gpui-kit uses.
 accesskit = "0.24"
 ircord-client.workspace = true
+ircord-web = { path = "../web", optional = true }
 ircord-platform = { path = "../platform" }
 anyhow.workspace = true
 url.workspace = true

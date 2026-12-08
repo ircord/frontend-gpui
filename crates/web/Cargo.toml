@@ -1,0 +1,30 @@
+[package]
+name = "ircord-web"
+description = "IRCord's own web engine for embedded players: V8, an HTML parser into its own DOM, the event loop and the network. No GPUI."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# The engine on its own, as `ircord --web-engine` runs it: the tests start
+# it through the app's side of the protocol.
+[[bin]]
+name = "ircord-web-engine"
+path = "src/bin/engine.rs"
+test = false
+
+[dependencies]
+anyhow.workspace = true
+html5ever = "0.40"
+# The app's and the engine's protocol, and the app's side of a page.
+ircord-platform = { path = "../platform" }
+log = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset", "cookies", "gzip", "brotli", "deflate"] }
+reqwest_cookie_store = "0.10"
+cookie_store = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+url.workspace = true
+v8 = "158"
+
+[build-dependencies]
+ircord-web-bindgen = { path = "../web-bindgen" }

@@ -289,6 +289,10 @@ pub fn run() {
         notify::identify(cx);
         gpui_kit::init(cx);
         init(cx);
+        // The inline player, with this executable as the engine's process.
+        // Its setting is off until someone turns it on.
+        #[cfg(feature = "web-engine")]
+        features::link_cards::install(std::rc::Rc::new(ircord_web::child::launch), cx);
         #[cfg(target_os = "macos")]
         install_app_menu(cx);
         cx.set_http_client(Arc::new(images::ImageClient::new(runtime.clone())));
