@@ -872,11 +872,31 @@ impl Page {
                 let rect = self.bounding_client_rect(node)?;
                 let mut visible = intersect(rect, viewport);
                 // `overflow` clips to the padding box, for boxes whose
-                // containing block is inside the clipping element.
+                // containing block is inside the clipping element. The
+                // root's `overflow`, and the body's when the root's is
+                // `visible`, belong to the viewport (CSS Overflow 3, §3.3),
+                // which is clipped already.
+                let root = self.doc.try_root_element().map(|r| r.id);
+                let body = root.and_then(|r| {
+                    let visible = !clips(&self.doc.resolved_style_value(r, "overflow"));
+                    let html = self.doc.get_node(r)?;
+                    visible
+                        .then(|| {
+                            html.children.iter().copied().find(|&c| {
+                                self.doc
+                                    .get_node(c)
+                                    .and_then(|n| n.element_data())
+                                    .is_some_and(|e| &*e.name.local == "body")
+                            })
+                        })
+                        .flatten()
+                });
                 let mut block = self.doc.get_node(node)?.containing_block();
                 while let Some(id) = block {
                     let n = self.doc.get_node(id)?;
                     if n.is_element()
+                        && Some(id) != root
+                        && Some(id) != body
                         && clips(&self.doc.resolved_style_value(id, "overflow"))
                         && let Some(clip) = self.padding_box(id)
                     {

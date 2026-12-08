@@ -698,6 +698,32 @@ fn a_clipped_video_shows_inside_the_padding_box() {
         }
     );
 
+    // The root's `overflow` is the viewport's, not its own box's: a root
+    // with no height clips nothing (YouTube's player page), nor does the
+    // body's, which goes to the viewport when the root's is `visible`.
+    for sheet in [
+        "html{overflow:hidden}body{margin:0;height:0}.p{position:absolute;left:0;top:0;width:200px;height:100px}",
+        "body{margin:0;overflow:hidden;height:0}.p{position:absolute;left:0;top:0;width:200px;height:100px}",
+    ] {
+        let mut page = load(&format!(
+            "{}<body><div class=p><video class=v style=\"width:200px;height:100px\"></video></div></body></html>",
+            head(sheet)
+        ));
+        let video = node(&page, ".v");
+        page.attach_media(video);
+        page.update(0.0);
+        assert_eq!(
+            page.media_layers()[0].visible,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0
+            },
+            "{sheet}"
+        );
+    }
+
     // An element that is not on the way to the video's containing block
     // does not clip it.
     let mut page = load(&format!(
