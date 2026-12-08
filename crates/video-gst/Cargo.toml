@@ -13,3 +13,7 @@ path = "src/main.rs"
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
+
+# The live test drives the web engine's <video> through this helper.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ircord-web-media = { path = "../web-media" }

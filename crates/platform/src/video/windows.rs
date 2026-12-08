@@ -8,7 +8,9 @@ use std::time::Duration;
 use windows::Foundation::{TimeSpan, TypedEventHandler, Uri};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Media::Core::MediaSource;
-use windows::Media::Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs};
+use windows::Media::Playback::{
+    MediaPlaybackSession, MediaPlaybackState, MediaPlayer, MediaPlayerFailedEventArgs,
+};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -28,6 +30,8 @@ struct Shared {
     frame: Option<Frame>,
     failed: bool,
     ended: bool,
+    seeks: u64,
+    asked: u64,
 }
 
 struct Target {
@@ -151,6 +155,8 @@ fn open_inner(url: &str, width: u32, height: u32) -> Result<WinVideo> {
         frame: None,
         failed: false,
         ended: false,
+        seeks: 0,
+        asked: 0,
     }));
     let slot = shared.clone();
     player.VideoFrameAvailable(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
@@ -184,6 +190,19 @@ fn open_inner(url: &str, width: u32, height: u32) -> Result<WinVideo> {
             Ok(())
         },
     ))?;
+    let slot = shared.clone();
+    player
+        .PlaybackSession()?
+        .SeekCompleted(
+            &TypedEventHandler::<MediaPlaybackSession, IInspectable>::new(move |_, _| {
+                // One per seek asked for; one that replaced another may
+                // finish without a word for the first, which the element
+                // notices from the position.
+                let mut shared = slot.lock().unwrap();
+                shared.seeks = (shared.seeks + 1).min(shared.asked);
+                Ok(())
+            }),
+        )?;
     let uri = Uri::CreateUri(&HSTRING::from(url))?;
     player.SetSource(&MediaSource::CreateFromUri(&uri)?)?;
     Ok(WinVideo { player, shared })
@@ -208,7 +227,11 @@ impl Video for WinVideo {
         let _ = self.player.Pause();
     }
     fn seek(&self, to: Duration) {
-        self.shared.lock().unwrap().ended = false;
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.ended = false;
+            shared.asked += 1;
+        }
         if let Ok(session) = self.player.PlaybackSession() {
             let _ = session.SetPosition(span(to));
         }
@@ -256,6 +279,29 @@ impl Video for WinVideo {
     fn frame(&self, after: u64) -> Option<Frame> {
         let shared = self.shared.lock().unwrap();
         shared.frame.as_ref().filter(|f| f.serial > after).cloned()
+    }
+    fn natural_size(&self) -> Option<(u32, u32)> {
+        let session = self.player.PlaybackSession().ok()?;
+        let (w, h) = (
+            session.NaturalVideoWidth().ok()?,
+            session.NaturalVideoHeight().ok()?,
+        );
+        (w > 0 && h > 0).then_some((w, h))
+    }
+    fn seeks_done(&self) -> Option<u64> {
+        Some(self.shared.lock().unwrap().seeks)
+    }
+    fn seeks_asked(&self) -> Option<u64> {
+        Some(self.shared.lock().unwrap().asked)
+    }
+    fn set_rate(&self, rate: f64) -> bool {
+        rate.is_finite()
+            && rate > 0.0
+            && self
+                .player
+                .PlaybackSession()
+                .and_then(|s| s.SetPlaybackRate(rate))
+                .is_ok()
     }
 }
 

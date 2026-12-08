@@ -7,7 +7,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{Frame, Part, Probe, State, Video};
+use super::{Frame, Headers, Part, Probe, State, Video};
 
 struct Shared {
     frame: Option<Frame>,
@@ -17,6 +17,12 @@ struct Shared {
     raw: u8,
     position: Duration,
     duration: Option<Duration>,
+    natural: Option<(u32, u32)>,
+    buffered: Option<(Duration, Duration)>,
+    seeks: u64,
+    /// The `seek` lines written, which the helper counts the same way.
+    asked: u64,
+    redirect: Option<String>,
 }
 
 pub struct HelperVideo {
@@ -86,8 +92,41 @@ pub(super) fn parts(out: &str) -> Vec<Part> {
     }
 }
 
-pub fn open(url: &str, width: u32, height: u32) -> Result<HelperVideo, String> {
-    spawn(&[url, &width.to_string(), &height.to_string()])
+/// Play `url`, sending `headers`. The address and the headers go to the
+/// helper on its input, not on its command line, which every user of the
+/// machine can read.
+pub fn open(url: &str, headers: &Headers, width: u32, height: u32) -> Result<HelperVideo, String> {
+    let request = request(url, headers)?;
+    let video = spawn(&["--request", &width.to_string(), &height.to_string()])?;
+    {
+        let mut stdin = video.stdin.lock().unwrap();
+        stdin
+            .write_all(request.as_bytes())
+            .and_then(|()| stdin.flush())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(video)
+}
+
+/// What `ircord-video --request` reads before it starts: one `name value`
+/// line for the address and each header, then an empty line.
+pub(super) fn request(url: &str, headers: &Headers) -> Result<String, String> {
+    if url.chars().any(|c| c.is_control()) {
+        return Err("the address holds a control character".into());
+    }
+    headers.check()?;
+    let mut text = format!("url {url}\n");
+    for (name, value) in [
+        ("user-agent", &headers.user_agent),
+        ("referer", &headers.referer),
+        ("cookie", &headers.cookie),
+    ] {
+        if let Some(value) = value {
+            text.push_str(&format!("{name} {value}\n"));
+        }
+    }
+    text.push('\n');
+    Ok(text)
 }
 
 /// Start the helper with `args` and read what it sends.
@@ -110,6 +149,11 @@ pub(crate) fn spawn(args: &[&str]) -> Result<HelperVideo, String> {
         raw: 0,
         position: Duration::ZERO,
         duration: None,
+        natural: None,
+        buffered: None,
+        seeks: 0,
+        asked: 0,
+        redirect: None,
     }));
     let slot = shared.clone();
     std::thread::Builder::new()
@@ -165,6 +209,50 @@ pub(crate) fn spawn(args: &[&str]) -> Result<HelperVideo, String> {
                         shared.duration =
                             (duration != u64::MAX).then(|| Duration::from_millis(duration));
                     }
+                    b'D' => {
+                        let mut body = [0u8; 8];
+                        if stdout.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        let width = u32::from_le_bytes(body[..4].try_into().unwrap());
+                        let height = u32::from_le_bytes(body[4..].try_into().unwrap());
+                        slot.lock().unwrap().natural = Some((width, height));
+                    }
+                    b'B' => {
+                        let mut body = [0u8; 16];
+                        if stdout.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        let from = u64::from_le_bytes(body[..8].try_into().unwrap());
+                        let to = u64::from_le_bytes(body[8..].try_into().unwrap());
+                        slot.lock().unwrap().buffered = Some((
+                            Duration::from_millis(from),
+                            Duration::from_millis(to.max(from)),
+                        ));
+                    }
+                    b'K' => {
+                        let mut body = [0u8; 8];
+                        if stdout.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        slot.lock().unwrap().seeks = u64::from_le_bytes(body);
+                    }
+                    b'R' => {
+                        let mut head = [0u8; 4];
+                        if stdout.read_exact(&mut head).is_err() {
+                            break;
+                        }
+                        let length = u32::from_le_bytes(head) as usize;
+                        if length > 16 * 1024 {
+                            break;
+                        }
+                        let mut url = vec![0u8; length];
+                        if stdout.read_exact(&mut url).is_err() {
+                            break;
+                        }
+                        slot.lock().unwrap().redirect =
+                            Some(String::from_utf8_lossy(&url).into_owned());
+                    }
                     _ => break,
                 }
             }
@@ -213,7 +301,11 @@ impl Video for HelperVideo {
         self.send("pause")
     }
     fn seek(&self, to: Duration) {
-        self.send(&format!("seek {}", to.as_millis()))
+        // Counted before it is sent: the helper's count of finished seeks
+        // can then never pass this one.
+        self.shared.lock().unwrap().asked += 1;
+        let ms = u64::try_from(to.as_millis()).unwrap_or(u64::MAX);
+        self.send(&format!("seek {ms}"))
     }
     fn set_volume(&self, volume: f32) {
         self.send(&format!("volume {}", volume.clamp(0.0, 1.0)))
@@ -234,6 +326,28 @@ impl Video for HelperVideo {
         let shared = self.shared.lock().unwrap();
         shared.frame.as_ref().filter(|f| f.serial > after).cloned()
     }
+    fn natural_size(&self) -> Option<(u32, u32)> {
+        self.shared.lock().unwrap().natural
+    }
+    fn buffered(&self) -> Option<(Duration, Duration)> {
+        self.shared.lock().unwrap().buffered
+    }
+    fn seeks_done(&self) -> Option<u64> {
+        Some(self.shared.lock().unwrap().seeks)
+    }
+    fn seeks_asked(&self) -> Option<u64> {
+        Some(self.shared.lock().unwrap().asked)
+    }
+    fn redirect(&self) -> Option<String> {
+        self.shared.lock().unwrap().redirect.clone()
+    }
+    fn set_rate(&self, rate: f64) -> bool {
+        if !(rate.is_finite() && rate > 0.0) {
+            return false;
+        }
+        self.send(&format!("rate {rate}"));
+        true
+    }
 }
 
 impl Drop for HelperVideo {
@@ -246,6 +360,31 @@ impl Drop for HelperVideo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_is_one_line_each_then_an_empty_line() {
+        let headers = Headers {
+            user_agent: Some("IRCord/0.16 (web engine)".into()),
+            referer: Some("https://www.youtube.com/".into()),
+            cookie: None,
+        };
+        assert_eq!(
+            request("https://example.com/v.mp4?a=1&b=2", &headers).unwrap(),
+            "url https://example.com/v.mp4?a=1&b=2\n\
+             user-agent IRCord/0.16 (web engine)\n\
+             referer https://www.youtube.com/\n\n"
+        );
+        assert_eq!(
+            request("https://example.com/v.mp4", &Headers::default()).unwrap(),
+            "url https://example.com/v.mp4\n\n"
+        );
+        assert!(request("https://example.com/\ncookie x=1", &Headers::default()).is_err());
+        let sneaky = Headers {
+            referer: Some("https://a/\ncookie x=1".into()),
+            ..Headers::default()
+        };
+        assert!(request("https://example.com/v.mp4", &sneaky).is_err());
+    }
 
     #[test]
     fn the_probe_names_the_missing_parts() {

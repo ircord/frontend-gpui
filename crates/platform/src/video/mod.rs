@@ -40,6 +40,77 @@ pub trait Video {
     fn duration(&self) -> Option<Duration>;
     /// The newest picture if it is newer than `after`.
     fn frame(&self, after: u64) -> Option<Frame>;
+    /// The video's own picture size, before it is scaled into the box asked
+    /// for; `None` until it is known, or where the backend does not say.
+    fn natural_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// The stretch of the video the player holds, from and to; `None` where
+    /// the backend does not say.
+    fn buffered(&self) -> Option<(Duration, Duration)> {
+        None
+    }
+    /// How many seeks have finished since the video opened; `None` where the
+    /// backend does not say. A seek is finished once this reaches what
+    /// [`Video::seeks_asked`] said right after asking for it (a seek asked
+    /// for while another runs replaces it, so both finish together).
+    fn seeks_done(&self) -> Option<u64> {
+        None
+    }
+    /// How many seeks have been asked for since the video opened, the last
+    /// one included; `None` where the backend does not count them.
+    fn seeks_asked(&self) -> Option<u64> {
+        None
+    }
+    /// Where the server sent the request instead: the address of an HTTP
+    /// redirect the player did not follow, because the request carries the
+    /// page's cookies, which are chosen for each address. Once this is set
+    /// the video has stopped; the caller opens the new address with the
+    /// headers for it.
+    fn redirect(&self) -> Option<String> {
+        None
+    }
+    /// Play at `rate` times normal speed, keeping the pitch. False where the
+    /// backend cannot, and for a rate it refuses (zero or less).
+    fn set_rate(&self, rate: f64) -> bool {
+        let _ = rate;
+        false
+    }
+}
+
+/// What a web page's request for a video carries besides its address, as a
+/// browser sends it: the page engine's own name, the page it comes from and
+/// the cookies the page's engine holds for the address. Sent with every
+/// request the player makes for that video.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Headers {
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+}
+
+impl Headers {
+    /// No header at all: the player's own defaults.
+    pub fn is_empty(&self) -> bool {
+        self.user_agent.is_none() && self.referer.is_none() && self.cookie.is_none()
+    }
+
+    /// Refuses a value that would end its header line (a page must not be
+    /// able to add headers of its own).
+    pub fn check(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("User-Agent", &self.user_agent),
+            ("Referer", &self.referer),
+            ("Cookie", &self.cookie),
+        ] {
+            if let Some(value) = value
+                && value.chars().any(|c| c.is_control())
+            {
+                return Err(format!("the {name} header holds a control character"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What this machine has for playing video.
@@ -171,12 +242,33 @@ pub fn install_command(family: Family) -> Option<&'static str> {
 /// Open `url` (http or https), paused, with pictures at most `width` by
 /// `height` pixels.
 pub fn open(url: &str, width: u32, height: u32) -> Result<Box<dyn Video>, String> {
+    open_with(url, &Headers::default(), width, height)
+}
+
+/// [`open`], sending `headers` with every request for the video.
+///
+/// Only Linux sends them. With a cookie it does not follow redirects
+/// either: it reports them through [`Video::redirect`], so that the cookies
+/// for the new address can be chosen. Windows and macOS cannot send them
+/// yet (their players make their requests under their own names), so a
+/// request with any header is refused there rather than sent without it.
+pub fn open_with(
+    url: &str,
+    headers: &Headers,
+    width: u32,
+    height: u32,
+) -> Result<Box<dyn Video>, String> {
+    headers.check()?;
+    #[cfg(not(target_os = "linux"))]
+    if !headers.is_empty() {
+        return Err("this system's player cannot send the page's headers".into());
+    }
     #[cfg(windows)]
     return windows::open(url, width, height).map(|v| Box::new(v) as Box<dyn Video>);
     #[cfg(target_os = "macos")]
     return macos::open(url, width, height).map(|v| Box::new(v) as Box<dyn Video>);
     #[cfg(target_os = "linux")]
-    return linux::open(url, width, height).map(|v| Box::new(v) as Box<dyn Video>);
+    return linux::open(url, headers, width, height).map(|v| Box::new(v) as Box<dyn Video>);
     #[allow(unreachable_code)]
     {
         let _ = (url, width, height);
@@ -187,6 +279,25 @@ pub fn open(url: &str, width: u32, height: u32) -> Result<Box<dyn Video>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_cannot_add_a_line() {
+        let fine = Headers {
+            user_agent: Some("IRCord/0.16 (web engine)".into()),
+            referer: Some("https://com.ircord.gpui".into()),
+            cookie: Some("a=1; b=2".into()),
+        };
+        assert_eq!(fine.check(), Ok(()));
+        for bad in ["a\r\nX-Evil: 1", "a\nb", "a\0b"] {
+            let headers = Headers {
+                cookie: Some(bad.into()),
+                ..Headers::default()
+            };
+            assert!(headers.check().is_err(), "{bad:?}");
+        }
+        assert!(Headers::default().is_empty());
+        assert!(!fine.is_empty());
+    }
 
     #[test]
     fn each_distribution_finds_its_family() {
