@@ -569,6 +569,7 @@ fn dispatch(scope: &mut Scope<'_, '_>, host: &Rc<Host>, realm: RealmId, msg: ToE
         ToEngine::Shown(v) => {
             if !v {
                 crate::video::pause_all(host);
+                crate::media::pause_all(scope);
             }
             if host.visible.replace(v) != v {
                 let doc = host.document_of(realm);

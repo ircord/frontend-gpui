@@ -39,6 +39,8 @@ struct Seen {
     out: Option<PipeWriter>,
     pictures: u32,
     launches: usize,
+    /// Whether each launch asked for adaptive streams.
+    adaptive: Vec<bool>,
     /// The next launch fails.
     refuse: bool,
 }
@@ -127,7 +129,8 @@ impl StandIn {
         let me = self.clone();
         cx.update(|cx| {
             link_cards::install(
-                std::rc::Rc::new(move || {
+                std::rc::Rc::new(move |adaptive| {
+                    me.seen().adaptive.push(adaptive);
                     if std::mem::take(&mut me.seen().refuse) {
                         return Err("no engine today".into());
                     }
@@ -351,6 +354,23 @@ fn settings_offers_the_player_only_with_an_engine(cx: &mut TestAppContext) {
     assert!(shown(&f, cx, "link-cards-inline-player-switch"));
     click(&f, cx, "link-cards-inline-player-switch");
     assert!(cx.update(|cx| link_cards::enabled(&session, cx)));
+    // Higher quality: off until turned on, and asked of the next page.
+    assert!(!cx.update(|cx| link_cards::adaptive(&session, cx)));
+    assert!(shown(&f, cx, "link-cards-adaptive-switch"));
+    click(&f, cx, "link-cards-adaptive-switch");
+    assert!(cx.update(|cx| link_cards::adaptive(&session, cx)));
+}
+
+#[gpui_kit::test]
+fn the_player_asks_for_adaptive_streams_only_when_set(cx: &mut TestAppContext) {
+    let (f, engine) = fixture(cx, true, true);
+    play(&f, cx, &engine);
+    click(&f, cx, &format!("{KEY}-web-stop"));
+    got(cx, &engine, "Quit", |m| *m == ToEngine::Quit);
+    let session = f.session.clone();
+    cx.update(|cx| link_cards::set_adaptive(&session, true, cx));
+    play(&f, cx, &engine);
+    assert_eq!(engine.seen().adaptive, [false, true]);
 }
 
 #[gpui_kit::test]

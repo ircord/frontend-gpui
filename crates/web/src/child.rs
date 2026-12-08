@@ -35,9 +35,16 @@ pub fn allowed(url: &Url) -> bool {
 /// Start the engine as a child of the running app (this executable with
 /// `--web-engine`) and connect to it. The child ends when the connection
 /// is dropped, as its input closes.
-pub fn launch() -> Result<Connection, String> {
+/// `adaptive`: let the player take its adaptive streams (Media Source
+/// Extensions) where the engine can decode them (`--adaptive`).
+pub fn launch(adaptive: bool) -> Result<Connection, String> {
     let exe = std::env::current_exe().map_err(|e| format!("the app cannot find itself: {e}"))?;
-    launch_program(&exe, ["--web-engine"])
+    let args: &[&str] = if adaptive {
+        &["--web-engine", "--adaptive"]
+    } else {
+        &["--web-engine"]
+    };
+    launch_program(&exe, args)
 }
 
 /// [`launch`] with any program that speaks the protocol on its stdin and
@@ -69,15 +76,45 @@ pub fn launch_program(
 
 /// The process's entry: stdin and stdout, exit code.
 pub fn main() -> i32 {
-    run(std::io::stdin(), std::io::stdout().lock())
+    let adaptive = std::env::args_os().any(|a| a == "--adaptive");
+    run_with(std::io::stdin(), std::io::stdout().lock(), adaptive)
 }
 
-pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32 {
+pub fn run(input: impl Read + Send + 'static, output: impl Write) -> i32 {
+    run_with(input, output, false)
+}
+
+/// `adaptive`: offer the page Media Source Extensions, so the player takes
+/// its adaptive streams, when there are decoders for them
+/// (`crate::media::system_decoders`); without, the player keeps its plain
+/// media URL. Either way a protection status other than 1 ends in the card
+/// ([`fallback_for`]), never in another stream.
+pub fn run_with(
+    mut input: impl Read + Send + 'static,
+    mut output: impl Write,
+    adaptive: bool,
+) -> i32 {
+    let decoders = if adaptive {
+        crate::media::system_decoders()
+    } else {
+        None
+    };
+    if adaptive && decoders.is_none() {
+        log::info!(
+            "adaptive streaming asked for, but nothing here decodes it: the plain stream plays"
+        );
+    }
     let config = Config {
         jitless: std::env::var_os("IRCORD_WEB_JITLESS").is_some(),
         allow: Box::new(allowed),
         // Probed here, before `Ready`, not on the page's event loop.
         video: Some(crate::video::system()),
+        media: if decoders.is_some() {
+            crate::media::MediaMode::Adaptive
+        } else {
+            crate::media::MediaMode::Plain
+        },
+        decoders,
         ..Config::default()
     };
     let mut page = match Page::new(config) {

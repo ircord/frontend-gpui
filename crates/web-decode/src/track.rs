@@ -2,8 +2,8 @@
 //! and their coded frames, as Media Source Extensions' coded frame
 //! processing produces them.
 //!
-//! STUB(C1): the source buffers (`crates/web`, stream C1 of ircord/issues#246)
-//! are being written at the same time as this crate. These two types are the
+//! The source buffers are `ircord_web_media::mse`; `crates/web`'s
+//! `media::decode` turns what they hand over into these two types, the
 //! whole of what this crate assumes from them: a [`Track`] for each audio or
 //! video track an initialization segment describes, and a [`Sample`] for each
 //! coded frame of a media segment, given to [`crate::Player::push`] in decode

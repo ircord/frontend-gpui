@@ -1,9 +1,8 @@
 // HTML's media elements (https://html.spec.whatwg.org/#media-elements) and
-// Media Source Extensions (https://w3c.github.io/media-source/), as a shell:
-// the engine decodes nothing itself. A media element fetches what it is
-// given and keeps time; `MediaSource` is there only when the page's
-// `Config::media` asks for the byte-counting source of the attestation
-// gate (see `crate::media`).
+// Media Source Extensions (https://w3c.github.io/media-source/). A media
+// element fetches what it is given and keeps time; `MediaSource` is there
+// only when the page's `Config::media` asks for it (`MediaMode::Adaptive`),
+// and decodes through `Config::decoders` (see `crate::media`).
 
 enum CanPlayTypeResult { "", "maybe", "probably" };
 typedef (MediaSource or Blob) MediaProvider;

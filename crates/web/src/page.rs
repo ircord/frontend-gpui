@@ -50,6 +50,10 @@ pub struct Config {
     /// Whether pages get Media Source Extensions (`crate::media`): by
     /// default not, and players use their plain media URL.
     pub media: crate::media::MediaMode,
+    /// What media sources decode with, and so which codecs a page is
+    /// offered. Without (the default), `ircord_web_media::mse::Measure`,
+    /// which decodes nothing: for tests and measurements only.
+    pub decoders: Option<Rc<dyn ircord_web_media::mse::Decoders>>,
     /// Where `<video>` and `<audio>` play: with a player ([`video::system`]
     /// in the engine the app starts), on it ([`crate::video`]); without
     /// (the default), in the media shell of [`crate::media`], which fetches
@@ -64,6 +68,7 @@ impl Default for Config {
             allow: Box::new(crate::child::allowed),
             renderer: Box::new(BlitzRenderer::new()),
             media: Default::default(),
+            decoders: None,
             video: None,
         }
     }
@@ -156,6 +161,7 @@ impl Page {
         isolate.add_message_listener(uncaught);
         isolate.set_slot(host.clone());
         isolate.set_slot(config.media);
+        *host.state::<crate::media::Decoding>().0.borrow_mut() = config.decoders;
         let top = {
             v8::scope!(let scope, &mut isolate);
             let templates = idl::create_templates(scope);

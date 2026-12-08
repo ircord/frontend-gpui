@@ -1,5 +1,8 @@
-//! `MediaSource`, the byte-counting one of `crate::media`: present only in
-//! `MediaMode::Counting`.
+//! `MediaSource`, present in `MediaMode::Adaptive`: the checks and events
+//! of Media Source Extensions over `crate::media` and
+//! `ircord_web_media::mse`.
+
+use ircord_web_media::mse::{Mime, SourceBuffer};
 
 use super::Impl;
 use super::generated::*;
@@ -9,6 +12,10 @@ use crate::events::{self, Target};
 use crate::fetch;
 use crate::js::glue::{self, Error, PlatformRef, Result, Scope};
 use crate::media::{self, MediaSourceData, SourceBufferData};
+
+/// A source buffer for each kind of track at most, and some to spare: the
+/// player makes one for sound and one for picture.
+const MAX_BUFFERS: usize = 4;
 
 fn with<R>(
     scope: &mut Scope<'_, '_>,
@@ -43,7 +50,7 @@ fn any_updating(scope: &mut Scope<'_, '_>, this: PlatformRef) -> bool {
     })
 }
 
-fn list(scope: &mut Scope<'_, '_>, this: PlatformRef, active: bool) -> Result<PlatformRef> {
+pub(crate) fn list(scope: &mut Scope<'_, '_>, this: PlatformRef, active: bool) -> Result<PlatformRef> {
     if let Some(l) = with(scope, this, |m| if active { m.active_list } else { m.list })? {
         return Ok(l);
     }
@@ -52,7 +59,10 @@ fn list(scope: &mut Scope<'_, '_>, this: PlatformRef, active: bool) -> Result<Pl
     let l = host.new_object(
         realm,
         iface::SourceBufferList,
-        Box::new(ListData { source: this }),
+        Box::new(ListData {
+            source: this,
+            active,
+        }),
     );
     with(scope, this, |m| {
         if active {
@@ -74,19 +84,18 @@ fn list(scope: &mut Scope<'_, '_>, this: PlatformRef, active: bool) -> Result<Pl
     Ok(l)
 }
 
-/// Fire `ty` at both lists, as a task.
-fn queue_lists(scope: &mut Scope<'_, '_>, this: PlatformRef, ty: &'static str) {
+/// Fire `ty` at one of the media source's lists, as a task.
+pub(crate) fn queue_list(scope: &mut Scope<'_, '_>, this: PlatformRef, active: bool, ty: &'static str) {
     let host = glue::host(scope);
     let realm = glue::current_realm(scope);
     host.queue_task(
         realm,
         Box::new(move |scope| {
             let host = glue::host(scope);
-            let lists = host
+            let l = host
                 .object::<MediaSourceData>(this)
-                .map(|m| [m.list, m.active_list])
-                .unwrap_or_default();
-            for l in lists.into_iter().flatten() {
+                .and_then(|m| if active { m.active_list } else { m.list });
+            if let Some(l) = l {
                 events::fire(scope, Target::from_platform(l), ty, false, false);
             }
         }),
@@ -148,8 +157,14 @@ impl MediaSourceImpl for Impl {
         if with(scope, this, |m| m.ready != "open")? || any_updating(scope, this) {
             return Err(invalid("duration"));
         }
-        with(scope, this, |m| m.duration = value)?;
-        media::source_changed(scope, this);
+        if !media::duration_change(scope, this, value) {
+            return Err(Error::Dom(
+                "InvalidStateError",
+                format!(
+                    "Failed to set the 'duration' property on 'MediaSource': The value provided ({value}) is less than a buffered frame's presentation time."
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -169,7 +184,9 @@ impl MediaSourceImpl for Impl {
                     .into(),
             ));
         }
-        if !media::is_type_supported(&r#type) {
+        let host = glue::host(scope);
+        let mime = Mime::parse(&r#type).filter(|_| media::is_type_supported(&host, &r#type));
+        let Some(mime) = mime else {
             return Err(Error::Dom(
                 "NotSupportedError",
                 format!(
@@ -177,33 +194,34 @@ impl MediaSourceImpl for Impl {
                     r#type
                 ),
             ));
+        };
+        if with(scope, this, |m| m.buffers.len() >= MAX_BUFFERS)? {
+            return Err(Error::Dom(
+                "QuotaExceededError",
+                "Failed to execute 'addSourceBuffer' on 'MediaSource': This MediaSource has reached the limit of SourceBuffer objects it can handle.".into(),
+            ));
         }
         if with(scope, this, |m| m.ready != "open")? {
             return Err(invalid("addSourceBuffer"));
         }
-        let host = glue::host(scope);
         let realm = glue::current_realm(scope);
         let b = host.new_object(
             realm,
             iface::SourceBuffer,
             Box::new(SourceBufferData {
                 source: this,
-                mime: r#type,
-                mode: "segments".into(),
+                buffer: SourceBuffer::new(mime),
                 updating: false,
-                offset: 0.0,
-                window: (0.0, f64::INFINITY),
-                ranges: Vec::new(),
-                reader: Default::default(),
+                removing: false,
                 removed: false,
+                active: false,
                 generation: 0,
-                group_end: None,
             }),
         );
         with(scope, this, |m| m.buffers.push(b))?;
         // The buffer lives while its media source holds it.
         fetch::pin(scope, this, &format!("buffer{}", b.id), b)?;
-        queue_lists(scope, this, "addsourcebuffer");
+        queue_list(scope, this, false, "addsourcebuffer");
         Ok(b)
     }
 
@@ -226,18 +244,26 @@ impl MediaSourceImpl for Impl {
             ));
         }
         let host = glue::host(scope);
-        let was_updating = host
+        let (was_updating, was_active) = host
             .object_mut::<SourceBufferData>(source_buffer)
-            .is_some_and(|mut d| {
+            .map(|mut d| {
                 d.removed = true;
+                d.removing = false;
                 d.generation = d.generation.wrapping_add(1);
-                std::mem::replace(&mut d.updating, false)
-            });
+                (
+                    std::mem::replace(&mut d.updating, false),
+                    std::mem::replace(&mut d.active, false),
+                )
+            })
+            .unwrap_or_default();
         if was_updating {
             let t = Target::from_platform(source_buffer);
             media::queue_events(scope, t, &["abort", "updateend"]);
         }
-        queue_lists(scope, this, "removesourcebuffer");
+        if was_active {
+            queue_list(scope, this, true, "removesourcebuffer");
+        }
+        queue_list(scope, this, false, "removesourcebuffer");
         media::source_changed(scope, this);
         Ok(())
     }
@@ -250,35 +276,7 @@ impl MediaSourceImpl for Impl {
         if with(scope, this, |m| m.ready != "open")? || any_updating(scope, this) {
             return Err(invalid("endOfStream"));
         }
-        let host = glue::host(scope);
-        let buffers = with(scope, this, |m| m.buffers.clone())?;
-        let end = buffers
-            .iter()
-            .filter_map(|b| {
-                host.object::<SourceBufferData>(*b)
-                    .and_then(|d| d.ranges.last().map(|r| r.1))
-            })
-            .fold(f64::NAN, f64::max);
-        with(scope, this, |m| {
-            m.ready = "ended";
-            if error.is_none() && end.is_finite() {
-                m.duration = end;
-            }
-        })?;
-        let realm = glue::current_realm(scope);
-        host.queue_task(
-            realm,
-            Box::new(move |scope| {
-                events::fire(
-                    scope,
-                    Target::from_platform(this),
-                    "sourceended",
-                    false,
-                    false,
-                );
-            }),
-        );
-        media::source_changed(scope, this);
+        media::end_of_stream(scope, this, error.as_deref());
         Ok(())
     }
 
@@ -306,7 +304,7 @@ impl MediaSourceImpl for Impl {
         with(scope, this, |m| m.live = None)
     }
 
-    fn static_is_type_supported(_scope: &mut Scope<'_, '_>, r#type: String) -> Result<bool> {
-        Ok(media::is_type_supported(&r#type))
+    fn static_is_type_supported(scope: &mut Scope<'_, '_>, r#type: String) -> Result<bool> {
+        Ok(media::is_type_supported(&glue::host(scope), &r#type))
     }
 }

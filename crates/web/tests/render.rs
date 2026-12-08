@@ -5,6 +5,7 @@
 //! `<video>`'s picture shows through the page where the video is, under
 //! what the page draws over it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -20,6 +21,7 @@ use ircord_web::protocol::{Cursor, FromEngine, Pointer, PointerKind, ToEngine};
 use ircord_web::render::blitz::BlitzRenderer;
 use ircord_web::render::{self, Renderer};
 use ircord_web::{Config, Page, video};
+use ircord_web_media::mse::{CodecQuery, CodedFrame, Decoder, Decoders, Measure, TrackInfo};
 use ircord_web_media::{Frame, Headers, Opener, State, Video};
 use url::Url;
 
@@ -325,6 +327,8 @@ struct Fake {
     size: (u32, u32),
     colour: [u8; 4],
     fail: bool,
+    /// Players let go of.
+    closed: usize,
 }
 
 impl Default for Fake {
@@ -337,6 +341,7 @@ impl Default for Fake {
             size: (32, 18),
             colour: GREEN,
             fail: false,
+            closed: 0,
         }
     }
 }
@@ -360,6 +365,15 @@ impl Opener for FakeOpener {
             .opened
             .push((url.to_string(), headers.clone()));
         Ok(Box::new(FakeVideo(self.0.clone(), Instant::now())))
+    }
+}
+
+impl Drop for FakeVideo {
+    fn drop(&mut self) {
+        // Not while a failed test unwinds with the lock.
+        if let Ok(mut f) = self.0.lock() {
+            f.closed += 1;
+        }
     }
 }
 
@@ -724,4 +738,358 @@ fn a_hidden_playing_video_does_not_keep_the_page_painting() {
     // Script's own changes and the player's events make a few; not one
     // every 16 ms.
     assert!(frames < 20, "{frames} rendering opportunities in 1 s");
+}
+
+/// `bytes` as a script array.
+fn js_bytes(bytes: &[u8]) -> String {
+    let list: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    format!("new Uint8Array([{}])", list.join(","))
+}
+
+#[test]
+fn a_media_source_plays_here_beside_the_system_player() {
+    use ircord_web_media::mse::testdata::mp4::{self, S};
+    let fake = Shared::default();
+    let mut p = page_from(Config {
+        allow: Box::new(|_| true),
+        video: player(&fake),
+        media: ircord_web::media::MediaMode::Adaptive,
+        ..Config::default()
+    });
+    p.load_html(
+        Url::parse("https://example.test/embed").unwrap(),
+        &format!(
+            r#"<body style="margin:0"><video id=v style="display:block;width:320px;height:180px"></video>{LOG}</body>"#
+        ),
+    );
+    run(&mut p, Duration::from_millis(300));
+    let init = mp4::init(&[mp4::video(1, 90_000)], None);
+    let samples: Vec<S> = (0..30)
+        .map(|i| {
+            if i == 0 {
+                S::key(3000, 400)
+            } else {
+                S::delta(3000, 100)
+            }
+        })
+        .collect();
+    let segment = mp4::segment(1, 0, &samples);
+    // play() at once, before the media source is even open: the element
+    // stays off the system's player.
+    p.eval(&format!(
+        "const ms = new MediaSource();
+         ms.addEventListener('sourceopen', () => {{
+           const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
+           sb.appendBuffer({});
+           sb.addEventListener('updateend', () => sb.appendBuffer({}), {{ once: true }});
+         }}, {{ once: true }});
+         v.src = URL.createObjectURL(ms);
+         v.play().then(() => log.push('resolved'));",
+        js_bytes(&init),
+        js_bytes(&segment),
+    ))
+    .unwrap();
+    let msgs = run_until(&mut p, "log.includes('resolved') && v.currentTime > 0.2");
+    assert_eq!(fallbacks(&msgs), 0, "{msgs:?}");
+    assert!(
+        fake.lock().unwrap().opened.is_empty(),
+        "the system's player opened"
+    );
+    assert_eq!(
+        p.eval("[v.videoWidth, v.videoHeight, v.readyState >= 3].join()")
+            .unwrap(),
+        "1280,720,true"
+    );
+    // A plain URL afterwards goes to the system's player again.
+    p.eval("v.src = 'https://media.test/v.mp4'; v.play();")
+        .unwrap();
+    run_until(&mut p, "v.videoWidth == 320");
+    assert_eq!(fake.lock().unwrap().opened.len(), 1);
+}
+
+/// What [`Painting`] decoders did.
+#[derive(Default)]
+struct Painted {
+    playing: bool,
+}
+
+/// Decoders that decode nothing (a [`Measure`] clock) but show a red
+/// picture, a new one each time they are asked.
+#[derive(Clone, Default)]
+struct Painting(Rc<RefCell<Painted>>);
+
+struct PaintingDecoder(Rc<RefCell<Painted>>, Box<dyn Decoder>, u64);
+
+impl Decoders for Painting {
+    fn supports(&self, query: &CodecQuery) -> bool {
+        Measure::default().supports(query)
+    }
+    fn open(&self) -> Result<Box<dyn Decoder>, String> {
+        Ok(Box::new(PaintingDecoder(
+            self.0.clone(),
+            Measure::default().open()?,
+            0,
+        )))
+    }
+}
+
+impl Decoder for PaintingDecoder {
+    fn configure(&mut self, track: &TrackInfo) -> Result<(), String> {
+        self.1.configure(track)
+    }
+    fn push(&mut self, frame: &CodedFrame) {
+        self.1.push(frame)
+    }
+    fn flush(&mut self, at: f64) {
+        self.1.flush(at)
+    }
+    fn end_of_stream(&mut self) {
+        self.1.end_of_stream()
+    }
+    fn set_playing(&mut self, playing: bool) {
+        self.0.borrow_mut().playing = playing;
+        self.1.set_playing(playing)
+    }
+    fn set_rate(&mut self, rate: f64) {
+        self.1.set_rate(rate)
+    }
+    fn set_volume(&mut self, volume: f64, muted: bool) {
+        self.1.set_volume(volume, muted)
+    }
+    fn position(&mut self) -> f64 {
+        self.1.position()
+    }
+    fn picture(&mut self, after: u64) -> Option<Frame> {
+        self.2 += 1;
+        (self.2 > after).then(|| Frame {
+            width: 32,
+            height: 18,
+            bgra: RED.repeat(32 * 18),
+            serial: self.2,
+        })
+    }
+    fn error(&self) -> Option<String> {
+        self.1.error()
+    }
+}
+
+/// A page in `MediaMode::Adaptive` beside the system's player `fake`,
+/// its media sources on `decoders` (else `Measure`), a 320×180 `<video
+/// id=v>` at the top left logging its events.
+fn adaptive_page(fake: &Shared, decoders: Option<Painting>) -> Page {
+    let mut p = page_from(Config {
+        allow: Box::new(|_| true),
+        video: player(fake),
+        media: ircord_web::media::MediaMode::Adaptive,
+        decoders: decoders.map(|d| Rc::new(d) as Rc<dyn Decoders>),
+        ..Config::default()
+    });
+    p.load_html(
+        Url::parse("https://example.test/embed").unwrap(),
+        &format!(
+            r#"<body style="margin:0;background:#fff"><video id=v style="display:block;width:320px;height:180px"></video>{LOG}</body>"#
+        ),
+    );
+    run(&mut p, Duration::from_millis(300));
+    p
+}
+
+/// Script that gives `v` a media source `ms` with one second of H.264
+/// (through `how`: `src` or `srcObject`), plays it, and logs `resolved`.
+fn play_media_source(how: &str) -> String {
+    use ircord_web_media::mse::testdata::mp4::{self, S};
+    let init = mp4::init(&[mp4::video(1, 90_000)], None);
+    let samples: Vec<S> = (0..30)
+        .map(|i| {
+            if i == 0 {
+                S::key(3000, 400)
+            } else {
+                S::delta(3000, 100)
+            }
+        })
+        .collect();
+    let segment = mp4::segment(1, 0, &samples);
+    let attach = if how == "srcObject" {
+        "v.srcObject = ms;"
+    } else {
+        "v.src = URL.createObjectURL(ms);"
+    };
+    format!(
+        "window.ms = new MediaSource();
+         ms.addEventListener('sourceclose', () => log.push('sourceclose'));
+         ms.addEventListener('sourceopen', () => {{
+           const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
+           window.sb = sb;
+           sb.appendBuffer({});
+           sb.addEventListener('updateend', () => sb.appendBuffer({}), {{ once: true }});
+         }}, {{ once: true }});
+         {attach}
+         v.play().then(() => log.push('resolved'));",
+        js_bytes(&init),
+        js_bytes(&segment),
+    )
+}
+
+#[test]
+fn a_media_source_shows_its_decoders_pictures_and_pauses_when_hidden() {
+    let fake = Shared::default();
+    let painting = Painting::default();
+    let mut p = adaptive_page(&fake, Some(painting.clone()));
+    p.eval(&play_media_source("src")).unwrap();
+    let msgs = run_until(&mut p, "log.includes('resolved') && v.currentTime > 0.2");
+    assert_eq!(fallbacks(&msgs), 0, "{msgs:?}");
+    assert!(painting.0.borrow().playing);
+    // The decoder's picture where the video is, the page elsewhere.
+    let (picture, _) = run(&mut p, Duration::from_millis(300));
+    let picture = picture.expect("a picture");
+    assert_eq!(pixel(&picture, 100, 50), RED);
+    assert_eq!(pixel(&picture, 360, 50), WHITE);
+    assert!(fake.lock().unwrap().opened.is_empty());
+    // The app stops showing the page: it pauses, and its decoder stops.
+    send(&p, ToEngine::Shown(false));
+    run_until(&mut p, "log.includes('pause')");
+    assert_eq!(p.eval("v.paused").unwrap(), "true");
+    assert!(!painting.0.borrow().playing);
+}
+
+#[test]
+fn a_failing_media_source_shows_the_card_once() {
+    let fake = Shared::default();
+    let mut p = adaptive_page(&fake, None);
+    p.eval(&play_media_source("src")).unwrap();
+    let mut msgs = run_until(&mut p, "log.includes('resolved')");
+    // A box shorter than its own header.
+    p.eval("sb.appendBuffer(new Uint8Array([0, 0, 0, 4, 109, 111, 111, 102]))")
+        .unwrap();
+    msgs.extend(run_until(&mut p, "log.includes('error')"));
+    msgs.extend(run(&mut p, Duration::from_millis(300)).1);
+    assert_eq!(fallbacks(&msgs), 1, "{msgs:?}");
+}
+
+#[test]
+fn a_video_given_a_media_source_lets_go_of_the_system_player() {
+    let fake = Shared::default();
+    let mut p = adaptive_page(&fake, None);
+    p.eval("v.src = 'https://media.test/v.mp4'; v.play();")
+        .unwrap();
+    run_until(&mut p, "log.includes('playing')");
+    assert!(fake.lock().unwrap().playing);
+    p.eval(&play_media_source("src")).unwrap();
+    let msgs = run_until(&mut p, "log.includes('resolved') && v.currentTime > 0.2");
+    assert_eq!(fallbacks(&msgs), 0, "{msgs:?}");
+    let (opened, closed) = {
+        let f = fake.lock().unwrap();
+        (f.opened.len(), f.closed)
+    };
+    assert_eq!((opened, closed), (1, 1), "players opened and let go of");
+}
+
+#[test]
+fn clearing_src_object_detaches_the_media_source() {
+    let fake = Shared::default();
+    let mut p = adaptive_page(&fake, None);
+    p.eval(&play_media_source("srcObject")).unwrap();
+    run_until(&mut p, "log.includes('resolved') && v.currentTime > 0.2");
+    p.eval("v.srcObject = null").unwrap();
+    let msgs = run_until(&mut p, "log.includes('sourceclose')");
+    assert_eq!(fallbacks(&msgs), 0, "{msgs:?}");
+    assert_eq!(
+        p.eval("[ms.readyState, v.paused, v.networkState, v.srcObject].join()")
+            .unwrap(),
+        "closed,true,0,"
+    );
+    // Nothing played on, in the shell or on the system's player.
+    let t = p.eval("v.currentTime").unwrap();
+    run(&mut p, Duration::from_millis(500));
+    assert_eq!(p.eval("v.currentTime").unwrap(), t);
+    assert!(fake.lock().unwrap().opened.is_empty());
+}
+
+/// The frames of an IVF file.
+fn ivf(bytes: &[u8]) -> Vec<&[u8]> {
+    let header = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let mut at = header;
+    let mut frames = Vec::new();
+    while at + 12 <= bytes.len() {
+        let size = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        frames.push(&bytes[at + 12..at + 12 + size]);
+        at += 12 + size;
+    }
+    frames
+}
+
+#[test]
+fn a_media_source_plays_vp9_through_the_engines_own_decoders() {
+    use ircord_web_media::mse::testdata::mp4::{self, S};
+    // libvpx's ball: a white ball on black, 176×144, a key frame every six.
+    let stream = include_bytes!("../../web-decode/tests/data/vp9-176x144.ivf");
+    let frames = ivf(stream);
+    assert_eq!(frames.len(), 12);
+    let samples: Vec<S> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let size = f.len() as u32;
+            if i % 6 == 0 {
+                S::key(3000, size)
+            } else {
+                S::delta(3000, size)
+            }
+        })
+        .collect();
+    let data = frames.concat();
+    let init = mp4::init(&[mp4::vp9(1, 90_000)], None);
+    // The twelve frames five times over: two seconds.
+    let segments: Vec<String> = (0..5)
+        .map(|i| js_bytes(&mp4::segment_of(1, i * 12 * 3000, &samples, &data)))
+        .collect();
+    let fake = Shared::default();
+    let mut p = page_from(Config {
+        allow: Box::new(|_| true),
+        video: player(&fake),
+        media: ircord_web::media::MediaMode::Adaptive,
+        decoders: Some(Rc::new(ircord_web::media::decode::Engine::silent())),
+        ..Config::default()
+    });
+    p.load_html(
+        Url::parse("https://example.test/embed").unwrap(),
+        &format!(
+            r#"<body style="margin:0;background:rgb(255,0,0)"><video id=v style="display:block;width:320px;height:180px"></video>{LOG}</body>"#
+        ),
+    );
+    run(&mut p, Duration::from_millis(300));
+    p.eval(&format!(
+        "const ms = new MediaSource();
+         ms.addEventListener('sourceopen', () => {{
+           const sb = ms.addSourceBuffer('video/mp4; codecs=\"vp09.00.40.08\"');
+           const parts = [{}, {}];
+           const next = () => parts.length ? sb.appendBuffer(parts.shift()) : ms.endOfStream();
+           sb.addEventListener('updateend', next);
+           next();
+         }}, {{ once: true }});
+         v.src = URL.createObjectURL(ms);
+         v.play().then(() => log.push('resolved'));",
+        js_bytes(&init),
+        segments.join(", "),
+    ))
+    .unwrap();
+    let msgs = run_until(&mut p, "log.includes('resolved') && v.currentTime > 0.3");
+    assert_eq!(fallbacks(&msgs), 0, "{msgs:?}");
+    assert!(fake.lock().unwrap().opened.is_empty());
+    let (picture, _) = run(&mut p, Duration::from_millis(300));
+    let picture = picture.expect("a picture");
+    // The decoded picture's black where the video is; the page's red
+    // (which shows through the video's box without a picture) beside it.
+    let dark = (0..180)
+        .flat_map(|y| (0..320).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&picture, x, y)[..3].iter().all(|c| *c < 64))
+        .count();
+    assert!(
+        dark > 320 * 180 / 2,
+        "{dark} dark pixels in the video's box"
+    );
+    assert_eq!(pixel(&picture, 360, 50), RED);
+    // It plays on to the end.
+    run_until(&mut p, "v.ended");
+    assert_eq!(p.eval("v.error").unwrap(), "null");
 }

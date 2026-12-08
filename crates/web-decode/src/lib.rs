@@ -2,10 +2,10 @@
 //! appends to its source buffers is decoded here, on the processor, the same
 //! way on every system, and played with picture and sound in step.
 //!
-//! Nothing uses it yet: the source buffers that feed it (stream C1 of
-//! ircord/issues#246) are written alongside, and `crates/web` still answers
-//! `isTypeSupported` with its own `media::is_type_supported` (H.264 for the
-//! counting shell), which they replace with [`supports`].
+//! `crates/web`'s `media::decode` puts it behind the source buffers'
+//! decoder seam (`ircord_web_media::mse::Decoders`): its answer to
+//! `isTypeSupported` is this crate's codec forms ([`support::codec`]) and
+//! limits.
 //!
 //! - [`support`] says which types the engine is to take (`isTypeSupported`):
 //!   AV1, VP9, Opus and AAC-LC, up to 1080p at 30 frames, 8-bit, standard

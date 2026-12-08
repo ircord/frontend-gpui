@@ -1,22 +1,33 @@
-//! The media element shell and the byte-counting media source.
+//! The media element shell and Media Source Extensions.
 //!
-//! The engine decodes nothing. A `<video>` here does what a page can see a
-//! media element do: it fetches what it is given, as a browser would (in
-//! ranges, a little ahead of the playback position), reads the movie's
-//! duration and picture size from the MP4 header ([`mp4`]), and keeps time
-//! while it plays, with the events and states of HTML's media elements.
-//! The bytes are counted (`Diagnostics::media_bytes`) and dropped. Showing
-//! the picture is the app's video layer's work, not the engine's.
+//! Without a media source the shell decodes nothing. A `<video>` here
+//! does what a page can see a media element do: it fetches what it is
+//! given, as a browser would (in ranges, a little ahead of the playback
+//! position), reads the movie's duration and picture size from the MP4
+//! header ([`mp4`]), and keeps time while it plays, with the events and
+//! states of HTML's media elements. The bytes are counted
+//! (`Diagnostics::media_bytes`) and dropped; where the page has the
+//! system's player (`crate::video`), plain URLs play there instead.
 //!
-//! Media Source Extensions are there only in [`MediaMode::Counting`], the
-//! measurement mode of the attestation gate: a `MediaSource` whose source
-//! buffers accept H.264 and AAC in fragmented MP4, read only the times each
-//! fragment covers and drop the rest. Without it (the default) the page
-//! sees no `MediaSource`, and YouTube's player uses its progressive stream.
+//! An element plays only while its page is shown and it is in its
+//! document ([`pause_all`], and HTML's internal pause steps in the clock).
 //!
-//! The format the engine says it takes is one it can name honestly: the
-//! H.264 and AAC MP4 the app's video layer plays.
+//! Media Source Extensions are there only in [`MediaMode::Adaptive`]: the
+//! page gets a `MediaSource`, and YouTube's player its adaptive streams.
+//! Its source buffers run the specification's algorithms of
+//! `ircord_web_media::mse` on fragmented MP4 and WebM, and an element
+//! playing a media source plays through a [`Decoder`] ([`Feed`] hands it
+//! the frames around the position; its clock is the element's). Which
+//! codecs a page is offered is what the page's [`Decoders`] decode
+//! (`Config::decoders`); without any, [`Measure`] decodes nothing and only
+//! keeps time, for tests and the attestation measurement. Without
+//! `Adaptive` (the default) the page sees no `MediaSource`, and YouTube's
+//! player uses its progressive stream.
+//!
+//! The formats the shell says it plays without a media source are ones it
+//! can name honestly: the H.264 and AAC MP4 the app's video layer plays.
 
+pub mod decode;
 pub mod mp4;
 
 use std::cell::RefCell;
@@ -24,6 +35,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+use ircord_web_media::mse::{self, CodecQuery, Decoders, Feed, Measure, Mime};
 use url::Url;
 
 use crate::bindings::generated::iface;
@@ -40,19 +52,39 @@ pub enum MediaMode {
     /// No Media Source Extensions: players use a plain media URL.
     #[default]
     Plain,
-    /// The attestation gate's byte-counting `MediaSource`: it takes
-    /// fragmented MP4 and keeps nothing.
-    Counting,
+    /// Media Source Extensions, on the page's decoders: players take their
+    /// adaptive streams.
+    Adaptive,
+}
+
+/// The decoders the engine the app starts plays media sources with: the
+/// engine's own ([`decode::Engine`], the same Rust on every system), with
+/// sound to the system's output device. `None` would mean the engine
+/// offers no Media Source Extensions (the player keeps its plain media
+/// URL): offering codecs nothing decodes would not be honest.
+pub fn system_decoders() -> Option<Rc<dyn Decoders>> {
+    Some(Rc::new(decode::Engine::new()))
+}
+
+/// What media sources decode with
+/// (`Config::decoders`).
+#[derive(Default)]
+pub struct Decoding(pub RefCell<Option<Rc<dyn Decoders>>>);
+
+/// The page's decoders; without any, [`Measure`], which decodes nothing.
+pub fn decoders(host: &Host) -> Rc<dyn Decoders> {
+    let d = host.state::<Decoding>().0.borrow().clone();
+    d.unwrap_or_else(|| Rc::new(Measure::default()))
 }
 
 pub fn mode(scope: &mut Scope<'_, '_>) -> MediaMode {
     scope.get_slot::<MediaMode>().copied().unwrap_or_default()
 }
 
-/// A new realm: without [`MediaMode::Counting`] its global has no
+/// A new realm: without [`MediaMode::Adaptive`] its global has no
 /// Media Source Extensions.
 pub fn realm_created(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<v8::Object>) {
-    if mode(scope) == MediaMode::Counting {
+    if mode(scope) == MediaMode::Adaptive {
         return;
     }
     for name in ["MediaSource", "SourceBuffer", "SourceBufferList"] {
@@ -133,6 +165,13 @@ pub struct Element {
     pub last_tick: Option<f64>,
     pub last_progress: f64,
     pub autoplaying: bool,
+    /// The decoder an attached media source plays through.
+    pub feed: Option<Feed>,
+    /// The serial of the last picture taken from it.
+    pub picture: u64,
+    /// It plays here though the page has the system's player: it was
+    /// given a media source (`bindings::html_media_element`).
+    pub shell: bool,
 }
 
 impl Default for Element {
@@ -161,6 +200,9 @@ impl Default for Element {
             last_tick: None,
             last_progress: 0.0,
             autoplaying: false,
+            feed: None,
+            picture: 0,
+            shell: false,
         }
     }
 }
@@ -180,17 +222,17 @@ pub struct MediaSourceData {
 
 pub struct SourceBufferData {
     pub source: PlatformRef,
-    pub mime: String,
-    pub mode: String,
+    /// The track buffers and what the specification keeps beside them.
+    pub buffer: mse::SourceBuffer,
     pub updating: bool,
-    pub offset: f64,
-    pub window: (f64, f64),
-    pub ranges: Vec<(f64, f64)>,
-    pub reader: mp4::Reader,
+    /// Updating for a `remove()`, which `abort()` may not cut short.
+    pub removing: bool,
     pub removed: bool,
+    /// In `activeSourceBuffers`: its first initialization segment came.
+    pub active: bool,
+    /// Bumped by `abort()` and removal: an append or removal queued
+    /// before finds a different number.
     pub generation: u32,
-    /// In `sequence` mode, where the next media goes.
-    pub group_end: Option<f64>,
 }
 
 #[derive(Default)]
@@ -373,38 +415,45 @@ pub fn can_play_type(t: &str) -> &'static str {
     if ok { "probably" } else { "" }
 }
 
-/// `MediaSource.isTypeSupported`: fragmented MP4 with H.264 up to 1080p at
-/// 30 frames, and AAC. Parameters a page adds to ask about a picture
-/// (`width`, `height`, `framerate`) are answered honestly; others are
-/// ignored, as browsers do.
-pub fn is_type_supported(t: &str) -> bool {
-    let (essence, codecs, params) = parse_type(t);
-    let video = essence == "video/mp4";
-    if !video && essence != "audio/mp4" {
+/// `MediaSource.isTypeSupported`, `addSourceBuffer` and `changeType`:
+/// a container this engine parses (fragmented MP4, WebM) whose codecs the
+/// page's decoders decode, for the picture or sound the type asks about
+/// (`width`, `height`, `framerate`, `bitrate`, `channels`); other
+/// parameters are ignored, as browsers do. A type that names no codec is
+/// taken when the decoders decode something in its container.
+pub fn is_type_supported(host: &Host, t: &str) -> bool {
+    let Some(m) = Mime::parse(t) else {
+        return false;
+    };
+    if !m.codecs_fit() {
         return false;
     }
-    if !codecs
-        .iter()
-        .all(|c| audio_codec(c) || (video && video_codec(c)))
-    {
-        return false;
+    let decoders = decoders(host);
+    let query = |codec: mse::Codec, string: &str| {
+        let mut q = CodecQuery::new(codec, string);
+        q.width = m.number("width");
+        q.height = m.number("height");
+        q.framerate = m.number("framerate");
+        q.bitrate = m.number("bitrate");
+        q.channels = m.number("channels");
+        q
+    };
+    if m.codecs.is_empty() {
+        use mse::Codec::*;
+        let video = [H264, Vp9, Av1, Vp8];
+        let audio = [Aac, Opus, Vorbis];
+        let candidates = if m.audio_only { &audio[..] } else { &video[..] };
+        return candidates
+            .iter()
+            .chain(audio.iter())
+            .filter(|c| c.in_container(m.container))
+            .any(|c| decoders.supports(&query(c.clone(), "")));
     }
-    for (k, v) in params {
-        let n: f64 = match v.parse() {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-        let limit = match k.as_str() {
-            "width" => 1920.0,
-            "height" => 1080.0,
-            "framerate" => 30.0,
-            _ => continue,
-        };
-        if n > limit {
-            return false;
-        }
-    }
-    true
+    m.codecs.iter().all(|(string, codec)| {
+        codec
+            .clone()
+            .is_some_and(|c| decoders.supports(&query(c, string)))
+    })
 }
 
 // Loading.
@@ -473,8 +522,63 @@ fn drop_source(scope: &mut Scope<'_, '_>, node: NodeId) {
                 host.cancel(r);
             }
         }
-        Source::MediaSource(ms, _) => detach(scope, ms),
+        Source::MediaSource(ms, _) => {
+            with(scope, node, |e| e.feed = None);
+            host.videos.borrow_mut().forget_picture(node);
+            detach(scope, ms);
+        }
         Source::None => {}
+    }
+}
+
+/// Whether the element plays a media source.
+pub fn attached(scope: &mut Scope<'_, '_>, node: NodeId) -> bool {
+    let s = state(scope);
+    let s = s.borrow();
+    s.elements
+        .get(&node)
+        .is_some_and(|e| matches!(e.source, Source::MediaSource(..)))
+}
+
+/// Whether the element plays here though the page has the system's
+/// player ([`Element::shell`]).
+pub fn in_shell(scope: &mut Scope<'_, '_>, node: NodeId) -> bool {
+    let s = state(scope);
+    let s = s.borrow();
+    s.elements.get(&node).is_some_and(|e| e.shell)
+}
+
+/// Let go of what the element plays here, without the events of a load:
+/// it moves (back) to the system's player.
+pub fn unload(scope: &mut Scope<'_, '_>, node: NodeId) {
+    reject_play(
+        scope,
+        node,
+        "AbortError",
+        "The play() request was interrupted by a new load request.",
+    );
+    let network = with(scope, node, |e| e.network);
+    drop_source(scope, node);
+    // Nothing of the old load plays on here: the element starts empty,
+    // keeping only what outlives a load.
+    with(scope, node, |e| {
+        let old = std::mem::take(e);
+        *e = Element {
+            generation: old.generation.wrapping_add(1),
+            src_object: old.src_object,
+            volume: old.volume,
+            muted: old.muted,
+            default_rate: old.default_rate,
+            rate: old.default_rate,
+            preserves_pitch: old.preserves_pitch,
+            ..Element::default()
+        };
+    });
+    if network == NETWORK_LOADING || network == NETWORK_IDLE {
+        queue(scope, node, &["abort"]);
+    }
+    if network != NETWORK_EMPTY {
+        queue(scope, node, &["emptied"]);
     }
 }
 
@@ -577,7 +681,15 @@ fn select_resource(scope: &mut Scope<'_, '_>, node: NodeId) {
 
 /// The resource cannot be used: `code` is a `MediaError` code.
 fn failed(scope: &mut Scope<'_, '_>, node: NodeId, code: u16, message: &str) {
-    drop_source(scope, node);
+    let host = glue::host(scope);
+    // A media source stays attached (it detaches at the next load); its
+    // decoder stops.
+    if attached(scope, node) {
+        with(scope, node, |e| e.feed = None);
+        host.videos.borrow_mut().forget_picture(node);
+    } else {
+        drop_source(scope, node);
+    }
     let before_metadata = with(scope, node, |e| {
         e.error = Some((code, message.to_string()));
         let before = e.ready == HAVE_NOTHING;
@@ -589,6 +701,11 @@ fn failed(scope: &mut Scope<'_, '_>, node: NodeId, code: u16, message: &str) {
         before
     });
     log::debug!("media element: {message}");
+    // Where the page plays its media (the engine the app starts), an
+    // element that fails is no player: the app shows the card.
+    if host.videos.borrow().plays() {
+        crate::video::give_up(&host, format!("the video did not play: {message}"));
+    }
     queue(scope, node, &["error"]);
     if before_metadata {
         reject_play(
@@ -885,8 +1002,9 @@ pub fn buffered(scope: &mut Scope<'_, '_>, node: NodeId) -> Vec<(f64, f64)> {
     }
 }
 
-/// A media source's buffered ranges: where all its buffers have data; when
-/// it has ended, the last range reaches the longest buffer's end.
+/// A media source's buffered ranges, as `HTMLMediaElement.buffered` has
+/// them: where all its active buffers have data; when it has ended, each
+/// buffer's last range reaches the highest end of all.
 pub fn source_buffered(host: &Host, ms: PlatformRef) -> Vec<(f64, f64)> {
     let (buffers, ended) = match host.object::<MediaSourceData>(ms) {
         Some(m) => (m.buffers.clone(), m.ready == "ended"),
@@ -896,28 +1014,11 @@ pub fn source_buffered(host: &Host, ms: PlatformRef) -> Vec<(f64, f64)> {
         .iter()
         .filter_map(|b| {
             host.object::<SourceBufferData>(*b)
-                .map(|d| d.ranges.clone())
+                .filter(|d| d.active)
+                .map(|d| d.buffer.buffered(ended))
         })
         .collect();
-    let Some(first) = lists.first() else {
-        return Vec::new();
-    };
-    let highest = lists
-        .iter()
-        .filter_map(|l| l.last().map(|r| r.1))
-        .fold(0.0, f64::max);
-    let mut out = first.clone();
-    for l in &lists[1..] {
-        let mut l = l.clone();
-        if ended && let Some(last) = l.last_mut() {
-            last.1 = highest;
-        }
-        if ended && let Some(last) = out.last_mut() {
-            last.1 = highest;
-        }
-        out = intersect(&out, &l);
-    }
-    out
+    mse::intersect_all(&lists, ended)
 }
 
 /// Whether the element knows its media's duration and shape.
@@ -928,7 +1029,7 @@ fn has_metadata(host: &Host, e: &Element) -> bool {
             !m.buffers.is_empty()
                 && m.buffers.iter().all(|b| {
                     host.object::<SourceBufferData>(*b)
-                        .is_some_and(|d| d.reader.has_moov)
+                        .is_some_and(|d| d.buffer.has_init())
                 })
         }),
         Source::None => false,
@@ -1015,6 +1116,9 @@ pub fn update_ready(scope: &mut Scope<'_, '_>, node: NodeId) {
         fire(scope, node, "timeupdate");
         fire(scope, node, "waiting");
     }
+    if old != new {
+        sync_decoder(scope, node);
+    }
     let autoplay_attr = host.dom.borrow().has_attribute(node, "autoplay");
     if autoplay && autoplay_attr {
         with(scope, node, |e| {
@@ -1023,6 +1127,8 @@ pub fn update_ready(scope: &mut Scope<'_, '_>, node: NodeId) {
         });
         fire(scope, node, "play");
         fire(scope, node, "playing");
+        sync_decoder(scope, node);
+        drive(scope, node);
         if let Some(realm) = realm_of(&host, node) {
             ensure_clock(scope, realm);
         }
@@ -1086,6 +1192,8 @@ pub fn play<'s>(scope: &mut Scope<'s, '_>, node: NodeId) -> glue::Result<glue::V
         ensure_clock(scope, realm);
     }
     fetch_more(scope, node);
+    sync_decoder(scope, node);
+    drive(scope, node);
     Ok(promise.into())
 }
 
@@ -1104,6 +1212,7 @@ pub fn pause(scope: &mut Scope<'_, '_>, node: NodeId) {
         e.autoplaying = false;
         std::mem::replace(&mut e.paused, true)
     });
+    sync_decoder(scope, node);
     if !was {
         queue(scope, node, &["timeupdate", "pause"]);
         reject_play(
@@ -1115,13 +1224,34 @@ pub fn pause(scope: &mut Scope<'_, '_>, node: NodeId) {
     }
 }
 
+/// Pause every element playing here, as when the page is not shown.
+pub fn pause_all(scope: &mut Scope<'_, '_>) {
+    let playing: Vec<NodeId> = state(scope)
+        .borrow()
+        .elements
+        .iter()
+        .filter(|(_, e)| !e.paused)
+        .map(|(n, _)| *n)
+        .collect();
+    for node in playing {
+        pause(scope, node);
+    }
+}
+
 /// Seek to `t`: the position moves now; `seeked` comes when there is data
 /// there.
 pub fn seek(scope: &mut Scope<'_, '_>, node: NodeId, t: f64) {
     let host = glue::host(scope);
     let ready = with(scope, node, |e| e.ready);
     if ready == HAVE_NOTHING {
-        with(scope, node, |e| e.time = t.max(0.0));
+        // The decoder's clock is the element's: it starts there too.
+        with(scope, node, |e| {
+            e.time = t.max(0.0);
+            let t = e.time;
+            if let Some(f) = e.feed.as_mut() {
+                f.seek(t);
+            }
+        });
         return;
     }
     let restart = with(scope, node, |e| {
@@ -1162,8 +1292,15 @@ pub fn seek(scope: &mut Scope<'_, '_>, node: NodeId, t: f64) {
         }
         fetch_more(scope, node);
     }
+    with(scope, node, |e| {
+        let t = e.time;
+        if let Some(f) = e.feed.as_mut() {
+            f.seek(t);
+        }
+    });
     fire(scope, node, "seeking");
     update_ready(scope, node);
+    drive(scope, node);
 }
 
 fn ensure_clock(scope: &mut Scope<'_, '_>, realm: RealmId) {
@@ -1194,6 +1331,12 @@ fn tick(scope: &mut v8::PinScope<'_, '_>, _: u32) {
         if !shown {
             continue;
         }
+        // Taken out of its document: HTML's internal pause steps.
+        let connected = host.dom.borrow().is_connected(node);
+        if !connected && !with(scope, node, |e| e.paused) {
+            pause(scope, node);
+        }
+        let position = drive(scope, node);
         let ranges = buffered(scope, node);
         let looping = host.dom.borrow().has_attribute(node, "loop");
         let ms_ended = with(scope, node, |e| match &e.source {
@@ -1213,8 +1356,7 @@ fn tick(scope: &mut v8::PinScope<'_, '_>, _: u32) {
             if loading {
                 busy = true;
             }
-            let playing = !e.paused && !e.ended && !e.seeking && e.ready >= HAVE_FUTURE_DATA;
-            if !playing {
+            if !plays(e) {
                 e.last_tick = None;
                 return Step::Idle;
             }
@@ -1222,7 +1364,12 @@ fn tick(scope: &mut v8::PinScope<'_, '_>, _: u32) {
             let last = e.last_tick.replace(now).unwrap_or(now);
             let moved = (now - last) / 1000.0 * e.rate;
             let from = e.time;
-            let mut to = from + moved;
+            // A media source's decoder keeps the time; otherwise the
+            // clock, as far as there is data.
+            let mut to = match position {
+                Some(p) => p.max(from),
+                None => from + moved,
+            };
             if let Some(end) = end_at(&ranges, from) {
                 to = to.min(end);
             }
@@ -1250,6 +1397,7 @@ fn tick(scope: &mut v8::PinScope<'_, '_>, _: u32) {
             }
             Step::Looped => seek(scope, node, 0.0),
             Step::Ended => {
+                sync_decoder(scope, node);
                 fire(scope, node, "timeupdate");
                 fire(scope, node, "pause");
                 fire(scope, node, "ended");
@@ -1280,8 +1428,28 @@ fn attach(scope: &mut Scope<'_, '_>, node: NodeId, ms: PlatformRef, obj: glue::V
         failed(scope, node, 4, "The media source is in use");
         return;
     }
+    let feed = match decoders(&host).open() {
+        Ok(d) => {
+            let mut f = Feed::new(d);
+            // A seek made before (the element's time) is where it starts.
+            let at = with(scope, node, |e| e.time);
+            if at > 0.0 {
+                f.seek(at);
+            }
+            f
+        }
+        Err(why) => {
+            failed(scope, node, 4, &format!("No decoder: {why}"));
+            return;
+        }
+    };
     let g = v8::Global::new(scope, obj);
-    with(scope, node, |e| e.source = Source::MediaSource(ms, g));
+    with(scope, node, |e| {
+        e.source = Source::MediaSource(ms, g);
+        e.feed = Some(feed);
+        e.picture = 0;
+    });
+    host.videos.borrow_mut().expect_pictures(node);
     if let Some(mut m) = host.object_mut::<MediaSourceData>(ms) {
         m.ready = "open";
         m.element = Some(node);
@@ -1308,23 +1476,29 @@ fn detach(scope: &mut Scope<'_, '_>, ms: PlatformRef) {
         }
         None => return,
     };
+    let mut active = 0;
     for b in &buffers {
         if let Some(mut d) = host.object_mut::<SourceBufferData>(*b) {
             d.removed = true;
             d.updating = false;
+            d.removing = false;
+            active += usize::from(std::mem::replace(&mut d.active, false));
+            d.generation = d.generation.wrapping_add(1);
         }
     }
-    let lists = host
+    let (list, active_list) = host
         .object::<MediaSourceData>(ms)
-        .map(|m| [m.list, m.active_list])
+        .map(|m| (m.list, m.active_list))
         .unwrap_or_default();
-    let n = buffers.len();
-    for list in lists.into_iter().flatten() {
-        queue_events(
-            scope,
-            Target::from_platform(list),
-            &vec!["removesourcebuffer"; n],
-        );
+    // Each list hears of the buffers it held.
+    for (list, n) in [(list, buffers.len()), (active_list, active)] {
+        if let Some(list) = list {
+            queue_events(
+                scope,
+                Target::from_platform(list),
+                &vec!["removesourcebuffer"; n],
+            );
+        }
     }
     queue_events(scope, Target::from_platform(ms), &["sourceclose"]);
 }
@@ -1334,15 +1508,215 @@ pub fn element_of(host: &Host, ms: PlatformRef) -> Option<NodeId> {
     host.object::<MediaSourceData>(ms).and_then(|m| m.element)
 }
 
-/// A source buffer took in more: the element may be able to play further.
+/// A source buffer took in more, or less: the element's picture size and
+/// ready state follow, and it may be able to play further.
 pub fn source_changed(scope: &mut Scope<'_, '_>, ms: PlatformRef) {
     let host = glue::host(scope);
-    if let Some(node) = element_of(&host, ms) {
-        update_ready(scope, node);
-        if let Some(realm) = realm_of(&host, node) {
-            ensure_clock(scope, realm);
+    let Some(node) = element_of(&host, ms) else {
+        return;
+    };
+    // The picture size the active video track states.
+    let size = host.object::<MediaSourceData>(ms).and_then(|m| {
+        m.buffers.iter().find_map(|b| {
+            let d = host.object::<SourceBufferData>(*b)?;
+            let t = d
+                .buffer
+                .tracks
+                .iter()
+                .find(|t| t.info.kind == mse::Kind::Video)?;
+            Some((t.info.width, t.info.height))
+        })
+    });
+    if let Some(size) = size {
+        let resized = with(scope, node, |e| {
+            let changed = e.size != size;
+            e.size = size;
+            changed && e.ready >= HAVE_METADATA
+        });
+        if resized {
+            fire(scope, node, "resize");
+        }
+        if is_video(&host, node) && size.0 > 0 && size.1 > 0 {
+            host.renderer
+                .borrow_mut()
+                .set_media_size(node, size.0, size.1);
         }
     }
+    update_ready(scope, node);
+    sync_decoder(scope, node);
+    drive(scope, node);
+    if let Some(realm) = realm_of(&host, node) {
+        ensure_clock(scope, realm);
+    }
+}
+
+/// Whether the element's clock runs: it plays, has data ahead and no
+/// error.
+fn plays(e: &Element) -> bool {
+    !e.paused && !e.ended && !e.seeking && e.error.is_none() && e.ready >= HAVE_FUTURE_DATA
+}
+
+/// Tell an element's decoder whether it plays, how fast and how loud.
+pub fn sync_decoder(scope: &mut Scope<'_, '_>, node: NodeId) {
+    with(scope, node, |e| {
+        let playing = plays(e);
+        let (rate, volume, muted) = (e.rate, e.volume, e.muted);
+        if let Some(f) = e.feed.as_mut() {
+            let d = f.decoder();
+            d.set_rate(rate);
+            d.set_volume(volume, muted);
+            d.set_playing(playing);
+        }
+    });
+}
+
+/// One round of an element's decoder: the frames around its position
+/// handed over from the active buffers. Its position, or `None` for an
+/// element that plays no media source (or whose decoding just failed).
+fn drive(scope: &mut Scope<'_, '_>, node: NodeId) -> Option<f64> {
+    let host = glue::host(scope);
+    let (ms, mut feed) = with(scope, node, |e| match &e.source {
+        Source::MediaSource(ms, _) => e.feed.take().map(|f| (*ms, f)),
+        _ => None,
+    })?;
+    let (buffers, ended) = host
+        .object::<MediaSourceData>(ms)
+        .map(|m| (m.buffers.clone(), m.ready == "ended"))
+        .unwrap_or_default();
+    feed.begin();
+    for b in &buffers {
+        if let Some(mut d) = host.object_mut::<SourceBufferData>(*b)
+            && d.active
+        {
+            feed.check(u64::from(b.id), &mut d.buffer.tracks);
+        }
+    }
+    let mut result = Ok(());
+    for b in &buffers {
+        if let Some(d) = host.object::<SourceBufferData>(*b)
+            && d.active
+            && result.is_ok()
+        {
+            result = feed.push(u64::from(b.id), &d.buffer.tracks);
+        }
+    }
+    if result.is_ok() {
+        feed.finish(ended);
+    }
+    let position = feed.decoder().position();
+    let error = feed.decoder().error().or(result.err());
+    with(scope, node, |e| e.feed = Some(feed));
+    sync_decoder(scope, node);
+    if let Some(why) = error {
+        let code = if with(scope, node, |e| e.ready) == HAVE_NOTHING {
+            4
+        } else {
+            3
+        };
+        failed(
+            scope,
+            node,
+            code,
+            &format!("The media could not be decoded: {why}"),
+        );
+        return None;
+    }
+    Some(position)
+}
+
+/// The new pictures of the elements that play a media source, since each
+/// was last asked: for the page's frame (`crate::video`).
+pub fn pictures(host: &Host) -> Vec<(NodeId, ircord_web_media::Frame)> {
+    let s = host.state::<RefCell<MediaState>>();
+    let mut s = s.borrow_mut();
+    let mut out = Vec::new();
+    for (node, e) in s.elements.iter_mut() {
+        let after = e.picture;
+        let Some(f) = e.feed.as_mut() else {
+            continue;
+        };
+        if let Some(p) = f.decoder().picture(after) {
+            e.picture = p.serial;
+            out.push((*node, p));
+        }
+    }
+    out
+}
+
+/// The largest end of any track's ranges of the media source's buffers.
+pub fn highest_end(host: &Host, ms: PlatformRef) -> f64 {
+    let buffers = host
+        .object::<MediaSourceData>(ms)
+        .map(|m| m.buffers.clone())
+        .unwrap_or_default();
+    buffers
+        .iter()
+        .filter_map(|b| {
+            host.object::<SourceBufferData>(*b)
+                .map(|d| d.buffer.highest_end())
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
+}
+
+/// The duration change algorithm. `false`: `new` lies before media
+/// already buffered, and nothing changed (an `InvalidStateError` for the
+/// `duration` setter).
+pub fn duration_change(scope: &mut Scope<'_, '_>, ms: PlatformRef, new: f64) -> bool {
+    let host = glue::host(scope);
+    let (current, buffers) = match host.object::<MediaSourceData>(ms) {
+        Some(m) => (m.duration, m.buffers.clone()),
+        None => return true,
+    };
+    if current == new {
+        return true;
+    }
+    let highest_pts = buffers
+        .iter()
+        .filter_map(|b| {
+            host.object::<SourceBufferData>(*b)
+                .map(|d| d.buffer.highest_pts())
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    if new < highest_pts {
+        return false;
+    }
+    let end = highest_end(&host, ms);
+    let new = if new < end { end } else { new };
+    if let Some(mut m) = host.object_mut::<MediaSourceData>(ms) {
+        m.duration = new;
+    }
+    source_changed(scope, ms);
+    true
+}
+
+/// The end of stream algorithm: the media source has `ended`; without an
+/// error its duration becomes what is buffered, with one the element
+/// fails as the error says (`network` or `decode`).
+pub fn end_of_stream(scope: &mut Scope<'_, '_>, ms: PlatformRef, error: Option<&str>) {
+    let host = glue::host(scope);
+    if let Some(mut m) = host.object_mut::<MediaSourceData>(ms) {
+        m.ready = "ended";
+    }
+    queue_events(scope, Target::from_platform(ms), &["sourceended"]);
+    let Some(kind) = error else {
+        let end = highest_end(&host, ms);
+        if end.is_finite() {
+            let _ = duration_change(scope, ms, end);
+        }
+        source_changed(scope, ms);
+        return;
+    };
+    let Some(node) = element_of(&host, ms) else {
+        return;
+    };
+    let nothing = with(scope, node, |e| e.ready == HAVE_NOTHING);
+    let (code, message) = match (kind, nothing) {
+        ("network", true) => (4, "The media could not be fetched"),
+        ("network", false) => (2, "The media stopped coming"),
+        (_, true) => (4, "The media is in a form this engine does not take"),
+        (_, false) => (3, "The media could not be decoded"),
+    };
+    failed(scope, node, code, message);
 }
 
 #[cfg(test)]
@@ -1375,18 +1749,5 @@ mod tests {
         assert_eq!(can_play_type("video/mp4"), "maybe");
         assert_eq!(can_play_type("video/webm; codecs=\"vp9\""), "");
         assert_eq!(can_play_type("video/mp4; codecs=\"av01.0.05M.08\""), "");
-        assert!(is_type_supported("video/mp4; codecs=\"avc1.4d401f\""));
-        assert!(is_type_supported("audio/mp4; codecs=\"mp4a.40.2\""));
-        assert!(!is_type_supported("audio/webm; codecs=\"opus\""));
-        assert!(!is_type_supported("video/mp4; codecs=\"av99.0.05M.08\""));
-        assert!(!is_type_supported(
-            "video/mp4; codecs=\"avc1.4d401f\"; width=99999"
-        ));
-        assert!(is_type_supported(
-            "video/mp4; codecs=\"avc1.4d401f\"; eotf=catavision"
-        ));
-        assert!(!is_type_supported(
-            "video/mp4; codecs=\"avc1.4d401f\"; framerate=60"
-        ));
     }
 }
