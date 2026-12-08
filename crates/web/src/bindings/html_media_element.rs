@@ -205,6 +205,14 @@ impl HTMLMediaElementImpl for Impl {
         media::with(scope, this, |e| e.src_object = g);
         let plays = glue::host(scope).videos.borrow().plays();
         if plays && !media_source {
+            // The load algorithm: a media source it played here detaches,
+            // and what `src` names plays on the system's player.
+            if media::in_shell(scope, this) {
+                media::unload(scope, this);
+                if !given && media::src_url(&glue::host(scope), this).is_some() {
+                    sys(scope, this, |_| ());
+                }
+            }
             if given {
                 video::give_up(
                     &glue::host(scope),

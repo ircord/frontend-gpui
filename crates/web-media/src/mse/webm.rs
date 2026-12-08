@@ -8,7 +8,8 @@
 //! `Tags` and the like are skipped.
 //!
 //! The `Segment` and a `Cluster` may have an unknown size (live streams):
-//! a cluster then ends where the next top-level element begins. A block
+//! a cluster then ends at the first element that cannot be one of its
+//! children ([`CLUSTER_CHILDREN`]), a top-level one of any kind. A block
 //! says its duration only in a `BlockGroup`; otherwise it comes from the
 //! track's `DefaultDuration`, from an Opus packet's own header, or from
 //! the time of the track's next block, which the frame waits for (at the
@@ -28,8 +29,12 @@ const TRACKS: u32 = 0x1654_AE6B;
 const CUES: u32 = 0x1C53_BB6B;
 const TAGS: u32 = 0x1254_C367;
 const SEEK_HEAD: u32 = 0x114D_9B74;
-/// What ends a cluster of unknown size.
+/// Top-level elements: one ends any cluster.
 const LEVEL_1: [u32; 8] = [EBML, SEGMENT, CLUSTER, INFO, TRACKS, CUES, TAGS, SEEK_HEAD];
+/// What a cluster holds: Timecode, SilentTracks, Position, PrevSize,
+/// SimpleBlock, BlockGroup, EncryptedBlock, and the elements allowed
+/// anywhere (Void, CRC-32). Anything else ends a cluster of unknown size.
+const CLUSTER_CHILDREN: [u32; 9] = [0xE7, 0x5854, 0xA7, 0xAB, 0xA3, 0xA0, 0xAF, 0xEC, 0xBF];
 
 const MAX_ELEMENT: u64 = 256 << 20;
 
@@ -488,8 +493,11 @@ impl ByteStream for Parser {
             if size.is_some_and(|s| s > MAX_ELEMENT) {
                 break Err(format!("an element of {} bytes", size.unwrap_or(0)));
             }
-            // A cluster of unknown size ends at the next top-level element.
-            if self.level == Level::Cluster && LEVEL_1.contains(&id) {
+            // A cluster of unknown size ends at the first element that is
+            // not its child.
+            let ends = LEVEL_1.contains(&id)
+                || (self.cluster_end.is_none() && !CLUSTER_CHILDREN.contains(&id));
+            if self.level == Level::Cluster && ends {
                 self.end_cluster(&mut frames);
                 continue;
             }
@@ -628,6 +636,58 @@ mod tests {
             (Kind::Audio, &Codec::Opus, 48_000, 2)
         );
         assert!((a.codec_delay - 0.0065).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_cluster_of_unknown_size_ends_at_any_element_not_its_own() {
+        // Chapters, Attachments, and a level-1 ID this parser has no name
+        // for: each ends the cluster before it.
+        for next in [0x1043_A770u32, 0x1941_A469, 0x1A2B_3C4D] {
+            let stream = [
+                w::header(&[w::vp9(1)], None, false),
+                w::cluster(
+                    0,
+                    &[B::simple(1, 0, true, 30), B::simple(1, 33, false, 30)],
+                    false,
+                ),
+                // Void and CRC-32 may sit inside a cluster.
+                w::el(0xEC, &[0; 4]),
+                w::el(0xBF, &[0; 4]),
+                w::el(next, &[0; 4]),
+            ]
+            .concat();
+            let mut p = Parser::default();
+            let f = frames(&p.push(&stream).unwrap());
+            assert!(!p.in_media_segment(), "{next:x} did not end the cluster");
+            // Its last frame is out, with the longest duration so far.
+            assert_eq!(f.len(), 2, "{next:x}");
+            assert!((f[1].duration - 0.033).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_block_shown_before_the_last_gets_the_longest_duration() {
+        // Shown out of decode order (0, 50, 20, 70 ms): the block at 50
+        // cannot take its duration from the next one.
+        let stream = [
+            w::header(&[w::vp9(1)], None, false),
+            w::cluster(
+                0,
+                &[
+                    B::simple(1, 0, true, 30),
+                    B::simple(1, 50, false, 30),
+                    B::simple(1, 20, false, 30),
+                    B::simple(1, 70, false, 30),
+                ],
+                true,
+            ),
+        ]
+        .concat();
+        let mut p = Parser::default();
+        let f = frames(&p.push(&stream).unwrap());
+        assert_eq!(f.len(), 4);
+        assert!((f[1].duration - 0.05).abs() < 1e-9, "{}", f[1].duration);
+        assert!((f[2].duration - 0.05).abs() < 1e-9);
     }
 
     #[test]

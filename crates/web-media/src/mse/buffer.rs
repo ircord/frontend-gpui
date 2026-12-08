@@ -111,6 +111,10 @@ impl TrackBuffer {
     /// point. `from` is a decode time no picked frame lies before.
     fn remove_with_dependants(&mut self, from: f64, remove: impl Fn(&CodedFrame) -> bool) {
         let start = self.frames.partition_point(|f| f.dts < from);
+        // Most appends follow what is there and take nothing out.
+        if !self.frames[start..].iter().any(&remove) {
+            return;
+        }
         let mut removing = false;
         let mut keep = Vec::with_capacity(self.frames.len());
         let mut removed: Option<(f64, f64)> = None;
@@ -788,6 +792,37 @@ mod tests {
     }
 
     #[test]
+    fn eviction_keeps_the_last_second_and_the_next_ten() {
+        let mut b = mp4_buffer();
+        append(&mut b, &mp4::init(&[mp4::video(1, 90_000)], None));
+        append(&mut b, &mp4::segment(1, 0, &gop(90, 30)));
+        append(&mut b, &mp4::segment(1, 20 * 90_000, &gop(30, 30)));
+        b.set_limit(12_000);
+        // At 1.5 s the group before is within the second kept behind; the
+        // group at 20 s is more than ten seconds ahead, and goes.
+        assert!(b.evict(1000, 1.5));
+        assert!(close(&b.buffered(false), &[(0.0, 3.0)]));
+        // What is left is all within reach: nothing more goes.
+        assert!(!b.evict(4000, 1.5));
+        assert!(close(&b.buffered(false), &[(0.0, 3.0)]));
+    }
+
+    #[test]
+    fn frames_put_before_others_are_a_change() {
+        let mut b = mp4_buffer();
+        append(&mut b, &mp4::init(&[mp4::video(1, 90_000)], None));
+        append(&mut b, &mp4::segment(1, 90_000, &gop(30, 30)));
+        // Added after the others: nothing handed over changes.
+        assert_eq!(b.tracks[0].take_changed(), None);
+        append(&mut b, &mp4::segment(1, 0, &gop(30, 30)));
+        let changed = b.tracks[0].take_changed();
+        assert!(
+            changed.is_some_and(|(from, to)| from == 0.0 && to < 1.0),
+            "{changed:?}"
+        );
+    }
+
+    #[test]
     fn eviction_takes_what_lies_behind_first() {
         let mut b = mp4_buffer();
         b.set_limit(9000);
@@ -815,9 +850,18 @@ mod tests {
             frames[0].info.as_ref().unwrap(),
             frames[10].info.as_ref().unwrap()
         ));
-        // Another codec needs changeType() first.
+        // Another codec needs changeType() first, even where the type
+        // named no codec to hold it to.
         let vp9 = mp4::init(&[mp4::vp9(1, 90_000)], None);
-        assert!(b.append(&vp9, &Measure::default()).is_err());
+        let mut open = SourceBuffer::new(Mime::parse("video/mp4").unwrap());
+        append(&mut open, &mp4::init(&[mp4::video(1, 90_000)], None));
+        let refused = open.append(&vp9, &Measure::default()).map(|_| ());
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| format!("{e:?}").contains("changeType")),
+            "{refused:?}"
+        );
         let mut b2 = mp4_buffer();
         append(&mut b2, &mp4::init(&[mp4::video(1, 90_000)], None));
         b2.change_type(Mime::parse("video/mp4; codecs=\"vp09.00.40.08\"").unwrap());

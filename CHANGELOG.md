@@ -4,7 +4,7 @@
 
 ### New
 
-- Settings → Experimental → Higher quality lets the YouTube player in the message take YouTube's adaptive streams, for 720p and up, once IRCord can decode them itself; until then, and whenever YouTube withholds a stream, nothing changes: the plain stream plays or the link card shows. Off by default.
+- Settings → Experimental → Higher quality lets the YouTube player in the message take YouTube's adaptive streams, for 720p and up, once IRCord can decode them itself; until then the plain stream plays as before. With it on, a video YouTube withholds those streams from shows its link card instead of playing here. Off by default.
 
 ## v0.16.0 — 2026-12-07
 

@@ -432,3 +432,154 @@ fn webm_sound_and_picture_in_two_buffers() {
         "video only: 0 1 | both: 3 2 | 0.990 0.800 0.800 | 0.990 0.990"
     );
 }
+
+/// A page playing two seconds of fragmented MP4 from a media source
+/// (`window.v`, `window.ms`, `window.sb`); `log` has the element's
+/// `pause` and `error`.
+fn playing_media_source() -> (support::Server, ircord_web::Page) {
+    let (server, mut p) = adaptive(vec![
+        Reply::ok(
+            "/init",
+            "video/mp4",
+            mp4::init(&[mp4::video(1, 90_000)], None),
+        ),
+        Reply::ok("/s0", "video/mp4", second(0)),
+        Reply::ok("/s1", "video/mp4", second(1)),
+    ]);
+    let out = settle(
+        &mut p,
+        &format!(
+            "window.log = [];
+             {APPEND}
+             const ms = new MediaSource();
+             const v = document.createElement('video');
+             document.body.appendChild(v);
+             window.v = v; window.ms = ms;
+             for (const t of ['pause', 'error']) v.addEventListener(t, () => log.push(t));
+             ms.addEventListener('sourceopen', async () => {{
+               const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
+               window.sb = sb;
+               await append(sb, await get('/init'));
+               await append(sb, await get('/s0'));
+               await append(sb, await get('/s1'));
+               v.play();
+             }}, {{ once: true }});
+             v.src = URL.createObjectURL(ms);"
+        ),
+        "v.currentTime > 0.3",
+        "[v.paused, v.currentTime > 0.3].join()",
+    );
+    assert_eq!(out, "false,true");
+    (server, p)
+}
+
+#[test]
+fn a_seek_before_the_metadata_plays_from_there() {
+    let (_server, mut p) = adaptive(vec![
+        Reply::ok(
+            "/init",
+            "video/mp4",
+            mp4::init(&[mp4::video(1, 90_000)], None),
+        ),
+        Reply::ok("/s0", "video/mp4", second(0)),
+        Reply::ok("/s1", "video/mp4", second(1)),
+    ]);
+    let out = settle(
+        &mut p,
+        &format!(
+            "{APPEND}
+             const ms = new MediaSource();
+             const v = document.createElement('video');
+             document.body.appendChild(v);
+             window.v = v;
+             v.src = URL.createObjectURL(ms);
+             v.currentTime = 5;
+             ms.addEventListener('sourceopen', async () => {{
+               const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
+               await append(sb, await get('/init'));
+               sb.timestampOffset = 5;
+               await append(sb, await get('/s0'));
+               await append(sb, await get('/s1'));
+               window.started = Date.now();
+               v.play();
+             }}, {{ once: true }});"
+        ),
+        "v.currentTime > 5.3",
+        // Playing from 5 s at once, not once a clock from 0 got there.
+        "[v.paused, v.currentTime > 5.3, v.currentTime <= 7, Date.now() - window.started < 3000].join()",
+    );
+    assert_eq!(out, "false,true,true,true");
+}
+
+#[test]
+fn a_media_source_element_taken_out_of_its_document_pauses() {
+    let (_server, mut p) = playing_media_source();
+    let out = settle(
+        &mut p,
+        "v.remove()",
+        "log.includes('pause')",
+        "[log.join(' '), v.paused].join()",
+    );
+    assert_eq!(out, "pause,true");
+}
+
+#[test]
+fn after_a_decode_error_the_clock_stops() {
+    let (_server, mut p) = playing_media_source();
+    let out = settle(
+        &mut p,
+        "v.addEventListener('error', () => {
+           window.at = v.currentTime;
+           setTimeout(() => window.later = v.currentTime, 700);
+         });
+         sb.appendBuffer(new Uint8Array([0, 0, 0, 4, 109, 111, 111, 102]));",
+        "window.later !== undefined",
+        "[v.error.code, window.at < 1.5, window.later === window.at].join()",
+    );
+    assert_eq!(out, "3,true,true");
+}
+
+#[test]
+fn source_buffers_leave_their_lists_on_removal_and_detach() {
+    let (_server, mut p) = adaptive(vec![Reply::ok(
+        "/init",
+        "video/mp4",
+        mp4::init(&[mp4::video(1, 90_000)], None),
+    )]);
+    let out = settle(
+        &mut p,
+        &format!(
+            "window.log = []; window.done = false;
+             {APPEND}
+             const ms = new MediaSource();
+             const v = document.createElement('video');
+             ms.addEventListener('sourceopen', async () => {{
+               const a = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
+               ms.addSourceBuffer('audio/mp4; codecs=\"mp4a.40.2\"');
+               await append(a, await get('/init'));
+               ms.sourceBuffers.onremovesourcebuffer = () => log.push('removed ' + ms.sourceBuffers.length);
+               ms.activeSourceBuffers.onremovesourcebuffer = () => log.push('inactive ' + ms.activeSourceBuffers.length);
+               ms.removeSourceBuffer(a);
+               log.push('now ' + ms.sourceBuffers.length + ' ' + ms.activeSourceBuffers.length);
+               let again = 'none';
+               try {{ ms.removeSourceBuffer(a) }} catch (e) {{ again = e.name }}
+               log.push('again ' + again);
+               ms.onsourceclose = () => {{
+                 log.push('close ' + ms.readyState + ' ' + ms.sourceBuffers.length);
+                 window.done = true;
+               }};
+               v.removeAttribute('src');
+               v.load();
+             }}, {{ once: true }});
+             v.src = URL.createObjectURL(ms);"
+        ),
+        "window.done",
+        "log.join(' | ')",
+    );
+    assert_eq!(
+        out,
+        // The events are tasks: by the time they come, load() has
+        // detached the source and emptied the list.
+        "now 1 0 | again NotFoundError | inactive 0 | removed 0 | removed 0 | close closed 0"
+    );
+}

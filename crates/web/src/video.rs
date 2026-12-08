@@ -31,7 +31,8 @@
 //! started), the first element the page sets up asks the app for it
 //! (`FromEngine::Fallback`); so does the first `error` of any element,
 //! even one a player would recover from by trying another source. A page
-//! that is not shown has its media paused ([`pause_all`]).
+//! that is not shown has its media paused: its players ([`pause_all`]) and
+//! the elements that play here (`crate::media::pause_all`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;

@@ -1,12 +1,16 @@
 //! The media element shell and Media Source Extensions.
 //!
-//! The engine decodes nothing. A `<video>` here does what a page can see a
-//! media element do: it fetches what it is given, as a browser would (in
-//! ranges, a little ahead of the playback position), reads the movie's
-//! duration and picture size from the MP4 header ([`mp4`]), and keeps time
-//! while it plays, with the events and states of HTML's media elements.
-//! The bytes are counted (`Diagnostics::media_bytes`) and dropped. Showing
-//! the picture is the app's video layer's work, not the engine's.
+//! Without a media source the shell decodes nothing. A `<video>` here
+//! does what a page can see a media element do: it fetches what it is
+//! given, as a browser would (in ranges, a little ahead of the playback
+//! position), reads the movie's duration and picture size from the MP4
+//! header ([`mp4`]), and keeps time while it plays, with the events and
+//! states of HTML's media elements. The bytes are counted
+//! (`Diagnostics::media_bytes`) and dropped; where the page has the
+//! system's player (`crate::video`), plain URLs play there instead.
+//!
+//! An element plays only while its page is shown and it is in its
+//! document ([`pause_all`], and HTML's internal pause steps in the clock).
 //!
 //! Media Source Extensions are there only in [`MediaMode::Adaptive`]: the
 //! page gets a `MediaSource`, and YouTube's player its adaptive streams.
@@ -548,11 +552,35 @@ pub fn in_shell(scope: &mut Scope<'_, '_>, node: NodeId) -> bool {
 /// Let go of what the element plays here, without the events of a load:
 /// it moves (back) to the system's player.
 pub fn unload(scope: &mut Scope<'_, '_>, node: NodeId) {
+    reject_play(
+        scope,
+        node,
+        "AbortError",
+        "The play() request was interrupted by a new load request.",
+    );
+    let network = with(scope, node, |e| e.network);
     drop_source(scope, node);
+    // Nothing of the old load plays on here: the element starts empty,
+    // keeping only what outlives a load.
     with(scope, node, |e| {
-        e.shell = false;
-        e.generation = e.generation.wrapping_add(1);
+        let old = std::mem::take(e);
+        *e = Element {
+            generation: old.generation.wrapping_add(1),
+            src_object: old.src_object,
+            volume: old.volume,
+            muted: old.muted,
+            default_rate: old.default_rate,
+            rate: old.default_rate,
+            preserves_pitch: old.preserves_pitch,
+            ..Element::default()
+        };
     });
+    if network == NETWORK_LOADING || network == NETWORK_IDLE {
+        queue(scope, node, &["abort"]);
+    }
+    if network != NETWORK_EMPTY {
+        queue(scope, node, &["emptied"]);
+    }
 }
 
 /// HTML's media element load algorithm.
@@ -1100,6 +1128,8 @@ pub fn update_ready(scope: &mut Scope<'_, '_>, node: NodeId) {
         });
         fire(scope, node, "play");
         fire(scope, node, "playing");
+        sync_decoder(scope, node);
+        drive(scope, node);
         if let Some(realm) = realm_of(&host, node) {
             ensure_clock(scope, realm);
         }
@@ -1164,6 +1194,7 @@ pub fn play<'s>(scope: &mut Scope<'s, '_>, node: NodeId) -> glue::Result<glue::V
     }
     fetch_more(scope, node);
     sync_decoder(scope, node);
+    drive(scope, node);
     Ok(promise.into())
 }
 
@@ -1194,13 +1225,34 @@ pub fn pause(scope: &mut Scope<'_, '_>, node: NodeId) {
     }
 }
 
+/// Pause every element playing here, as when the page is not shown.
+pub fn pause_all(scope: &mut Scope<'_, '_>) {
+    let playing: Vec<NodeId> = state(scope)
+        .borrow()
+        .elements
+        .iter()
+        .filter(|(_, e)| !e.paused)
+        .map(|(n, _)| *n)
+        .collect();
+    for node in playing {
+        pause(scope, node);
+    }
+}
+
 /// Seek to `t`: the position moves now; `seeked` comes when there is data
 /// there.
 pub fn seek(scope: &mut Scope<'_, '_>, node: NodeId, t: f64) {
     let host = glue::host(scope);
     let ready = with(scope, node, |e| e.ready);
     if ready == HAVE_NOTHING {
-        with(scope, node, |e| e.time = t.max(0.0));
+        // The decoder's clock is the element's: it starts there too.
+        with(scope, node, |e| {
+            e.time = t.max(0.0);
+            let t = e.time;
+            if let Some(f) = e.feed.as_mut() {
+                f.seek(t);
+            }
+        });
         return;
     }
     let restart = with(scope, node, |e| {
@@ -1249,6 +1301,7 @@ pub fn seek(scope: &mut Scope<'_, '_>, node: NodeId, t: f64) {
     });
     fire(scope, node, "seeking");
     update_ready(scope, node);
+    drive(scope, node);
 }
 
 fn ensure_clock(scope: &mut Scope<'_, '_>, realm: RealmId) {
@@ -1279,6 +1332,11 @@ fn tick(scope: &mut v8::PinScope<'_, '_>, _: u32) {
         if !shown {
             continue;
         }
+        // Taken out of its document: HTML's internal pause steps.
+        let connected = host.dom.borrow().is_connected(node);
+        if !connected && !with(scope, node, |e| e.paused) {
+            pause(scope, node);
+        }
         let position = drive(scope, node);
         let ranges = buffered(scope, node);
         let looping = host.dom.borrow().has_attribute(node, "loop");
@@ -1299,8 +1357,7 @@ fn tick(scope: &mut v8::PinScope<'_, '_>, _: u32) {
             if loading {
                 busy = true;
             }
-            let playing = !e.paused && !e.ended && !e.seeking && e.ready >= HAVE_FUTURE_DATA;
-            if !playing {
+            if !plays(e) {
                 e.last_tick = None;
                 return Step::Idle;
             }
@@ -1341,6 +1398,7 @@ fn tick(scope: &mut v8::PinScope<'_, '_>, _: u32) {
             }
             Step::Looped => seek(scope, node, 0.0),
             Step::Ended => {
+                sync_decoder(scope, node);
                 fire(scope, node, "timeupdate");
                 fire(scope, node, "pause");
                 fire(scope, node, "ended");
@@ -1372,7 +1430,15 @@ fn attach(scope: &mut Scope<'_, '_>, node: NodeId, ms: PlatformRef, obj: glue::V
         return;
     }
     let feed = match decoders(&host).open() {
-        Ok(d) => Feed::new(d),
+        Ok(d) => {
+            let mut f = Feed::new(d);
+            // A seek made before (the element's time) is where it starts.
+            let at = with(scope, node, |e| e.time);
+            if at > 0.0 {
+                f.seek(at);
+            }
+            f
+        }
         Err(why) => {
             failed(scope, node, 4, &format!("No decoder: {why}"));
             return;
@@ -1411,26 +1477,29 @@ fn detach(scope: &mut Scope<'_, '_>, ms: PlatformRef) {
         }
         None => return,
     };
+    let mut active = 0;
     for b in &buffers {
         if let Some(mut d) = host.object_mut::<SourceBufferData>(*b) {
             d.removed = true;
             d.updating = false;
             d.removing = false;
-            d.active = false;
+            active += usize::from(std::mem::replace(&mut d.active, false));
             d.generation = d.generation.wrapping_add(1);
         }
     }
-    let lists = host
+    let (list, active_list) = host
         .object::<MediaSourceData>(ms)
-        .map(|m| [m.list, m.active_list])
+        .map(|m| (m.list, m.active_list))
         .unwrap_or_default();
-    let n = buffers.len();
-    for list in lists.into_iter().flatten() {
-        queue_events(
-            scope,
-            Target::from_platform(list),
-            &vec!["removesourcebuffer"; n],
-        );
+    // Each list hears of the buffers it held.
+    for (list, n) in [(list, buffers.len()), (active_list, active)] {
+        if let Some(list) = list {
+            queue_events(
+                scope,
+                Target::from_platform(list),
+                &vec!["removesourcebuffer"; n],
+            );
+        }
     }
     queue_events(scope, Target::from_platform(ms), &["sourceclose"]);
 }
@@ -1476,15 +1545,22 @@ pub fn source_changed(scope: &mut Scope<'_, '_>, ms: PlatformRef) {
     }
     update_ready(scope, node);
     sync_decoder(scope, node);
+    drive(scope, node);
     if let Some(realm) = realm_of(&host, node) {
         ensure_clock(scope, realm);
     }
 }
 
+/// Whether the element's clock runs: it plays, has data ahead and no
+/// error.
+fn plays(e: &Element) -> bool {
+    !e.paused && !e.ended && !e.seeking && e.error.is_none() && e.ready >= HAVE_FUTURE_DATA
+}
+
 /// Tell an element's decoder whether it plays, how fast and how loud.
 pub fn sync_decoder(scope: &mut Scope<'_, '_>, node: NodeId) {
     with(scope, node, |e| {
-        let playing = !e.paused && !e.ended && !e.seeking && e.ready >= HAVE_FUTURE_DATA;
+        let playing = plays(e);
         let (rate, volume, muted) = (e.rate, e.volume, e.muted);
         if let Some(f) = e.feed.as_mut() {
             let d = f.decoder();

@@ -776,6 +776,10 @@ mod tests {
         assert!(!p.in_media_segment());
         assert_eq!(p.pending(), 0);
         assert_eq!(frames(&p.push(&seg).unwrap()).len(), 1);
+        // A whole `styp` starts one too.
+        p.push(&mp4_box(b"styp", b"msdh\0\0\0\0msdhmsix")).unwrap();
+        assert_eq!(p.pending(), 0);
+        assert!(p.in_media_segment());
     }
 
     #[test]

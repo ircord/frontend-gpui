@@ -262,4 +262,27 @@ mod tests {
         c.flush(5.0);
         assert_eq!(c.position(), 5.0);
     }
+
+    #[test]
+    fn the_clock_runs_at_the_rate() {
+        let mut c = Clock::default();
+        c.configure(&TrackInfo::new(1, Kind::Video, Codec::Vp9, "vp9"))
+            .unwrap();
+        c.push(&CodedFrame {
+            track: 1,
+            pts: 0.0,
+            dts: 0.0,
+            duration: 60.0,
+            key: true,
+            data: Arc::from(&[][..]),
+            info: None,
+        });
+        c.set_rate(2.0);
+        let start = Instant::now();
+        c.set_playing(true);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let elapsed = start.elapsed().as_secs_f64();
+        let at = c.position();
+        assert!(at >= 1.9 * elapsed, "{at} after {elapsed} s at rate 2");
+    }
 }
