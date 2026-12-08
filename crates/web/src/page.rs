@@ -431,15 +431,30 @@ impl Page {
     /// Do one thing; false when there was nothing to do now.
     fn step(&mut self) -> bool {
         self.host.sweep();
+        // At most every `video::TICK`; it queues what the players say as
+        // tasks, so a busy task queue does not hold the players back.
+        video::tick(&self.host, Instant::now());
+        // Tasks and due timers take turns by when each became runnable: a
+        // timer that came due before the oldest task was queued goes
+        // first, so a stream of network tasks (a large script arriving in
+        // pieces) does not hold back a `setTimeout(0)`, as in browsers.
+        let now = Instant::now();
+        let due = {
+            let timers = self.host.timers.borrow();
+            timers
+                .due(now)
+                .and_then(|id| timers.timers.get(&id).map(|t| (id, t.due)))
+        };
+        let oldest = self.host.tasks.borrow().front().map(|t| t.queued);
+        if let Some((id, at)) = due
+            && oldest.is_none_or(|q| at <= q)
+        {
+            self.run_timer(id);
+            return true;
+        }
         let task = self.host.tasks.borrow_mut().pop_front();
         if let Some(task) = task {
             self.run_task(task);
-            return true;
-        }
-        video::tick(&self.host, Instant::now());
-        let due = self.host.timers.borrow().due(Instant::now());
-        if let Some(id) = due {
-            self.run_timer(id);
             return true;
         }
         if self.wants_frame() && self.last_frame.elapsed() >= FRAME {

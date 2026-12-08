@@ -84,6 +84,8 @@ pub type NetHandler = Box<dyn for<'s, 'i> FnMut(&mut v8::PinScope<'s, 'i>, NetEv
 pub struct Task {
     pub realm: RealmId,
     pub run: TaskFn,
+    /// When it was queued: due timers take turns with tasks by this.
+    pub queued: Instant,
 }
 
 pub enum TimerCallback {
@@ -278,7 +280,11 @@ impl Host {
     }
 
     pub fn queue_task(&self, realm: RealmId, run: TaskFn) {
-        self.tasks.borrow_mut().push_back(Task { realm, run });
+        self.tasks.borrow_mut().push_back(Task {
+            realm,
+            run,
+            queued: Instant::now(),
+        });
     }
 
     /// The `[SameObject]` value of `node` for interface `iface`, made by
