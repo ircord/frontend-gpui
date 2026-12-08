@@ -20,6 +20,9 @@ use crate::js::values;
 pub struct ObserverData {
     callback: v8::Global<v8::Function>,
     realm: RealmId,
+    /// When it was made, among the page's observers: they are notified
+    /// in this order.
+    order: u64,
     /// Records not yet delivered.
     queue: RefCell<Vec<PlatformRef>>,
 }
@@ -44,9 +47,10 @@ struct Registration {
 #[derive(Default)]
 struct Observers {
     registrations: RefCell<Vec<Registration>>,
-    /// Observers with records waiting, in the order they got them.
+    /// Observers with records waiting.
     pending: RefCell<Vec<PlatformRef>>,
     scheduled: Cell<bool>,
+    made: Cell<u64>,
     /// Wrappers of observers that observe something.
     live: RefCell<HashMap<u32, v8::Global<v8::Object>>>,
 }
@@ -175,14 +179,15 @@ fn deliver_callback<'s>(
     distribute(&host, late);
     let state = host.state::<Observers>();
     state.scheduled.set(false);
-    let observers = std::mem::take(&mut *state.pending.borrow_mut());
+    let mut observers = std::mem::take(&mut *state.pending.borrow_mut());
+    observers.sort_by_key(|o| host.object::<ObserverData>(*o).map(|o| o.order));
     for observer in observers {
         let Some((callback, realm, records)) = host.object::<ObserverData>(observer).map(|o| {
             (o.callback.clone(), o.realm, std::mem::take(&mut *o.queue.borrow_mut()))
         }) else {
             continue;
         };
-        if records.is_empty() {
+        if records.is_empty() || host.realm(realm).detached {
             continue;
         }
         crate::page::in_realm(scope, &host, realm, |scope| {
@@ -196,6 +201,12 @@ fn deliver_callback<'s>(
             values::call_reporting(scope, f, this, &[list, this]);
         });
     }
+}
+
+/// Drop the observers of the document being left.
+pub(crate) fn forget(host: &Host) {
+    host.forget_state::<Observers>();
+    host.dom.borrow_mut().record(false);
 }
 
 fn unregister(host: &Host, observer: PlatformRef) {
@@ -214,12 +225,16 @@ impl MutationObserverImpl for Impl {
         })?;
         let host = glue::host(scope);
         let realm = glue::current_realm(scope);
+        let made = &host.state::<Observers>().made;
+        let order = made.get();
+        made.set(order + 1);
         Ok(host.new_object(
             realm,
             iface::MutationObserver,
             Box::new(ObserverData {
                 callback: v8::Global::new(scope, f),
                 realm,
+                order,
                 queue: RefCell::new(Vec::new()),
             }),
         ))

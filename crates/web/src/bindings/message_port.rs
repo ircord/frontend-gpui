@@ -1,9 +1,11 @@
 //! `MessagePort`: one end of a channel. A message is cloned when it is
 //! posted ([`crate::clone`]) and read in the receiving port's realm in a
 //! task of its own. A port receives once it is started (`start()`, or
-//! setting `onmessage`); until then messages wait on it. A started,
-//! entangled port is kept alive while it can still receive, as browsers
-//! keep a port with a listener.
+//! setting `onmessage`); until then messages wait on it. A started port
+//! is kept alive until it is closed or transferred, listener or not: a
+//! browser keeps one alive while it has a listener, and a started port
+//! without one receives nothing script can see, so the two differ only in
+//! memory.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -30,6 +32,11 @@ pub struct PortData {
 #[derive(Default)]
 struct Live {
     ports: RefCell<HashMap<u32, v8::Global<v8::Object>>>,
+}
+
+/// Let go of the started ports of the document being left.
+pub(crate) fn forget(host: &Host) {
+    host.forget_state::<Live>();
 }
 
 pub(crate) fn new_port(host: &Host, realm: RealmId) -> PlatformRef {

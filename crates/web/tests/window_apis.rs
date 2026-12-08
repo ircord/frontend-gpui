@@ -215,7 +215,7 @@ fn performance_clock_marks_and_measures() {
     assert_eq!(
         js(
             &mut p,
-            "m.entryType + ' ' + m.name + ' ' + (m.duration >= 5) + ' ' + (m instanceof PerformanceEntry)"
+            "m.entryType + ' ' + m.name + ' ' + (m.duration > 4.99) + ' ' + (m instanceof PerformanceEntry)"
         ),
         "measure span true true"
     );
@@ -241,7 +241,7 @@ fn performance_clock_marks_and_measures() {
     assert_eq!(
         js(
             &mut p,
-            "performance.measure('o2', {start: 'start', end: 'end'}).duration >= 5"
+            "performance.measure('o2', {start: 'start', end: 'end'}).duration > 4.99"
         ),
         "true"
     );
@@ -788,4 +788,154 @@ fn listening_ports_and_observers_outlive_their_last_reference() {
     p.collect_garbage();
     settle(&mut p);
     assert_eq!(js(&mut p, "log.join()"), "mutation,resize,port late");
+}
+
+#[test]
+fn marks_measures_and_channel_ports_outlive_their_wrappers() {
+    let mut p = page();
+    js(
+        &mut p,
+        "performance.mark('start');
+         performance.mark('end', {startTime: performance.now() + 5});
+         performance.measure('span', 'start', 'end');
+         window.got = [];
+         window.channel = new MessageChannel();
+         channel.port1.onmessage = e => got.push(e.data);
+         (() => { channel.port2; })();",
+    );
+    p.collect_garbage();
+    assert_eq!(
+        js(&mut p, "performance.getEntries().map(e => e.name).join()"),
+        "start,span,end"
+    );
+    assert_eq!(
+        js(
+            &mut p,
+            "performance.measure('again', 'start', 'end').duration > 4.99"
+        ),
+        "true"
+    );
+    js(&mut p, "channel.port2.postMessage('via port2')");
+    settle(&mut p);
+    assert_eq!(js(&mut p, "got.join()"), "via port2");
+}
+
+#[test]
+fn what_a_document_left_behind_does_not_run_in_the_next() {
+    let mut p = page();
+    js(
+        &mut p,
+        "window.wide = matchMedia('(min-width: 600px)');
+         wide.onchange = () => console.log('old list');
+         new MutationObserver(() => console.log('old observer')).observe(document.body, {attributes: true});
+         performance.mark('old');",
+    );
+    p.load_html(
+        Url::parse("https://example.test/second").unwrap(),
+        "<!doctype html><html><body></body></html>",
+    );
+    p.run_until_idle(Duration::from_secs(5));
+    p.waker()
+        .send(Wake::Control(ToEngine::Viewport {
+            width: 300,
+            height: 300,
+            scale: 1.0,
+        }))
+        .unwrap();
+    js(&mut p, "document.body.setAttribute('x', '1')");
+    settle(&mut p);
+    assert_eq!(
+        js(&mut p, "performance.getEntriesByName('old').length"),
+        "0"
+    );
+    let d = p.diagnostics();
+    assert!(
+        !d.console.iter().any(|l| l.contains("old ")),
+        "{:?}",
+        d.console
+    );
+}
+
+#[test]
+fn deviations_the_review_measured_against_a_browser() {
+    let mut p = page();
+    // Idle and timer handles are separate lists.
+    js(
+        &mut p,
+        "window.log = [];
+         const t = setTimeout(() => log.push('timeout'), 1);
+         cancelIdleCallback(t);
+         const i = requestIdleCallback(() => log.push('idle'));
+         clearTimeout(i);",
+    );
+    settle(&mut p);
+    assert_eq!(js(&mut p, "log.sort().join()"), "idle,timeout");
+
+    // Every list is up to date before the first change listener runs.
+    js(
+        &mut p,
+        "window.log = [];
+         const a = matchMedia('(min-width: 500px)'), b = matchMedia('(max-width: 300px)');
+         a.onchange = () => log.push('b ' + b.matches);",
+    );
+    p.waker()
+        .send(Wake::Control(ToEngine::Viewport {
+            width: 200,
+            height: 200,
+            scale: 1.0,
+        }))
+        .unwrap();
+    settle(&mut p);
+    assert_eq!(js(&mut p, "log.join()"), "b true");
+
+    // An observer disconnected by another's callback is not called.
+    js(
+        &mut p,
+        "window.log = [];
+         const x = document.getElementById('a');
+         const firstIo = new IntersectionObserver(() => { log.push('first'); secondIo.disconnect(); });
+         const secondIo = new IntersectionObserver(() => log.push('second'));
+         secondIo.observe(x);
+         firstIo.observe(x);",
+    );
+    settle(&mut p);
+    assert_eq!(js(&mut p, "log.join()"), "first");
+
+    // Mutation observers are told in the order they were made, and
+    // textContent is one record.
+    js(
+        &mut p,
+        "window.log = [];
+         const el = document.getElementById('a');
+         const first = new MutationObserver(r => log.push('first ' + r.length));
+         const second = new MutationObserver(r => log.push('second ' + r.length));
+         second.observe(el, {childList: true});
+         first.observe(el, {childList: true});
+         el.textContent = 'plain';",
+    );
+    settle(&mut p);
+    assert_eq!(js(&mut p, "log.join()"), "first 1,second 1");
+
+    assert_eq!(
+        js(
+            &mut p,
+            "[1, 2, 3, 4, 5].map(() => performance.now()).every(t => Math.abs(t * 10 - Math.round(t * 10)) < 1e-6)"
+        ),
+        "true"
+    );
+    assert_eq!(throws(&mut p, "performance.measure('x', 5)"), "SyntaxError");
+    assert_eq!(
+        throws(
+            &mut p,
+            "new IntersectionObserver(() => {}, {root: document.createTextNode('t')})"
+        ),
+        "TypeError"
+    );
+    assert_eq!(
+        js(
+            &mut p,
+            "new IntersectionObserver(() => {}, {root: document}).root === document"
+        ),
+        "true"
+    );
 }

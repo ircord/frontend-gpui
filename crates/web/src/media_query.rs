@@ -261,7 +261,7 @@ fn feature(f: &str, env: &Env) -> Option<bool> {
         if let Some(n) = numeric(name, env) {
             return compare(n, "=", value(v)?);
         }
-        return keyword(name, env).map(|k| k == v || (name == "color-gamut" && v == "srgb"));
+        return keyword(name, env).map(|k| k == v);
     }
     // A range: `width >= 600px`, `400px < width <= 800px`.
     let ops = ["<=", ">=", "<", ">", "="];

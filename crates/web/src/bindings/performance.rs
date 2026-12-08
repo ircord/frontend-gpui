@@ -13,11 +13,18 @@ use crate::host::{Host, RealmId};
 use crate::js::glue::{self, Error, PlatformRef, Result, Scope, Value};
 use crate::js::values;
 
-/// The page's marks and measures, in the order they were made.
+/// The page's marks and measures, in the order they were made. Each
+/// keeps its wrapper: an entry stays in the timeline until `clearMarks`
+/// or `clearMeasures` removes it, whether script still holds it or not.
 #[derive(Default)]
 pub(crate) struct Timeline {
-    pub entries: RefCell<Vec<PlatformRef>>,
+    entries: RefCell<Vec<(PlatformRef, v8::Global<v8::Object>)>>,
     origin: Cell<Option<f64>>,
+}
+
+/// Drop the marks and measures of the document being left.
+pub(crate) fn forget(host: &Host) {
+    host.forget_state::<Timeline>();
 }
 
 /// `performance.timeOrigin`: when the page's clock started, in
@@ -32,7 +39,7 @@ pub(crate) fn time_origin(host: &Host) -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
         * 1000.0;
-    let o = since - host.now_ms();
+    let o = ((since - host.now_ms()) * 10.0).floor() / 10.0;
     t.origin.set(Some(o));
     o
 }
@@ -47,7 +54,7 @@ fn entries(host: &Host, keep: impl Fn(&EntryData) -> bool) -> Vec<PlatformRef> {
     let list = t.entries.borrow();
     let mut out: Vec<(f64, PlatformRef)> = list
         .iter()
-        .filter_map(|r| host.object::<EntryData>(*r).filter(|e| keep(e)).map(|e| (e.start, *r)))
+        .filter_map(|(r, _)| host.object::<EntryData>(*r).filter(|e| keep(e)).map(|e| (e.start, *r)))
         .collect();
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out.into_iter().map(|(_, r)| r).collect()
@@ -55,7 +62,7 @@ fn entries(host: &Host, keep: impl Fn(&EntryData) -> bool) -> Vec<PlatformRef> {
 
 fn clear(host: &Host, ty: &str, name: Option<&str>) {
     let t = host.state::<Timeline>();
-    t.entries.borrow_mut().retain(|r| {
+    t.entries.borrow_mut().retain(|(r, _)| {
         host.object::<EntryData>(*r)
             .is_some_and(|e| !(e.entry_type == ty && name.is_none_or(|n| n == e.name)))
     });
@@ -92,10 +99,14 @@ fn time_of(scope: &mut Scope<'_, '_>, realm: RealmId, v: Value<'_>) -> Result<f6
     Ok(t)
 }
 
-pub(crate) fn new_entry(host: &Host, realm: RealmId, iface: u16, data: EntryData) -> PlatformRef {
+/// Put an entry on the timeline, holding its wrapper.
+fn new_entry(scope: &mut Scope<'_, '_>, realm: RealmId, iface: u16, data: EntryData) -> Result<PlatformRef> {
+    let host = glue::host(scope);
     let r = host.new_object(realm, iface, Box::new(data));
-    host.state::<Timeline>().entries.borrow_mut().push(r);
-    r
+    let wrapper = glue::wrap_platform(scope, r)?;
+    let wrapper = v8::Global::new(scope, wrapper);
+    host.state::<Timeline>().entries.borrow_mut().push((r, wrapper));
+    Ok(r)
 }
 
 /// A mark, for `mark()` and `new PerformanceMark()`.
@@ -119,10 +130,8 @@ pub(crate) fn make_mark<'s>(scope: &mut Scope<'s, '_>, realm: RealmId, name: Str
     let detail = match values::member(scope, options, "detail")? {
         Some(d) => {
             let none = v8::undefined(scope).into();
-            {
                 let cloned = crate::clone::structured_clone(scope, d, none)?;
                 Some(v8::Global::new(scope, cloned))
-            }
         }
         None => None,
     };
@@ -173,7 +182,7 @@ impl PerformanceImpl for Impl {
         let host = glue::host(scope);
         let realm = realm_of(&host, this);
         let data = make_mark(scope, realm, mark_name, mark_options)?;
-        Ok(new_entry(&host, realm, iface::PerformanceMark, data))
+        new_entry(scope, realm, iface::PerformanceMark, data)
     }
 
     fn clear_marks(scope: &mut Scope<'_, '_>, _this: PlatformRef, mark_name: Option<String>) -> Result<()> {
@@ -232,7 +241,9 @@ impl PerformanceImpl for Impl {
             Some((Some(s), _, _, _)) => time_of(scope, realm, *s)?,
             Some((None, Some(_), Some(d), _)) => end - glue::to_f64(scope, *d)?,
             Some(_) => 0.0,
-            None if start_or_options.is_string() => {
+            // `(DOMString or PerformanceMeasureOptions)`: anything but a
+            // dictionary is converted to a mark name, a number too.
+            None if !start_or_options.is_object() && !start_or_options.is_null_or_undefined() => {
                 let name = glue::to_string(scope, start_or_options)?;
                 mark_time(scope, realm, &name)?
             }
@@ -241,15 +252,13 @@ impl PerformanceImpl for Impl {
         let detail = match options.and_then(|o| o.3) {
             Some(d) => {
                 let none = v8::undefined(scope).into();
-                {
                 let cloned = crate::clone::structured_clone(scope, d, none)?;
                 Some(v8::Global::new(scope, cloned))
             }
-            }
             None => None,
         };
-        Ok(new_entry(
-            &host,
+        new_entry(
+            scope,
             realm,
             iface::PerformanceMeasure,
             EntryData {
@@ -259,7 +268,7 @@ impl PerformanceImpl for Impl {
                 duration: end - start,
                 detail,
             },
-        ))
+        )
     }
 
     fn clear_measures(scope: &mut Scope<'_, '_>, _this: PlatformRef, measure_name: Option<String>) -> Result<()> {

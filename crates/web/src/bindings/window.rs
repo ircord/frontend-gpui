@@ -110,6 +110,25 @@ pub(crate) fn resized(host: &Rc<Host>, top: RealmId) {
 #[derive(Default)]
 struct Names(RefCell<HashMap<RealmId, String>>);
 
+/// The handles of idle callbacks still waiting. They are timers, but the
+/// two kinds of handle are separate lists: `clearTimeout` cancels no idle
+/// callback and `cancelIdleCallback` no timeout.
+#[derive(Default)]
+struct Idle(RefCell<std::collections::HashSet<i32>>);
+
+/// The page has left its document: drop what belonged to it. Session
+/// storage stays with the page and local storage with the process.
+pub(crate) fn navigated(host: &Host) {
+    host.forget_state::<Names>();
+    host.forget_state::<Idle>();
+    super::media_query_list::forget(host);
+    super::mutation_observer::forget(host);
+    super::intersection_observer::forget(host);
+    super::resize_observer::forget(host);
+    super::performance::forget(host);
+    super::message_port::forget(host);
+}
+
 impl WindowImpl for Impl {
     handlers!(Target::Window, RealmId;
         get_onabort set_onabort "abort",
@@ -210,8 +229,11 @@ impl WindowImpl for Impl {
     }
 
     fn clear_timeout(scope: &mut Scope<'_, '_>, _this: RealmId, id: Option<i32>) -> Result<()> {
-        if let Some(id) = id {
-            glue::host(scope).timers.borrow_mut().timers.remove(&id);
+        let host = glue::host(scope);
+        if let Some(id) = id
+            && !host.state::<Idle>().0.borrow().contains(&id)
+        {
+            host.timers.borrow_mut().timers.remove(&id);
         }
         Ok(())
     }
@@ -434,9 +456,15 @@ impl WindowImpl for Impl {
         let idle = host.new_object(this, iface::IdleDeadline, Box::new(super::idle_deadline::Deadline { at: deadline }));
         let idle = glue::wrap_platform(scope, idle)?;
         let args: Vec<v8::Global<v8::Value>> = vec![v8::Global::new(scope, v8::Local::<v8::Value>::from(idle))];
+        let idle_handles = host.state::<Idle>();
         let mut timers = host.timers.borrow_mut();
         timers.next_id += 1;
         let id = timers.next_id;
+        {
+            let mut handles = idle_handles.0.borrow_mut();
+            handles.retain(|h| timers.timers.contains_key(h));
+            handles.insert(id);
+        }
         timers.timers.insert(
             id,
             Timer {
@@ -452,7 +480,11 @@ impl WindowImpl for Impl {
     }
 
     fn cancel_idle_callback(scope: &mut Scope<'_, '_>, _this: RealmId, handle: u32) -> Result<()> {
-        glue::host(scope).timers.borrow_mut().timers.remove(&(handle as i32));
+        let host = glue::host(scope);
+        let handle = handle as i32;
+        if host.state::<Idle>().0.borrow_mut().remove(&handle) {
+            host.timers.borrow_mut().timers.remove(&handle);
+        }
         Ok(())
     }
 

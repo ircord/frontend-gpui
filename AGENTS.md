@@ -115,8 +115,9 @@ client; it never speaks IRC itself. Layout and commands are in
   `crates/web/src/bindings/<interface>.rs`, and every file there is taken for
   an interface. A binding keeps page-wide state in `Host::state::<T>()`, not
   in a new `Host` field; values the generator passes through (dictionaries,
-  buffers, promises) are read with `js::values`. `cargo test -p ircord-web
-  --test player_boot -- --ignored --nocapture` loads YouTube's embed live and lists what the page needed and
+  buffers, promises) are read with `js::values`.
+  `cargo test -p ircord-web --test player_boot -- --ignored
+  --nocapture` loads YouTube's embed live and lists what the page needed and
   lacked. The engine names itself in its User-Agent, sends the Referer
   `https://com.ircord.gpui/` on every redirect hop, shows only embed URLs
   (`Config::allow`, checked after redirects too), injects and filters

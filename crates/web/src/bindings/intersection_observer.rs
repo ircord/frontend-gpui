@@ -42,6 +42,11 @@ struct Observers {
     dirty: Cell<bool>,
 }
 
+/// Drop the observers of the document being left.
+pub(crate) fn forget(host: &Host) {
+    host.forget_state::<Observers>();
+}
+
 /// Whether a frame is needed for observers: something to report first.
 pub(crate) fn pending(host: &Host) -> bool {
     host.state::<Observers>().dirty.get()
@@ -133,7 +138,9 @@ pub(crate) fn update(scope: &mut Scope<'_, '_>) {
     let host = glue::host(scope);
     let state = host.state::<Observers>();
     state.dirty.set(false);
-    let observers: Vec<PlatformRef> = state.live.borrow().values().map(|(r, _)| *r).collect();
+    // In the order they were made (ids grow), as the standard walks them.
+    let mut observers: Vec<PlatformRef> = state.live.borrow().values().map(|(r, _)| *r).collect();
+    observers.sort_by_key(|r| r.id);
     let (vw, vh) = super::window::css_viewport(&host);
     let viewport = RectData {
         x: 0.0,
@@ -260,7 +267,17 @@ impl IntersectionObserverImpl for Impl {
             Error::Type("Failed to construct 'IntersectionObserver': parameter 1 is not of type 'Function'.".into())
         })?;
         let root = match values::member(scope, options, "root")? {
-            Some(r) if !r.is_null() => Some(glue::to_node(scope, r, iface::Node, "IntersectionObserver root")?),
+            // `(Element or Document)?`
+            Some(r) if !r.is_null() => Some(
+                glue::to_node(scope, r, iface::Element, "IntersectionObserver root")
+                    .or_else(|_| glue::to_node(scope, r, iface::Document, "IntersectionObserver root"))
+                    .map_err(|_| {
+                        Error::Type(
+                            "Failed to construct 'IntersectionObserver': The provided value is not of type '(Document or Element)'."
+                                .into(),
+                        )
+                    })?,
+            ),
             _ => None,
         };
         let margin_value = values::string_member(scope, options, "rootMargin")?.unwrap_or_else(|| "0px".into());
@@ -345,7 +362,13 @@ impl IntersectionObserverImpl for Impl {
     }
 
     fn disconnect(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<()> {
-        with(scope, this, |o| o.targets.borrow_mut().clear())?;
+        // Entries queued but not yet delivered go too, so an observer
+        // disconnected by another's callback in the same frame is not
+        // called.
+        with(scope, this, |o| {
+            o.targets.borrow_mut().clear();
+            o.queue.borrow_mut().clear();
+        })?;
         glue::host(scope).state::<Observers>().live.borrow_mut().remove(&this.id);
         Ok(())
     }

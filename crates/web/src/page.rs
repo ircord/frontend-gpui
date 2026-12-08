@@ -290,6 +290,7 @@ impl Page {
         for r in host.realms.borrow_mut().iter_mut() {
             r.detached = true;
         }
+        crate::bindings::window::navigated(&host);
         let requests: Vec<RequestId> = host.requests.borrow().keys().copied().collect();
         for id in requests {
             host.cancel(id);
@@ -645,12 +646,20 @@ impl Page {
         }
         let doc = self.document();
         let mutations = self.host.dom.borrow_mut().take_mutations();
-        {
+        // Lay out and paint the tree as it is now: the picture is of the
+        // tree `update` saw.
+        let picture = {
             let dom = self.host.dom.borrow();
-            self.host
-                .renderer
-                .borrow_mut()
-                .update(&dom, doc, &mutations);
+            let mut renderer = self.host.renderer.borrow_mut();
+            renderer.update(&dom, doc, &mutations);
+            renderer.paint(&dom)
+        };
+        if let Some(p) = picture {
+            self.host.send(FromEngine::Picture {
+                width: p.width,
+                height: p.height,
+                bgra: p.bgra,
+            });
         }
         // Then the observers, which read the layout just made; what their
         // callbacks change is drawn at the next frame.
@@ -660,17 +669,6 @@ impl Page {
             crate::bindings::intersection_observer::update(scope);
             scope.perform_microtask_checkpoint();
         });
-        let dom = self.host.dom.borrow();
-        let mut renderer = self.host.renderer.borrow_mut();
-        if let Some(p) = renderer.paint(&dom) {
-            drop(renderer);
-            drop(dom);
-            self.host.send(FromEngine::Picture {
-                width: p.width,
-                height: p.height,
-                bgra: p.bgra,
-            });
-        }
     }
 }
 
@@ -687,7 +685,8 @@ impl Drop for Page {
         self.host.requests.borrow_mut().clear();
         self.host.objects.borrow_mut().clear();
         *self.host.security_token.borrow_mut() = None;
-        self.host.state.borrow_mut().clear();
+        let state = std::mem::take(&mut *self.host.state.borrow_mut());
+        drop(state);
         self.isolate.remove_slot::<Rc<Host>>();
     }
 }

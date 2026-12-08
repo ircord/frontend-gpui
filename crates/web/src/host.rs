@@ -405,9 +405,19 @@ impl Host {
         s
     }
 
+    /// Drop the page's `T`, if any (state that belongs to a document the
+    /// page has left).
+    pub fn forget_state<T: 'static>(&self) {
+        let gone = self.state.borrow_mut().remove(&TypeId::of::<T>());
+        drop(gone);
+    }
+
     /// Milliseconds since the page began (`performance.now()`).
+    /// The page's clock, in milliseconds, coarsened to 100 µs as High
+    /// Resolution Time asks of a page that is not cross-origin isolated
+    /// (and as browsers do): script can tell a finer clock apart.
     pub fn now_ms(&self) -> f64 {
-        self.time_origin.elapsed().as_secs_f64() * 1000.0
+        (self.time_origin.elapsed().as_secs_f64() * 10_000.0).floor() / 10.0
     }
 
     pub fn send(&self, msg: FromEngine) {

@@ -1,7 +1,8 @@
-//! `MediaQueryList` (`matchMedia`): answered by [`crate::media_query`]
-//! against the viewport; a `change` event when the app resizes the page
-//! and the answer changes. Every list stays alive with its page, so its
-//! listeners do.
+//! `MediaQueryList` (`matchMedia`): answered by the renderer, as the
+//! page's `@media` rules are (`Renderer::match_media`), or else by
+//! [`crate::media_query`] against the viewport; a `change` event when the
+//! app resizes the page and the answer changes. Every list stays alive
+//! with its document, so its listeners do.
 
 use std::cell::{Cell, RefCell};
 
@@ -31,6 +32,17 @@ pub(crate) fn env(host: &Host) -> Env {
     }
 }
 
+/// Whether `query` matches now.
+fn answer(host: &Host, query: &str) -> bool {
+    let ruled = host.renderer.borrow_mut().match_media(query);
+    ruled.unwrap_or_else(|| media_query::matches(query, &env(host)))
+}
+
+/// Drop the lists of the document being left.
+pub(crate) fn forget(host: &Host) {
+    host.forget_state::<Lists>();
+}
+
 /// The query as `media` gives it back: lower case, single spaces.
 fn serialize(query: &str) -> String {
     let words: Vec<&str> = query.split_whitespace().collect();
@@ -39,7 +51,7 @@ fn serialize(query: &str) -> String {
 
 pub(crate) fn new(scope: &mut Scope<'_, '_>, realm: RealmId, query: &str) -> Result<PlatformRef> {
     let host = glue::host(scope);
-    let matches = media_query::matches(query, &env(&host));
+    let matches = answer(&host, query);
     let r = host.new_object(
         realm,
         iface::MediaQueryList,
@@ -54,25 +66,36 @@ pub(crate) fn new(scope: &mut Scope<'_, '_>, realm: RealmId, query: &str) -> Res
     Ok(r)
 }
 
-/// Answer every list again, and fire `change` at those whose answer
-/// changed.
+/// Answer every list again, then fire `change` at those whose answer
+/// changed, each in its own realm: every list is up to date before the
+/// first listener runs, as in browsers.
 pub(crate) fn evaluate_all(scope: &mut Scope<'_, '_>) {
     let host = glue::host(scope);
-    let env = env(&host);
     let lists: Vec<PlatformRef> = host.state::<Lists>().0.borrow().iter().map(|(r, _)| *r).collect();
+    let mut changed = Vec::new();
     for r in lists {
-        let changed = host.object::<ListData>(r).and_then(|l| {
-            let now = media_query::matches(&l.media, &env);
-            (l.matches.replace(now) != now).then(|| (l.media.clone(), now))
-        });
-        if let Some((media, matches)) = changed {
+        let Some(media) = host.object::<ListData>(r).map(|l| l.media.clone()) else {
+            continue;
+        };
+        let now = answer(&host, &media);
+        if host.object::<ListData>(r).is_some_and(|l| l.matches.replace(now) != now) {
+            changed.push((r, media, now));
+        }
+    }
+    for (r, media, matches) in changed {
+        let realm = host.objects.borrow().get(r.id as usize).and_then(|o| o.as_ref().map(|o| o.realm));
+        let Some(realm) = realm.filter(|realm| !host.realm(*realm).detached) else {
+            continue;
+        };
+        crate::page::in_realm(scope, &host, realm, |scope| {
+            let host = glue::host(scope);
             let mut e = EventData::new("change", false, false, host.now_ms());
             e.trusted = true;
             e.extra = Some(Box::new(super::media_query_list_event::ChangeData { media, matches }));
             let event = events::new_event(scope, iface::MediaQueryListEvent, e);
             let _ = events::dispatch(scope, event, Target::Object(r.id));
             host.free_unseen(event);
-        }
+        });
     }
 }
 
@@ -89,8 +112,11 @@ impl MediaQueryListImpl for Impl {
         with(scope, this, |l| l.media.clone())
     }
 
+    /// Answered afresh, as the standard's `matches` getter is; the
+    /// stored answer is only for telling when it changed.
     fn get_matches(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<bool> {
-        with(scope, this, |l| l.matches.get())
+        let media = with(scope, this, |l| l.media.clone())?;
+        Ok(answer(&glue::host(scope), &media))
     }
 
     fn add_listener<'s>(scope: &mut Scope<'s, '_>, this: PlatformRef, callback: Value<'s>) -> Result<()> {

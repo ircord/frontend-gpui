@@ -32,6 +32,11 @@ struct Observers {
     dirty: Cell<bool>,
 }
 
+/// Drop the observers of the document being left.
+pub(crate) fn forget(host: &Host) {
+    host.forget_state::<Observers>();
+}
+
 pub(crate) fn pending(host: &Host) -> bool {
     host.state::<Observers>().dirty.get()
 }
@@ -58,7 +63,9 @@ pub(crate) fn update(scope: &mut Scope<'_, '_>) {
     let host = glue::host(scope);
     let state = host.state::<Observers>();
     state.dirty.set(false);
-    let observers: Vec<PlatformRef> = state.live.borrow().values().map(|(r, _)| *r).collect();
+    // In the order they were made (ids grow), as the standard walks them.
+    let mut observers: Vec<PlatformRef> = state.live.borrow().values().map(|(r, _)| *r).collect();
+    observers.sort_by_key(|r| r.id);
     let scale = host.viewport.get().scale as f64;
     for observer in observers {
         let Some((callback, realm, targets)) = host

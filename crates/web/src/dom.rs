@@ -484,14 +484,29 @@ impl Dom {
                 self.set_data(id, value)
             }
             NodeData::Element(_) | NodeData::Fragment => {
+                // "Replace all": one record for every child removed and
+                // the text added, not one per step.
+                let recording = std::mem::replace(&mut self.record, false);
                 let children: Vec<_> = self.children(id).collect();
-                for c in children {
-                    self.remove(c);
+                for c in &children {
+                    self.remove(*c);
                 }
+                let mut added = Vec::new();
                 if !value.is_empty() {
                     let owner = self.node(id).owner;
                     let t = self.create_text(owner, value);
                     self.append(id, t);
+                    added.push(t);
+                }
+                self.record = recording;
+                if !children.is_empty() || !added.is_empty() {
+                    self.note(|_| Record::ChildList {
+                        target: id,
+                        added,
+                        removed: children,
+                        previous: None,
+                        next: None,
+                    });
                 }
             }
             _ => {}
