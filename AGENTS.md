@@ -98,7 +98,8 @@ client; it never speaks IRC itself. Layout and commands are in
 - Your own messages carry your member ID as `senderId`, not `you`; use
   `Workspace::is_self`.
 - `crates/web-render` (experimental, no GPUI, no script) lays out and paints
-  a web page with Blitz, pinned exactly at a beta: bump all `blitz-*` crates
+  a web page with Blitz, for `crates/web`'s `render::Renderer` (its `lib.rs`
+  says how they meet), pinned exactly at a beta: bump all `blitz-*` crates
   together and run its ignored `tests/embed.rs` against a fresh capture of
   the embed page (its header says how to make one). What Blitz lacks is
   filled in in that crate, never by editing the page; its `lib.rs` lists

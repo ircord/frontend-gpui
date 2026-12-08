@@ -8,8 +8,14 @@
 //! This crate runs no script and opens no connection. The engine around it
 //! drives it:
 //!
-//! - **The DOM.** Bindings build and change the tree through [`Page`]'s node
-//!   methods, which are the one copy of the document; nodes are [`NodeId`]s.
+//! - **The DOM.** The engine core (`ircord-web`) keeps its own document and
+//!   reports every change in its mutation log; whatever implements the
+//!   core's `render::Renderer` with a [`Page`] replays those changes through
+//!   the node methods ([`Page::create_element`], [`Page::insert_before`],
+//!   [`Page::remove`], [`Page::set_qualified_attribute`], [`Page::set_text`])
+//!   and keeps a map between the core's node IDs and [`NodeId`]s.
+//!   `Renderer::border_box` is [`Page::bounding_client_rect`] and
+//!   `Renderer::hit_test` is [`Page::element_from_point`].
 //! - **Resources.** Stylesheets, fonts and pictures the page refers to come out
 //!   of [`Page::take_resource_requests`]; the engine fetches them (with its own
 //!   cookies, `Referer` and `User-Agent`) and hands the bytes back with
@@ -44,7 +50,7 @@ mod picture;
 mod resources;
 mod svg;
 
-pub use blitz_dom::{CssRuleInfo, CssomError, NodeId};
+pub use blitz_dom::{CssRuleInfo, CssomError, NodeId, QualName};
 pub use blitz_traits::shell::ColorScheme;
 pub use geometry::{ClientBox, OffsetBox, Rect, ResizeEntry, ScrollBox};
 pub use media::MediaLayer;

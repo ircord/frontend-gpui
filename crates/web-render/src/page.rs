@@ -235,6 +235,17 @@ impl Page {
         self.changed();
     }
 
+    /// Sets (`Some`) or removes (`None`) an attribute by its full name, as
+    /// the engine core's `Mutation::Attribute` carries it, so a namespaced
+    /// one (`xlink:href` on an SVG `<use>`) stays in its namespace.
+    pub fn set_qualified_attribute(&mut self, node: NodeId, name: QualName, value: Option<&str>) {
+        match value {
+            Some(value) => self.doc.mutate().set_attribute(node, name, value),
+            None => self.doc.mutate().clear_attribute(node, name),
+        }
+        self.changed();
+    }
+
     pub fn attribute(&self, node: NodeId, name: &str) -> Option<String> {
         let node = self.doc.get_node(node)?;
         node.attr(LocalName::from(name)).map(str::to_owned)

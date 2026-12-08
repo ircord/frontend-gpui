@@ -3,7 +3,7 @@
 //! clipping and scrolling, `mask-image`, line clamps, a `<video>`, the CSSOM
 //! and geometry scripts read.
 
-use ircord_web_render::{ColorScheme, Damage, Page, PageConfig, Rect, ResourceResponse};
+use ircord_web_render::{ColorScheme, Damage, Page, PageConfig, QualName, Rect, ResourceResponse};
 
 /// A font served to the page as a web font, so text measures the same on
 /// every machine.
@@ -518,6 +518,34 @@ fn a_use_clone_inherits_from_the_use() {
         "<defs><path id=p d=\"M0 0H24V24H0Z\"/></defs><use class=u xlink:href=\"#p\"/>",
     );
     assert_eq!(pixel(&page, 12, 12), [0, 0, 255, 255]);
+}
+
+#[test]
+fn a_use_built_from_the_cores_mutations_draws_its_target() {
+    // The engine core reports `xlink:href` as a namespaced attribute.
+    let mut page = icon(
+        ".u{fill:#ff0000}",
+        "<defs><path id=p d=\"M0 0H24V24H0Z\"/></defs>",
+    );
+    assert_eq!(pixel(&page, 12, 12)[3], 0);
+    let svg = node(&page, "svg");
+    let use_ = page.create_element("http://www.w3.org/2000/svg", "use");
+    page.set_attribute(use_, "class", "u");
+    let href = QualName::new(
+        Some("xlink".into()),
+        "http://www.w3.org/1999/xlink".into(),
+        "href".into(),
+    );
+    page.set_qualified_attribute(use_, href.clone(), Some("#p"));
+    page.append_child(svg, use_);
+    page.update(0.0);
+    page.paint().unwrap();
+    assert_eq!(pixel(&page, 12, 12), [0, 0, 255, 255]);
+
+    page.set_qualified_attribute(use_, href, None);
+    page.update(0.0);
+    page.paint().unwrap();
+    assert_eq!(pixel(&page, 12, 12)[3], 0);
 }
 
 #[test]
