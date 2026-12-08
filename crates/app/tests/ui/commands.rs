@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AppContext, Entity, TestAppContext};
+use gpui_kit::{
+    AppContext, Entity, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext,
+};
 use ircord_app::Screen;
 use ircord_app::composer::ComposerView;
 use ircord_app::features::commands;
@@ -191,6 +193,65 @@ fn enter_takes_a_nick_typed_out_in_full_instead_of_sending(cx: &mut TestAppConte
     press(&f, cx, "enter");
     assert_eq!(pending(cx), ["@bob hello"]);
     assert_eq!(text(&f, cx), "");
+}
+
+fn pending(f: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    cx.update(|cx| {
+        let session = f.session.read(cx);
+        let w = session.client().unwrap().read();
+        w.pending_in("c-general")
+            .iter()
+            .map(|p| p.text.clone())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn enter_takes_a_channel_typed_out_in_full_instead_of_sending(cx: &mut TestAppContext) {
+    let f = open(cx, snapshot(), |_| {});
+    type_in(&f, cx, "#random");
+    assert!(shows(&f, cx, "suggestion-channel-random"));
+    press(&f, cx, "enter");
+    assert_eq!(text(&f, cx), "#random ");
+    assert!(!shows(&f, cx, "composer-suggestions"));
+    assert!(pending(&f, cx).is_empty(), "nothing is sent yet");
+    type_in(&f, cx, "is quiet");
+    press(&f, cx, "enter");
+    assert_eq!(pending(&f, cx), ["#random is quiet"]);
+    assert_eq!(text(&f, cx), "");
+}
+
+/// Typed quickly, Enter arrives before a frame has drawn the list: the
+/// composer works the suggestions out from the text when the key comes, so
+/// Enter still takes the nick.
+#[gpui_kit::test]
+fn enter_right_after_typing_a_nick_takes_it_before_the_list_is_drawn(cx: &mut TestAppContext) {
+    let f = open(cx, snapshot(), |_| {});
+    cx.update_window(f.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-input", cx);
+        let os = cx.platform_info().os;
+        for c in "@bob".chars() {
+            let mut key = Keystroke::parse_with_os(&c.to_string(), os).unwrap();
+            key.key_char = Some(c.to_string());
+            window.dispatch_keystroke(key, cx);
+        }
+        let enter = Keystroke::parse_with_os("enter", os).unwrap();
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: enter.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(KeyUpEvent { keystroke: enter }.to_platform_input(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(text(&f, cx), "@bob ");
+    assert!(pending(&f, cx).is_empty(), "nothing is sent yet");
 }
 
 #[gpui_kit::test]
