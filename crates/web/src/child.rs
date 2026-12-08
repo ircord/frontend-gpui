@@ -76,6 +76,8 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> i32
     let config = Config {
         jitless: std::env::var_os("IRCORD_WEB_JITLESS").is_some(),
         allow: Box::new(allowed),
+        // Probed here, before `Ready`, not on the page's event loop.
+        video: Some(crate::video::system()),
         ..Config::default()
     };
     let mut page = match Page::new(config) {

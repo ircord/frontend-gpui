@@ -31,8 +31,9 @@ use crate::html::{DocumentParser, Step};
 use crate::js::{self, glue};
 use crate::net::{Net, NetEvent, Referrer, Request, RequestId};
 use crate::protocol::{FromEngine, ToEngine};
-use crate::render::{NoRenderer, Renderer};
-use crate::ump;
+use crate::render::blitz::BlitzRenderer;
+use crate::render::{Picture, Renderer, Resource};
+use crate::{ump, video};
 
 const FRAME: Duration = Duration::from_millis(16);
 
@@ -44,10 +45,16 @@ pub struct Config {
     /// where its redirects end. By default only YouTube's embedded player
     /// ([`crate::child::allowed`]).
     pub allow: Box<dyn Fn(&Url) -> bool>,
+    /// Layout and paint: Blitz ([`BlitzRenderer`]).
     pub renderer: Box<dyn Renderer>,
     /// Whether pages get Media Source Extensions (`crate::media`): by
     /// default not, and players use their plain media URL.
     pub media: crate::media::MediaMode,
+    /// Where `<video>` and `<audio>` play: with a player ([`video::system`]
+    /// in the engine the app starts), on it ([`crate::video`]); without
+    /// (the default), in the media shell of [`crate::media`], which fetches
+    /// and keeps time but decodes nothing.
+    pub video: Option<video::Openers>,
 }
 
 impl Default for Config {
@@ -55,8 +62,9 @@ impl Default for Config {
         Self {
             jitless: false,
             allow: Box::new(crate::child::allowed),
-            renderer: Box::new(NoRenderer),
+            renderer: Box::new(BlitzRenderer::new()),
             media: Default::default(),
+            video: None,
         }
     }
 }
@@ -90,6 +98,11 @@ pub struct Page {
     top: RealmId,
     scanners: HashMap<RequestId, ump::Scanner>,
     last_frame: Instant,
+    /// The page as last painted, which the videos go under.
+    picture: Option<Picture>,
+    composed: Vec<u8>,
+    /// Device pixels per CSS pixel, from the app's viewport.
+    scale: f32,
     closed: bool,
     isolate: v8::OwnedIsolate,
 }
@@ -117,10 +130,12 @@ impl Page {
             diagnostics: RefCell::new(Diagnostics::default()),
             wake: waker.clone(),
             renderer: RefCell::new(config.renderer),
+            videos: RefCell::new(video::Videos::new(config.video)),
             outbox: RefCell::new(Vec::new()),
             loader: RefCell::new(Loader::default()),
             time_origin: Instant::now(),
             visible: true.into(),
+            cursor: Cell::new(crate::protocol::Cursor::Default),
             focused: false.into(),
             current_script: RefCell::new(Vec::new()),
             active_element: Default::default(),
@@ -159,6 +174,9 @@ impl Page {
             top,
             scanners: HashMap::new(),
             last_frame: Instant::now(),
+            picture: None,
+            composed: Vec::new(),
+            scale: 1.0,
             closed: false,
             isolate,
         })
@@ -300,6 +318,8 @@ impl Page {
             host.cancel(id);
         }
         self.scanners.clear();
+        host.videos.borrow_mut().clear();
+        self.picture = None;
         host.timers.borrow_mut().timers.clear();
         host.frame_callbacks.borrow_mut().clear();
         host.tasks.borrow_mut().clear();
@@ -391,6 +411,9 @@ impl Page {
         if self.wants_frame() {
             until = until.min(self.last_frame + FRAME);
         }
+        if let Some(t) = self.host.videos.borrow().next_tick() {
+            until = until.min(t);
+        }
         let timeout = until.saturating_duration_since(Instant::now());
         match self.wake.recv_timeout(timeout) {
             Ok(w) => self.handle(w),
@@ -413,6 +436,7 @@ impl Page {
             self.run_task(task);
             return true;
         }
+        video::tick(&self.host, Instant::now());
         let due = self.host.timers.borrow().due(Instant::now());
         if let Some(id) = due {
             self.run_timer(id);
@@ -430,6 +454,8 @@ impl Page {
             || self.host.dom.borrow().has_mutations()
             || crate::bindings::resize_observer::pending(&self.host)
             || crate::bindings::intersection_observer::pending(&self.host)
+            || self.host.renderer.borrow().needs_frame()
+            || self.host.videos.borrow().has_new_picture()
     }
 
     fn handle(&mut self, w: Wake) {
@@ -517,6 +543,8 @@ impl Page {
                 height,
                 scale,
             } => {
+                self.scale = scale;
+                self.host.videos.borrow_mut().set_scale(scale);
                 let viewport = crate::render::Viewport {
                     width,
                     height,
@@ -650,21 +678,23 @@ impl Page {
         }
         let doc = self.document();
         let mutations = self.host.dom.borrow_mut().take_mutations();
-        // Lay out and paint the tree as it is now: the picture is of the
-        // tree `update` saw.
-        let picture = {
+        let (painted, layers, resources) = {
             let dom = self.host.dom.borrow();
             let mut renderer = self.host.renderer.borrow_mut();
             renderer.update(&dom, doc, &mutations);
-            renderer.paint(&dom)
+            // The style under a still pointer may have changed (`:hover`
+            // applied, script): the cursor follows.
+            let at = self.host.pointer.borrow().last;
+            if let Some((x, y)) = at {
+                crate::input::show_cursor(&self.host, renderer.cursor_at(x, y));
+            }
+            let resources = renderer.take_resource_requests();
+            (renderer.paint(&dom), renderer.media_layers(), resources)
         };
-        if let Some(p) = picture {
-            self.host.send(FromEngine::Picture {
-                width: p.width,
-                height: p.height,
-                bgra: p.bgra,
-            });
+        for r in resources {
+            self.fetch_resource(r);
         }
+        self.present(painted, layers);
         // Then the observers, which read the layout just made; what their
         // callbacks change is drawn at the next frame.
         let top = self.top;
@@ -673,6 +703,131 @@ impl Page {
             crate::bindings::intersection_observer::update(scope);
             scope.perform_microtask_checkpoint();
         });
+    }
+
+    /// Send the app the page's picture, with each video's newest picture
+    /// under it: when the page was painted again, or a shown video has a
+    /// new picture.
+    fn present(&mut self, painted: Option<Picture>, layers: Vec<crate::render::MediaLayer>) {
+        // Taken whether or not a video is shown, so a hidden one does not
+        // keep asking for frames.
+        let new_picture = self.host.videos.borrow_mut().take_new_picture();
+        let changed = painted.is_some() || (new_picture && !layers.is_empty());
+        if let Some(p) = painted {
+            self.picture = Some(p);
+        }
+        if !changed {
+            return;
+        }
+        let Some(page) = &self.picture else {
+            return;
+        };
+        if layers.is_empty() {
+            self.host.send(FromEngine::Picture {
+                width: page.width,
+                height: page.height,
+                bgra: page.bgra.clone(),
+            });
+            return;
+        }
+        // The videos under the page, through the cut-outs it left.
+        let scale = f64::from(self.scale);
+        let css = |r: crate::render::Rect| {
+            ircord_web_media::Rect::from_css(
+                f64::from(r.x),
+                f64::from(r.y),
+                f64::from(r.width),
+                f64::from(r.height),
+                scale,
+            )
+        };
+        let mut videos = self.host.videos.borrow_mut();
+        for l in &layers {
+            let r = css(l.rect);
+            videos.set_picture_box(l.node, r.width, r.height);
+        }
+        let stack: Vec<ircord_web_media::Layer> = layers
+            .iter()
+            .map(|l| ircord_web_media::Layer {
+                frame: videos.picture(l.node),
+                rect: css(l.rect),
+                visible: css(l.visible),
+                background: l.background,
+                fit: l.fit,
+            })
+            .collect();
+        ircord_web_media::compose(
+            &page.bgra,
+            page.width,
+            page.height,
+            &stack,
+            &mut self.composed,
+        );
+        drop(stack);
+        drop(videos);
+        self.host.send(FromEngine::Picture {
+            width: page.width,
+            height: page.height,
+            bgra: std::mem::take(&mut self.composed),
+        });
+    }
+
+    /// Fetch a stylesheet, font or picture the renderer asked for, as the
+    /// document would: its own cookies, honest User-Agent, the document as
+    /// referrer.
+    fn fetch_resource(&mut self, r: crate::render::ResourceRequest) {
+        let host = self.host.clone();
+        let realm = self.top;
+        let referrer = {
+            let dom = host.dom.borrow();
+            dom.document_data(self.document())
+                .and_then(|d| d.url.clone())
+                .map_or(Referrer::None, Referrer::Document)
+        };
+        let mut request = Request::get(r.url, referrer);
+        request.headers.push(("Accept".into(), "*/*".into()));
+        let id = r.id;
+        let mut answer: Option<Resource> = None;
+        let mut status = 0u16;
+        let me = host.clone();
+        host.fetch(
+            realm,
+            request,
+            Box::new(move |_scope, event| {
+                let result = match event {
+                    NetEvent::Head {
+                        status: s,
+                        url,
+                        headers,
+                        ..
+                    } => {
+                        status = s;
+                        let content_type = headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, v)| v.clone());
+                        answer = Some(Resource {
+                            url,
+                            content_type,
+                            body: Vec::new(),
+                        });
+                        return;
+                    }
+                    NetEvent::Data { bytes, .. } => {
+                        if let Some(a) = &mut answer {
+                            a.body.extend_from_slice(&bytes);
+                        }
+                        return;
+                    }
+                    NetEvent::Done { .. } if (200..300).contains(&status) => {
+                        answer.take().ok_or_else(|| "no answer".to_string())
+                    }
+                    NetEvent::Done { .. } => Err(format!("answered {status}")),
+                    NetEvent::Failed { error, .. } => Err(error),
+                };
+                me.renderer.borrow_mut().finish_resource(id, result);
+            }),
+        );
     }
 }
 
@@ -687,6 +842,7 @@ impl Drop for Page {
         self.host.frame_callbacks.borrow_mut().clear();
         self.host.tasks.borrow_mut().clear();
         self.host.requests.borrow_mut().clear();
+        self.host.videos.borrow_mut().clear();
         self.host.objects.borrow_mut().clear();
         *self.host.security_token.borrow_mut() = None;
         let state = std::mem::take(&mut *self.host.state.borrow_mut());

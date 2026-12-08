@@ -10,7 +10,10 @@
 //! events, and pressing a button moves the focus. A release clicks only
 //! where a press of that button went down: at the nearest element both
 //! share. A click on a link the person made (never one from script) asks
-//! the app to open the link in the system browser.
+//! the app to open the link in the system browser. The renderer also
+//! hears where the pointer is, for `:hover`, and says which cursor the
+//! page's style asks for there. A page that is not shown pauses its
+//! videos, as the app asks (`Shown(false)`).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -21,7 +24,9 @@ use crate::dom::{NodeData, NodeId};
 use crate::events::{self, EventData, Target, UiFields};
 use crate::host::{Host, RealmId};
 use crate::js::glue::Scope;
-use crate::protocol::{ALT, CONTROL, FromEngine, META, PointerKind, SHIFT, ToEngine};
+use crate::protocol::{
+    ALT, CONTROL, Cursor, FromEngine, META, Pointer, PointerKind, SHIFT, ToEngine,
+};
 
 /// The mouse's pointer id.
 pub(crate) const MOUSE: i32 = 1;
@@ -378,6 +383,7 @@ fn key_activates(host: &Host, target: NodeId, key: &str, down: bool) -> bool {
 fn dispatch(scope: &mut Scope<'_, '_>, host: &Rc<Host>, realm: RealmId, msg: ToEngine) {
     match msg {
         ToEngine::Pointer(p) => {
+            pointer_moved(host, &p);
             let movement = host
                 .pointer
                 .borrow()
@@ -561,11 +567,34 @@ fn dispatch(scope: &mut Scope<'_, '_>, host: &Rc<Host>, realm: RealmId, msg: ToE
             events::fire(scope, Target::Window(realm), ty, false, false);
         }
         ToEngine::Shown(v) => {
+            if !v {
+                crate::video::pause_all(host);
+            }
             if host.visible.replace(v) != v {
                 let doc = host.document_of(realm);
                 events::fire(scope, Target::Node(doc), "visibilitychange", true, false);
             }
         }
         ToEngine::Text(_) | ToEngine::Load(_) | ToEngine::Viewport { .. } | ToEngine::Quit => {}
+    }
+}
+
+/// Tell the renderer where the pointer is, and the app which cursor to
+/// show when it changes. A `:hover` style the move brings in applies at the
+/// next frame, which looks at the cursor again (`Page::frame`).
+fn pointer_moved(host: &Host, p: &Pointer) {
+    let at = (p.kind != PointerKind::Leave).then_some((p.x, p.y));
+    let cursor = {
+        let mut renderer = host.renderer.borrow_mut();
+        renderer.set_pointer(at);
+        at.map_or(Cursor::Default, |(x, y)| renderer.cursor_at(x, y))
+    };
+    show_cursor(host, cursor);
+}
+
+/// Tell the app the cursor to show, if it changed.
+pub fn show_cursor(host: &Host, cursor: Cursor) {
+    if host.cursor.replace(cursor) != cursor {
+        host.send(FromEngine::Cursor(cursor));
     }
 }

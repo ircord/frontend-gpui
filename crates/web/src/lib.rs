@@ -5,6 +5,13 @@
 //! home is `ircord_platform::web_engine` so the app reads the same bytes
 //! without V8; the app shows the page in `features::link_cards`.
 //!
+//! The page is laid out and painted by Blitz (`ircord-web-render`, through
+//! [`render::blitz`]). In the engine the app starts (`Config::video`), a
+//! page's `<video>` and `<audio>` play through the system's player
+//! (`ircord-web-media`, through [`video`]), with a `<video>`'s picture under
+//! the page's; otherwise they run in the media shell of [`media`], which
+//! decodes nothing.
+//!
 //! It shows YouTube's embed page and nothing else, also where a redirect
 //! would lead (`Config::allow`), names itself honestly
 //! ([`net::user_agent`]) and says it is embedded in IRCord
@@ -33,6 +40,7 @@ pub mod page;
 pub mod render;
 pub mod selector;
 pub mod ump;
+pub mod video;
 
 pub use ircord_platform::web_engine::protocol;
 pub use page::{Config, Page};

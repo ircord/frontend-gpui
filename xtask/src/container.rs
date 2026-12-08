@@ -215,30 +215,37 @@ pub fn build_windows(root: &Path) -> Result<()> {
 }
 
 pub fn build_linux(root: &Path) -> Result<()> {
-    run_with(
-        root,
-        &host_updates(),
-        &[
-            "cargo",
-            "build",
-            "--release",
-            "--package",
-            "ircord-app",
-            "--bin",
-            "ircord",
-            "--package",
-            "ircord-video-gst",
-            "--bin",
-            "ircord-video",
-        ],
-    )?;
+    build_linux_with(root, &[])?;
+    package_linux(root)
+}
+
+/// [`build_linux`] with Cargo features of the app turned on, such as
+/// `ircord-app/web-engine`.
+pub fn build_linux_with(root: &Path, features: &[&str]) -> Result<()> {
+    let joined = features.join(",");
+    let mut cmd = vec![
+        "cargo",
+        "build",
+        "--release",
+        "--package",
+        "ircord-app",
+        "--bin",
+        "ircord",
+        "--package",
+        "ircord-video-gst",
+        "--bin",
+        "ircord-video",
+    ];
+    if !features.is_empty() {
+        cmd.extend(["--features", &joined]);
+    }
+    run_with(root, &host_updates(), &cmd)?;
     copy_to_dist(root, &root.join("target/release/ircord"), "ircord")?;
     copy_to_dist(
         root,
         &root.join("target/release/ircord-video"),
         "ircord-video",
-    )?;
-    package_linux(root)
+    )
 }
 
 /// `dist/ircord-linux-x86_64.tar.gz`: the binary, the `ircord-video` helper,

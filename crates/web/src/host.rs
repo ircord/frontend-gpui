@@ -208,11 +208,15 @@ pub struct Host {
     pub diagnostics: RefCell<Diagnostics>,
     pub wake: Sender<Wake>,
     pub renderer: RefCell<Box<dyn Renderer>>,
+    /// The `<video>` elements playing through the system's player.
+    pub videos: RefCell<crate::video::Videos>,
     /// Messages for the app, written out by the child loop.
     pub outbox: RefCell<Vec<FromEngine>>,
     pub loader: RefCell<crate::page::Loader>,
     pub time_origin: Instant,
     pub visible: Cell<bool>,
+    /// The cursor the app was last told to show.
+    pub cursor: Cell<crate::protocol::Cursor>,
     pub focused: Cell<bool>,
     /// The scripts running, innermost last (`document.currentScript`).
     pub current_script: RefCell<Vec<NodeId>>,

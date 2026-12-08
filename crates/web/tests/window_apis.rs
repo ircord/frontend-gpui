@@ -702,6 +702,7 @@ fn intersection_and_resize_observers() {
         &mut p,
         "window.log = [];
          const a = document.getElementById('a');
+         a.setAttribute('style', 'height: 20px');
          const io = new IntersectionObserver((entries, o) => {
            for (const e of entries) {
              log.push(['io', e.target.id, e.isIntersecting, e.intersectionRatio, e.rootBounds.width, e.boundingClientRect.width,
@@ -720,7 +721,8 @@ fn intersection_and_resize_observers() {
     settle(&mut p);
     assert_eq!(
         js(&mut p, "log.sort().join('|')"),
-        "io a true 1 660 0 true true|ro a 0 0 0"
+        // Blitz's layout: the body's 8px margins in a 640px viewport.
+        "io a true 1 660 624 true true|ro a 624 624 20"
     );
     assert_eq!(
         js(
@@ -733,10 +735,14 @@ fn intersection_and_resize_observers() {
     js(&mut p, "log = []");
     settle(&mut p);
     assert_eq!(js(&mut p, "log.length"), "0");
-    // Taken out of the document, it no longer intersects.
+    // Taken out of the document, it no longer intersects, and its box is
+    // gone: resize observations come first in a frame, as in browsers.
     js(&mut p, "document.getElementById('a').remove()");
     settle(&mut p);
-    assert_eq!(js(&mut p, "log.join('|')"), "io a false 0 660 0 true true");
+    assert_eq!(
+        js(&mut p, "log.join('|')"),
+        "ro a 0 0 0|io a false 0 660 0 true true"
+    );
     assert_eq!(
         throws(&mut p, "new IntersectionObserver(() => {}, {threshold: 2})"),
         "RangeError"

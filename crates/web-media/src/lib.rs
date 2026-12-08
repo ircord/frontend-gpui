@@ -22,11 +22,12 @@
 //!   and `video_height` are what its `Page::set_media_size` sizes it by.
 //!
 //! Nothing here knows GPUI, a JavaScript engine or the page's layout. The
-//! engine (`ircord-web`) does not use it yet: its `HTMLMediaElement`
-//! binding would own one [`MediaElement`] per `<video>` and implement
-//! [`Requests`] from its network (`net::user_agent`, `net::referrer_for`
-//! the document's URL, and the jar's cookies for the address, `HttpOnly`
-//! ones included), and the frame it sends the app would be [`compose`]'s.
+//! engine (`ircord-web`) uses it in its `video` module, which its
+//! `HTMLMediaElement` binding calls when the page has a player (the engine
+//! the app starts): one [`MediaElement`] per element the page sets up,
+//! [`Requests`] from its network (its User-Agent, the document as referrer,
+//! the jar's cookies for the address, `HttpOnly` ones included), ticked by
+//! its event loop, and the picture it sends the app is [`compose`]'s.
 mod can_play;
 pub mod compose;
 mod element;

@@ -256,6 +256,21 @@ impl Net {
             .join("; ")
     }
 
+    /// The `Cookie` header a request to `url` carries: every cookie the jar
+    /// holds for it, `HttpOnly` ones included (a `Secure` one only over
+    /// HTTPS). For requests the network does not make itself, such as the
+    /// system player's for a `<video>`.
+    pub fn request_cookie(&self, url: &Url) -> Option<String> {
+        let store = self.cookies.lock().unwrap();
+        let header = store
+            .matches(url)
+            .into_iter()
+            .map(|c| format!("{}={}", c.name(), c.value()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        (!header.is_empty()).then_some(header)
+    }
+
     /// `document.cookie = value`: scripts may not set `HttpOnly` cookies.
     pub fn set_document_cookie(&self, url: &Url, value: &str) {
         let Ok(cookie) = cookie_store::Cookie::parse(value.to_string(), url) else {

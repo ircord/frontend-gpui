@@ -40,6 +40,13 @@
 //! feed after the tag is taken off again.
 //! `CAPTURE_ONLY=bots` adds a bot to the account over HTTP and captures Settings → Bots
 //! (the backend needs a home network, so it runs as for `e2ee`).
+//! `CAPTURE_ONLY=web-player` builds the app with its own web engine
+//! (`--features ircord-app/web-engine`, into `dist/` but not packaged) and
+//! captures a YouTube link's inline player: Settings → Experimental, the
+//! link's card, then what the engine draws in the card's place a few
+//! seconds and half a minute after its play mark is pressed (the YouTube
+//! page comes from the internet). It fails unless the engine is running
+//! after the press; whether the system's video helper runs is logged.
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
 //! high score table and its credits (point `IRCORD_BACKEND` at a backend with the table).
 //! `CAPTURE_ONLY=appimage` runs `dist/IRCord-GPUI-Linux-x64.AppImage` (from
@@ -560,6 +567,70 @@ print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "captur
   exit 0
 fi
 
+# `CAPTURE_ONLY=web-player`: a YouTube link played inside the message by
+# the app's own web engine (experimental). Settings → Experimental shows
+# "Play YouTube here", off; it is turned on in the state file while the app
+# is closed, and the app signs in again from the keyring. A YouTube link is
+# sent to #capture over HTTP; its card's play mark (`PLAYER_X`, `PLAYER_Y`)
+# starts the engine, whose page is drawn in the card's place. The scene
+# fails unless an `ircord --web-engine` process runs after the press: a
+# missed play mark, or a fallback to the card, is not a capture of the
+# engine. The app's stderr is kept (`web-player-stderr.log`).
+if [ "${CAPTURE_ONLY:-}" = web-player ]; then
+  xdotool windowfocus --sync "$WIN"
+  xdotool key ctrl+comma
+  sleep 1
+  xdotool key Tab
+  xdotool type --delay 30 "youtube"
+  xdotool key Return
+  sleep 3
+  shot web-player-1-setting
+  stop_app web-player-setting
+  python3 - "$XDG_CONFIG_HOME/com.ircord.gpui/state.json" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+state = json.load(open(path)) if os.path.exists(path) else {}
+state.setdefault("features", {})["inlinePlayer"] = {"on": True}
+json.dump(state, open(path, "w"), indent=2)
+PY
+  start_app
+  sleep 5
+  set -- $(curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/bootstrap" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+c = [c for c in s["conversations"] if c["name"].lstrip("#").lower() == "capture"][0]
+print(c["id"])')
+  curl -fsS -o /dev/null -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+    -d '{"clientId":"capture-web-player","text":"https://www.youtube.com/watch?v=M7lc1UVf-VE"}' \
+    "$SERVER/api/v1/conversations/$1/messages"
+  sleep 10
+  shot web-player-2-card
+  # The card's play mark: the middle of the newest message's box.
+  xdotool mousemove --window "$WIN" ${PLAYER_X:-520} ${PLAYER_Y:-555} click 1
+  sleep 6
+  shot web-player-3-started
+  if ! pgrep -f -- '--web-engine' >/dev/null; then
+    cp "$OUT/stderr.log" "$OUT/web-player-stderr.log" 2>/dev/null || true
+    echo "web-player: no engine runs after the play mark was pressed" >&2
+    exit 1
+  fi
+  sleep 25
+  shot web-player-4-later
+  if pgrep -f -- '--web-engine' >/dev/null; then
+    echo "web-player: the engine still runs" >&2
+  else
+    echo "web-player: the engine stopped (the card came back)" >&2
+  fi
+  if pgrep -x ircord-video >/dev/null; then
+    echo "web-player: the system's video helper runs" >&2
+  else
+    echo "web-player: no video helper runs" >&2
+  fi
+  cp "$OUT/stderr.log" "$OUT/web-player-stderr.log" 2>/dev/null || true
+  stop_app web-player
+  exit 0
+fi
+
 # `CAPTURE_ONLY=ircoid`: the game behind About's logo. Settings → About,
 # five presses on the logo, the ready screen, a game moving (four frames
 # while Right is held), paused, and About again after Escape.
@@ -982,7 +1053,13 @@ stop_app theme-editor
 "##;
 
 pub fn run(root: &Path) -> Result<()> {
-    crate::container::build_linux(root)?;
+    let only = std::env::var("CAPTURE_ONLY").unwrap_or_default();
+    // The app's own web engine is built only where it is asked for.
+    if only == "web-player" {
+        crate::container::build_linux_with(root, &["ircord-app/web-engine"])?;
+    } else {
+        crate::container::build_linux(root)?;
+    }
     // The session bus refuses to start for a user ID with no name, and the
     // container runs as the host's user, which the image does not know.
     let passwd = root.join("target/capture-passwd");
@@ -994,7 +1071,7 @@ pub fn run(root: &Path) -> Result<()> {
     let e2ee = std::env::var("CAPTURE_ONLY")
         .is_ok_and(|o| o == "e2ee" || o == "e2ee-group" || o == "admin-locked" || o == "bots");
     // The gallery needs pictures in its link previews.
-    let media = std::env::var("CAPTURE_ONLY").is_ok_and(|o| o == "gallery");
+    let media = only == "gallery" || only == "web-player";
     let backend = Backend::start_with_media(root, e2ee, media)?;
     let mut extra = backend.network_args();
     extra.extend([
