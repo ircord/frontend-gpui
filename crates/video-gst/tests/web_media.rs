@@ -181,8 +181,13 @@ fn setup(seconds: u32) -> Option<Vec<u8>> {
     // to the same value by each.
     HELPER.call_once(|| unsafe { std::env::set_var("IRCORD_VIDEO_HELPER", helper) });
     gst::init().unwrap();
-    let dir =
-        std::env::temp_dir().join(format!("ircord-web-media-{}-{seconds}", std::process::id()));
+    // One folder a call: tests run at once and each removes its own.
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "ircord-web-media-{}-{seconds}-{call}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("v.mov");
     make_video(&file, seconds);
@@ -407,4 +412,45 @@ fn the_helper_finishes_each_seek_by_its_own_end() {
     );
     let at = video.position().as_secs_f64();
     assert!((at - 3.0).abs() < 0.3, "at {at}");
+}
+
+#[test]
+fn a_seek_while_paused_shows_the_picture_there() {
+    let Some(body) = setup(8) else { return };
+    let (port, _) = serve(body, None);
+    let mut element = MediaElement::new(Box::new(System), Box::new(Page), (640, 360));
+    element.set_src(Some(&format!(
+        "http://127.0.0.1:{port}/videoplayback?itag=18"
+    )));
+    element.play(1);
+    let mut log = Vec::new();
+    assert!(
+        run(&mut element, &mut log, Duration::from_secs(20), |e, _| {
+            e.current_time() > 0.5
+        }),
+        "did not play: {log:?}"
+    );
+
+    // Paused, and quiet: no picture comes after the last.
+    element.pause();
+    run(&mut element, &mut log, Duration::from_secs(1), |_, _| false);
+    let last = element.picture(0).expect("a picture").serial;
+    run(
+        &mut element,
+        &mut log,
+        Duration::from_millis(500),
+        |_, _| false,
+    );
+    assert!(element.picture(last).is_none(), "a picture while paused");
+
+    // A seek brings the picture there, still paused.
+    log.clear();
+    element.set_current_time(5.0);
+    assert!(
+        run(&mut element, &mut log, Duration::from_secs(10), |e, log| {
+            fired(log, Event::Seeked) && e.picture(last).is_some()
+        }),
+        "no picture after the seek: {log:?}"
+    );
+    assert!(element.paused());
 }

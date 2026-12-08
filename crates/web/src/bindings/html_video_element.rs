@@ -1,5 +1,6 @@
-//! `HTMLVideoElement`: its size attributes and the picture size the media
-//! header gave (`crate::media`).
+//! `HTMLVideoElement`: its size attributes and the picture size: the
+//! system player's (`crate::video`) where the page has one, otherwise what
+//! the media header gave (`crate::media`).
 
 use super::Impl;
 use super::generated::*;
@@ -44,12 +45,20 @@ impl HTMLVideoElementImpl for Impl {
     }
 
     fn get_video_width(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<u32> {
+        if glue::host(scope).videos.borrow().plays() {
+            let host = glue::host(scope);
+            return Ok(crate::video::read(&host, this, |e| e.video_width()).unwrap_or(0));
+        }
         Ok(media::with(scope, this, |e| {
             if e.ready > 0 { e.size.0 } else { 0 }
         }))
     }
 
     fn get_video_height(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<u32> {
+        if glue::host(scope).videos.borrow().plays() {
+            let host = glue::host(scope);
+            return Ok(crate::video::read(&host, this, |e| e.video_height()).unwrap_or(0));
+        }
         Ok(media::with(scope, this, |e| {
             if e.ready > 0 { e.size.1 } else { 0 }
         }))

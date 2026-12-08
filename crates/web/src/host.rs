@@ -84,6 +84,8 @@ pub type NetHandler = Box<dyn for<'s, 'i> FnMut(&mut v8::PinScope<'s, 'i>, NetEv
 pub struct Task {
     pub realm: RealmId,
     pub run: TaskFn,
+    /// When it was queued: due timers take turns with tasks by this.
+    pub queued: Instant,
 }
 
 pub enum TimerCallback {
@@ -208,11 +210,15 @@ pub struct Host {
     pub diagnostics: RefCell<Diagnostics>,
     pub wake: Sender<Wake>,
     pub renderer: RefCell<Box<dyn Renderer>>,
+    /// The `<video>` elements playing through the system's player.
+    pub videos: RefCell<crate::video::Videos>,
     /// Messages for the app, written out by the child loop.
     pub outbox: RefCell<Vec<FromEngine>>,
     pub loader: RefCell<crate::page::Loader>,
     pub time_origin: Instant,
     pub visible: Cell<bool>,
+    /// The cursor the app was last told to show.
+    pub cursor: Cell<crate::protocol::Cursor>,
     pub focused: Cell<bool>,
     /// The scripts running, innermost last (`document.currentScript`).
     pub current_script: RefCell<Vec<NodeId>>,
@@ -274,7 +280,11 @@ impl Host {
     }
 
     pub fn queue_task(&self, realm: RealmId, run: TaskFn) {
-        self.tasks.borrow_mut().push_back(Task { realm, run });
+        self.tasks.borrow_mut().push_back(Task {
+            realm,
+            run,
+            queued: Instant::now(),
+        });
     }
 
     /// The `[SameObject]` value of `node` for interface `iface`, made by

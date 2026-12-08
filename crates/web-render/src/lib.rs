@@ -9,11 +9,14 @@
 //! drives it:
 //!
 //! - **The DOM.** The engine core (`ircord-web`) keeps its own document and
-//!   reports every change in its mutation log; whatever implements the
-//!   core's `render::Renderer` with a [`Page`] replays those changes through
-//!   the node methods ([`Page::create_element`], [`Page::insert_before`],
-//!   [`Page::remove`], [`Page::set_qualified_attribute`], [`Page::set_text`])
-//!   and keeps a map between the core's node IDs and [`NodeId`]s.
+//!   reports every change in its mutation log; its
+//!   `render::blitz::BlitzRenderer` implements the core's `render::Renderer`
+//!   with a [`Page`] and replays those changes through the node methods
+//!   ([`Page::create_element`], [`Page::create_text`],
+//!   [`Page::create_comment`], [`Page::append_child`],
+//!   [`Page::insert_before`], [`Page::remove`], [`Page::drop_node`],
+//!   [`Page::set_qualified_attribute`], [`Page::set_text`]) and keeps a map
+//!   between the core's node IDs and [`NodeId`]s.
 //!   `Renderer::border_box` is [`Page::bounding_client_rect`] and
 //!   `Renderer::hit_test` is [`Page::element_from_point`].
 //! - **Resources.** Stylesheets, fonts and pictures the page refers to come out

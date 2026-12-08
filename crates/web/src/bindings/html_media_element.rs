@@ -1,5 +1,7 @@
-//! `HTMLMediaElement`: the shell in `crate::media`, which fetches and keeps
-//! time but decodes nothing.
+//! `HTMLMediaElement`: on the system's player (`crate::video`) where the
+//! page has one (`Config::video`, set in the engine the app starts), and
+//! otherwise the shell in `crate::media`, which fetches and keeps time but
+//! decodes nothing.
 
 use super::Impl;
 use super::generated::*;
@@ -10,6 +12,8 @@ use crate::dom::NodeId;
 use crate::events::{self, Target};
 use crate::js::glue::{self, Error, PlatformRef, Result, Scope, Value};
 use crate::media;
+use crate::video;
+use ircord_web_media::{MediaElement, Rejection};
 
 fn flag(scope: &mut Scope<'_, '_>, node: NodeId, name: &str) -> bool {
     glue::host(scope).dom.borrow().has_attribute(node, name)
@@ -25,6 +29,13 @@ fn set_flag(scope: &mut Scope<'_, '_>, node: NodeId, name: &str, on: bool) {
     }
 }
 
+/// A player that exists follows `loop` and `autoplay` as they change.
+fn follow_attributes(scope: &mut Scope<'_, '_>, node: NodeId) {
+    if on_system(scope) && read(scope, node, |_| ()).is_some() {
+        sys(scope, node, |_| ());
+    }
+}
+
 fn finite(name: &str, v: f64) -> Result<f64> {
     if v.is_finite() {
         Ok(v)
@@ -33,6 +44,62 @@ fn finite(name: &str, v: f64) -> Result<f64> {
             "Failed to set the '{name}' property on 'HTMLMediaElement': The provided double value is non-finite."
         )))
     }
+}
+
+/// Whether the page plays its media on the system's player.
+fn on_system(scope: &mut Scope<'_, '_>) -> bool {
+    glue::host(scope).videos.borrow().plays()
+}
+
+/// The element's player state, if it has a player yet.
+fn read<R>(scope: &mut Scope<'_, '_>, node: NodeId, f: impl FnOnce(&MediaElement) -> R) -> Option<R> {
+    video::read(&glue::host(scope), node, f)
+}
+
+/// Run `f` on the element's player, made on first use, after bringing it
+/// up to date with the content attributes it follows: `loop`, `autoplay`,
+/// and `src` (a changed `src` runs the load algorithm, as setting the
+/// attribute does; `f` is told whether it did). `None` without a player:
+/// the app has been asked for the card.
+fn sys_loaded<R>(
+    scope: &mut Scope<'_, '_>,
+    node: NodeId,
+    f: impl FnOnce(&mut MediaElement, bool) -> R,
+) -> Option<R> {
+    let host = glue::host(scope);
+    let (looping, autoplay) = {
+        let dom = host.dom.borrow();
+        (dom.has_attribute(node, "loop"), dom.has_attribute(node, "autoplay"))
+    };
+    let src = media::src_url(&host, node);
+    video::with(&host, node, |e| {
+        e.set_loop(looping);
+        e.set_autoplay(autoplay);
+        let loaded = match src.as_deref() {
+            Some(u) if e.src() != Some(u) => {
+                e.set_src(Some(u));
+                true
+            }
+            None if e.src().is_some() => {
+                e.set_src(None);
+                false
+            }
+            _ => false,
+        };
+        f(e, loaded)
+    })
+}
+
+fn sys<R>(scope: &mut Scope<'_, '_>, node: NodeId, f: impl FnOnce(&mut MediaElement) -> R) -> Option<R> {
+    sys_loaded(scope, node, |e, _| f(e))
+}
+
+/// A setter the player refused.
+fn refused(r: Rejection, what: &str) -> Error {
+    Error::Dom(
+        r.name(),
+        format!("Failed to set the '{what}' property on 'HTMLMediaElement'."),
+    )
 }
 
 impl HTMLMediaElementImpl for Impl {
@@ -60,7 +127,15 @@ impl HTMLMediaElementImpl for Impl {
     );
 
     fn get_error(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<Option<PlatformRef>> {
-        let Some((code, message)) = media::with(scope, this, |e| e.error.clone()) else {
+        let error = if on_system(scope) {
+            read(scope, this, |e| {
+                e.error().map(|m| (m.code as u16, m.message.clone()))
+            })
+            .flatten()
+        } else {
+            media::with(scope, this, |e| e.error.clone())
+        };
+        let Some((code, message)) = error else {
             return Ok(None);
         };
         let host = glue::host(scope);
@@ -81,7 +156,11 @@ impl HTMLMediaElementImpl for Impl {
             .dom
             .borrow_mut()
             .set_attribute(this, "src", &value);
-        media::load(scope, this);
+        if on_system(scope) {
+            sys(scope, this, |_| ());
+        } else {
+            media::load(scope, this);
+        }
         Ok(())
     }
 
@@ -94,12 +173,25 @@ impl HTMLMediaElementImpl for Impl {
 
     fn set_src_object<'s>(scope: &mut Scope<'s, '_>, this: NodeId, value: Value<'s>) -> Result<()> {
         let g = (!value.is_null_or_undefined()).then(|| v8::Global::new(scope, value));
+        let given = g.is_some();
         media::with(scope, this, |e| e.src_object = g);
+        if on_system(scope) {
+            if given {
+                video::give_up(
+                    &glue::host(scope),
+                    "a media object (srcObject) does not play on the system's player".into(),
+                );
+            }
+            return Ok(());
+        }
         media::load(scope, this);
         Ok(())
     }
 
     fn get_current_src(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<String> {
+        if on_system(scope) {
+            return Ok(read(scope, this, |e| e.current_src().to_string()).unwrap_or_default());
+        }
         Ok(media::with(scope, this, |e| e.current_src.clone()))
     }
 
@@ -130,6 +222,9 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_network_state(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<u32> {
+        if on_system(scope) {
+            return Ok(read(scope, this, |e| e.network_state() as u32).unwrap_or(0));
+        }
         Ok(media::with(scope, this, |e| e.network as u32))
     }
 
@@ -156,11 +251,23 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_buffered(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<PlatformRef> {
-        let r = media::buffered(scope, this);
+        let r = if on_system(scope) {
+            read(scope, this, MediaElement::buffered).unwrap_or_default()
+        } else {
+            media::buffered(scope, this)
+        };
         Ok(new_ranges(scope, r))
     }
 
     fn load(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<()> {
+        if on_system(scope) {
+            sys_loaded(scope, this, |e, loaded| {
+                if !loaded {
+                    e.load()
+                }
+            });
+            return Ok(());
+        }
         media::load(scope, this);
         Ok(())
     }
@@ -170,36 +277,64 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_ready_state(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<u32> {
+        if on_system(scope) {
+            return Ok(read(scope, this, |e| e.ready_state() as u32).unwrap_or(0));
+        }
         Ok(media::with(scope, this, |e| e.ready as u32))
     }
 
     fn get_seeking(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<bool> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::seeking).unwrap_or(false));
+        }
         Ok(media::with(scope, this, |e| e.seeking))
     }
 
     fn get_current_time(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<f64> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::current_time).unwrap_or(0.0));
+        }
         Ok(media::with(scope, this, |e| e.time))
     }
 
     fn set_current_time(scope: &mut Scope<'_, '_>, this: NodeId, value: f64) -> Result<()> {
-        media::seek(scope, this, finite("currentTime", value)?);
+        let t = finite("currentTime", value)?;
+        if on_system(scope) {
+            sys(scope, this, |e| e.set_current_time(t));
+            return Ok(());
+        }
+        media::seek(scope, this, t);
         Ok(())
     }
 
     fn fast_seek(scope: &mut Scope<'_, '_>, this: NodeId, time: f64) -> Result<()> {
-        media::seek(scope, this, finite("currentTime", time)?);
+        let t = finite("currentTime", time)?;
+        if on_system(scope) {
+            sys(scope, this, |e| e.set_current_time(t));
+            return Ok(());
+        }
+        media::seek(scope, this, t);
         Ok(())
     }
 
     fn get_duration(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<f64> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::duration).unwrap_or(f64::NAN));
+        }
         Ok(media::with(scope, this, |e| e.duration))
     }
 
     fn get_paused(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<bool> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::paused).unwrap_or(true));
+        }
         Ok(media::with(scope, this, |e| e.paused))
     }
 
     fn get_default_playback_rate(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<f64> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::default_playback_rate).unwrap_or(1.0));
+        }
         Ok(media::with(scope, this, |e| e.default_rate))
     }
 
@@ -209,6 +344,12 @@ impl HTMLMediaElementImpl for Impl {
         value: f64,
     ) -> Result<()> {
         let v = finite("defaultPlaybackRate", value)?;
+        if on_system(scope) {
+            return match sys(scope, this, |e| e.set_default_playback_rate(v)) {
+                Some(Err(r)) => Err(refused(r, "defaultPlaybackRate")),
+                _ => Ok(()),
+            };
+        }
         let changed = media::with(scope, this, |e| {
             std::mem::replace(&mut e.default_rate, v) != v
         });
@@ -225,6 +366,9 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_playback_rate(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<f64> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::playback_rate).unwrap_or(1.0));
+        }
         Ok(media::with(scope, this, |e| e.rate))
     }
 
@@ -237,6 +381,14 @@ impl HTMLMediaElementImpl for Impl {
                     "Failed to set the 'playbackRate' property on 'HTMLMediaElement': The provided playback rate ({v}) is not in the supported playback range."
                 ),
             ));
+        }
+        if on_system(scope) {
+            // The system's player may not play every rate: the page hears
+            // that the speed did not change.
+            return match sys(scope, this, |e| e.set_playback_rate(v)) {
+                Some(Err(r)) => Err(refused(r, "playbackRate")),
+                _ => Ok(()),
+            };
         }
         let changed = media::with(scope, this, |e| std::mem::replace(&mut e.rate, v) != v);
         if changed {
@@ -261,11 +413,20 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_played(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<PlatformRef> {
-        let r = media::with(scope, this, |e| e.played.clone());
+        // The system's player does not say what it played: empty there.
+        let r = if on_system(scope) {
+            Vec::new()
+        } else {
+            media::with(scope, this, |e| e.played.clone())
+        };
         Ok(new_ranges(scope, r))
     }
 
     fn get_seekable(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<PlatformRef> {
+        if on_system(scope) {
+            let r = read(scope, this, MediaElement::seekable).unwrap_or_default();
+            return Ok(new_ranges(scope, r));
+        }
         // What can be fetched: all of it, once the duration is known.
         let d = media::with(
             scope,
@@ -281,6 +442,9 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_ended(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<bool> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::ended).unwrap_or(false));
+        }
         Ok(media::with(scope, this, |e| e.ended))
     }
 
@@ -290,6 +454,7 @@ impl HTMLMediaElementImpl for Impl {
 
     fn set_autoplay(scope: &mut Scope<'_, '_>, this: NodeId, value: bool) -> Result<()> {
         set_flag(scope, this, "autoplay", value);
+        follow_attributes(scope, this);
         Ok(())
     }
 
@@ -299,14 +464,36 @@ impl HTMLMediaElementImpl for Impl {
 
     fn set_loop(scope: &mut Scope<'_, '_>, this: NodeId, value: bool) -> Result<()> {
         set_flag(scope, this, "loop", value);
+        follow_attributes(scope, this);
         Ok(())
     }
 
     fn play<'s>(scope: &mut Scope<'s, '_>, this: NodeId) -> Result<Value<'s>> {
+        if on_system(scope) {
+            let host = glue::host(scope);
+            if sys(scope, this, |_| ()).is_some()
+                && let Some(p) = video::play(scope, &host, this)
+            {
+                return Ok(p.into());
+            }
+            // No player: the card is on its way.
+            let resolver = v8::PromiseResolver::new(scope).ok_or(Error::Thrown)?;
+            let e = media::dom_exception(
+                scope,
+                "NotSupportedError",
+                "The element has no supported sources.",
+            );
+            resolver.reject(scope, e);
+            return Ok(resolver.get_promise(scope).into());
+        }
         media::play(scope, this)
     }
 
     fn pause(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<()> {
+        if on_system(scope) {
+            sys(scope, this, MediaElement::pause);
+            return Ok(());
+        }
         media::pause(scope, this);
         Ok(())
     }
@@ -321,6 +508,9 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_volume(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<f64> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::volume).unwrap_or(1.0));
+        }
         Ok(media::with(scope, this, |e| e.volume))
     }
 
@@ -332,6 +522,10 @@ impl HTMLMediaElementImpl for Impl {
                     "Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided ({value}) is outside the range [0, 1]."
                 ),
             ));
+        }
+        if on_system(scope) {
+            sys(scope, this, |e| e.set_volume(value));
+            return Ok(());
         }
         let changed = media::with(scope, this, |e| {
             std::mem::replace(&mut e.volume, value) != value
@@ -349,10 +543,17 @@ impl HTMLMediaElementImpl for Impl {
     }
 
     fn get_muted(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<bool> {
+        if on_system(scope) {
+            return Ok(read(scope, this, MediaElement::muted).unwrap_or(false));
+        }
         Ok(media::with(scope, this, |e| e.muted))
     }
 
     fn set_muted(scope: &mut Scope<'_, '_>, this: NodeId, value: bool) -> Result<()> {
+        if on_system(scope) {
+            sys(scope, this, |e| e.set_muted(value));
+            return Ok(());
+        }
         let changed = media::with(scope, this, |e| {
             std::mem::replace(&mut e.muted, value) != value
         });

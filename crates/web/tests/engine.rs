@@ -741,3 +741,33 @@ fn media_answers_report_their_protection_status() {
     // Which the child turns into the card.
     assert!(ircord_web::child::fallback_for(&FromEngine::Protection(2)).is_some());
 }
+
+/// Queue a task that notes "task" and queues the next, `left` times: a
+/// stream of tasks like a large script arriving in many pieces.
+fn chain(host: std::rc::Rc<ircord_web::host::Host>, realm: ircord_web::host::RealmId, left: u32) {
+    if left == 0 {
+        return;
+    }
+    let me = host.clone();
+    host.queue_task(
+        realm,
+        Box::new(move |_| {
+            me.diagnostics.borrow_mut().console("task".into());
+            chain(me.clone(), realm, left - 1);
+        }),
+    );
+}
+
+#[test]
+fn a_due_timer_is_not_held_back_by_a_stream_of_tasks() {
+    let mut p = page();
+    p.load_html(Url::parse("https://example.test/").unwrap(), "<p>");
+    p.run_until_idle(Duration::from_secs(1));
+    p.eval("setTimeout(() => console.log('timer'), 0)").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    chain(p.host().clone(), p.top_realm(), 50);
+    p.run_until_idle(Duration::from_secs(5));
+    let console = &p.diagnostics().console;
+    let timer = console.iter().position(|c| c.contains("timer"));
+    assert_eq!(timer, Some(0), "{console:?}");
+}

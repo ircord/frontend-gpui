@@ -19,6 +19,9 @@ encoding_rs = "0.8"
 html5ever = "0.40"
 # The app's and the engine's protocol, and the app's side of a page.
 ircord-platform = { path = "../platform" }
+# Layout and paint (Blitz), and `<video>` on the system's player.
+ircord-web-media = { path = "../web-media" }
+ircord-web-render = { path = "../web-render" }
 log = "0.4"
 # crypto.getRandomValues, randomUUID and digests, the library rustls
 # already brings.

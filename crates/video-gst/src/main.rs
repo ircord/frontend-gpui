@@ -238,38 +238,49 @@ mod linux {
     }
 
     /// Write each picture `appsink` takes to stdout (`writer`); note in
-    /// `closed` when the app stopped reading.
+    /// `closed` when the app stopped reading. The preroll is a picture
+    /// too: the one a seek while paused shows.
     fn send_pictures(
         appsink: &gst_app::AppSink,
         writer: Arc<Mutex<std::io::Stdout>>,
         closed: Arc<AtomicBool>,
     ) {
+        let send = move |sample: gst::Sample| {
+            let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
+                return;
+            };
+            let Ok(info) = gst_video::VideoInfo::from_caps(caps) else {
+                return;
+            };
+            let Ok(map) = buffer.map_readable() else {
+                return;
+            };
+            let (w, h) = (info.width() as usize, info.height() as usize);
+            let stride = info.stride()[0] as usize;
+            let mut message = Vec::with_capacity(9 + w * h * 4);
+            message.push(b'F');
+            message.extend_from_slice(&(w as u32).to_le_bytes());
+            message.extend_from_slice(&(h as u32).to_le_bytes());
+            for y in 0..h {
+                message.extend_from_slice(&map[y * stride..y * stride + w * 4]);
+            }
+            let mut out = writer.lock().unwrap();
+            if out.write_all(&message).and_then(|()| out.flush()).is_err() {
+                closed.store(true, Ordering::Relaxed);
+            }
+        };
+        let send = Arc::new(send);
+        let preroll = send.clone();
         appsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    let (Some(buffer), Some(caps)) = (sample.buffer(), sample.caps()) else {
-                        return Ok(gst::FlowSuccess::Ok);
-                    };
-                    let Ok(info) = gst_video::VideoInfo::from_caps(caps) else {
-                        return Ok(gst::FlowSuccess::Ok);
-                    };
-                    let Ok(map) = buffer.map_readable() else {
-                        return Ok(gst::FlowSuccess::Ok);
-                    };
-                    let (w, h) = (info.width() as usize, info.height() as usize);
-                    let stride = info.stride()[0] as usize;
-                    let mut message = Vec::with_capacity(9 + w * h * 4);
-                    message.push(b'F');
-                    message.extend_from_slice(&(w as u32).to_le_bytes());
-                    message.extend_from_slice(&(h as u32).to_le_bytes());
-                    for y in 0..h {
-                        message.extend_from_slice(&map[y * stride..y * stride + w * 4]);
-                    }
-                    let mut out = writer.lock().unwrap();
-                    if out.write_all(&message).and_then(|()| out.flush()).is_err() {
-                        closed.store(true, Ordering::Relaxed);
-                    }
+                    send(sample);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .new_preroll(move |sink| {
+                    let sample = sink.pull_preroll().map_err(|_| gst::FlowError::Eos)?;
+                    preroll(sample);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
