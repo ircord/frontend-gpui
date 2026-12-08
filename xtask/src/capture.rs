@@ -43,10 +43,12 @@
 //! `CAPTURE_ONLY=web-player` builds the app with its own web engine
 //! (`--features ircord-app/web-engine`, into `dist/` but not packaged) and
 //! captures a YouTube link's inline player: Settings → Experimental, the
-//! link's card, then what the engine draws in the card's place a few
-//! seconds and half a minute after its play mark is pressed (the YouTube
+//! link's card, then what the engine draws in the card's place: the
+//! player before play, playing, paused, seeked half way by its progress
+//! bar, and playing on from there (the YouTube
 //! page comes from the internet). It fails unless the engine is running
-//! after the press; whether the system's video helper runs is logged.
+//! after the card's play mark is pressed; whether the system's video
+//! helper runs is logged.
 //! `CAPTURE_ONLY=ircoid` captures the game behind About's logo: ready, moving, paused, its
 //! high score table and its credits (point `IRCORD_BACKEND` at a backend with the table).
 //! `CAPTURE_ONLY=appimage` runs `dist/IRCord-GPUI-Linux-x64.AppImage` (from
@@ -572,10 +574,13 @@ fi
 # "Play YouTube here", off; it is turned on in the state file while the app
 # is closed, and the app signs in again from the keyring. A YouTube link is
 # sent to #capture over HTTP; its card's play mark (`PLAYER_X`, `PLAYER_Y`)
-# starts the engine, whose page is drawn in the card's place. The scene
-# fails unless an `ircord --web-engine` process runs after the press: a
-# missed play mark, or a fallback to the card, is not a capture of the
-# engine. The app's stderr is kept (`web-player-stderr.log`).
+# starts the engine, whose page is drawn in the card's place: YouTube's
+# player, captured before play, playing, paused by a click, seeked half way by
+# a click on its progress bar (`SEEK_Y`), and playing on from there. The scene fails unless an
+# `ircord --web-engine` process runs after the first press: a missed play
+# mark, or a fallback to the card, is not a capture of the engine. Whether
+# the system's video helper runs is logged. The app's stderr is kept
+# (`web-player-stderr.log`).
 if [ "${CAPTURE_ONLY:-}" = web-player ]; then
   xdotool windowfocus --sync "$WIN"
   xdotool key ctrl+comma
@@ -605,26 +610,41 @@ print(c["id"])')
     "$SERVER/api/v1/conversations/$1/messages"
   sleep 10
   shot web-player-2-card
-  # The card's play mark: the middle of the newest message's box.
-  xdotool mousemove --window "$WIN" ${PLAYER_X:-520} ${PLAYER_Y:-555} click 1
-  sleep 6
-  shot web-player-3-started
+  # The card's play mark: the middle of the newest message's box. The
+  # engine's page takes the card's place, the same box.
+  X=${PLAYER_X:-520}
+  Y=${PLAYER_Y:-555}
+  xdotool mousemove --window "$WIN" "$X" "$Y" click 1
+  sleep 10
+  shot web-player-3-player
   if ! pgrep -f -- '--web-engine' >/dev/null; then
     cp "$OUT/stderr.log" "$OUT/web-player-stderr.log" 2>/dev/null || true
-    echo "web-player: no engine runs after the play mark was pressed" >&2
+    echo "web-player: no engine runs after the card's play mark was pressed" >&2
     exit 1
   fi
-  sleep 25
-  shot web-player-4-later
+  # YouTube's own play button, in the middle of its player.
+  xdotool mousemove --window "$WIN" "$X" "$Y" click 1
+  sleep 12
+  shot web-player-4-playing
+  helper=no
+  pgrep -x ircord-video >/dev/null && helper=yes
+  echo "web-player: the system's video helper runs: $helper" >&2
+  # A click on the video pauses it.
+  xdotool mousemove --window "$WIN" "$X" "$Y" click 1
+  sleep 3
+  shot web-player-5-paused
+  # The middle of YouTube's progress bar, shown while paused: half way.
+  xdotool mousemove --window "$WIN" "$X" "${SEEK_Y:-590}" click 1
+  sleep 3
+  shot web-player-6-seeked
+  # Play again from there.
+  xdotool mousemove --window "$WIN" "$X" "$Y" click 1
+  sleep 8
+  shot web-player-7-playing-on
   if pgrep -f -- '--web-engine' >/dev/null; then
     echo "web-player: the engine still runs" >&2
   else
     echo "web-player: the engine stopped (the card came back)" >&2
-  fi
-  if pgrep -x ircord-video >/dev/null; then
-    echo "web-player: the system's video helper runs" >&2
-  else
-    echo "web-player: no video helper runs" >&2
   fi
   cp "$OUT/stderr.log" "$OUT/web-player-stderr.log" 2>/dev/null || true
   stop_app web-player
