@@ -91,6 +91,8 @@ pub struct Progressive {
     pub request: Option<RequestId>,
     pub reader: mp4::Reader,
     pub credentials: Credentials,
+    /// Fetched as a CORS request (a `crossorigin` attribute).
+    pub cors: bool,
     pub failed: bool,
     /// Bumped when the fetching starts over elsewhere: answers to an older
     /// range find a different number.
@@ -233,6 +235,22 @@ fn queue(scope: &mut Scope<'_, '_>, node: NodeId, types: &[&'static str]) {
             }
             for t in types {
                 fire(scope, node, t);
+            }
+        }),
+    );
+}
+
+/// Fire `types` at `target` as one task, as the specifications queue
+/// them.
+pub fn queue_events(scope: &mut Scope<'_, '_>, target: Target, types: &[&'static str]) {
+    let host = glue::host(scope);
+    let realm = glue::current_realm(scope);
+    let types = types.to_vec();
+    host.queue_task(
+        realm,
+        Box::new(move |scope| {
+            for t in types {
+                events::fire(scope, target, t, false, false);
             }
         }),
     );
@@ -473,10 +491,10 @@ pub fn load(scope: &mut Scope<'_, '_>, node: NodeId) {
         "The play() request was interrupted by a new load request.",
     );
     if network == NETWORK_LOADING || network == NETWORK_IDLE {
-        fire(scope, node, "abort");
+        queue(scope, node, &["abort"]);
     }
     if network != NETWORK_EMPTY {
-        fire(scope, node, "emptied");
+        queue(scope, node, &["emptied"]);
         drop_source(scope, node);
         with(scope, node, |e| {
             e.ready = HAVE_NOTHING;
@@ -489,7 +507,7 @@ pub fn load(scope: &mut Scope<'_, '_>, node: NodeId) {
             e.played.clear();
         });
         if had_duration {
-            fire(scope, node, "durationchange");
+            queue(scope, node, &["durationchange"]);
         }
     }
     with(scope, node, |e| {
@@ -604,6 +622,7 @@ fn start_progressive(scope: &mut Scope<'_, '_>, node: NodeId, url: Url) {
             request: None,
             reader: mp4::Reader::default(),
             credentials,
+            cors: cross_origin.is_some(),
             failed: false,
             epoch: 0,
         }))
@@ -623,7 +642,8 @@ fn fetch_more(scope: &mut Scope<'_, '_>, node: NodeId) {
         .attribute(node, "preload")
         .map(|p| p.to_ascii_lowercase());
     let want = with(scope, node, |e| {
-        let paused = e.paused;
+        // A pending seek needs data there, whatever `preload` says.
+        let paused = e.paused && !e.seeking;
         let time = e.time;
         let duration = e.duration;
         let Source::Progressive(p) = &mut e.source else {
@@ -648,9 +668,9 @@ fn fetch_more(scope: &mut Scope<'_, '_>, node: NodeId) {
         }
         let from = p.end;
         let to = p.total.map_or(from + CHUNK, |t| (from + CHUNK).min(t)) - 1;
-        Some((p.url.clone(), p.credentials, from, to, p.epoch))
+        Some((p.url.clone(), p.credentials, p.cors, from, to, p.epoch))
     });
-    let Some((url, credentials, from, to, epoch)) = want else {
+    let Some((url, credentials, cors, from, to, epoch)) = want else {
         return;
     };
     let generation = with(scope, node, |e| e.generation);
@@ -664,6 +684,7 @@ fn fetch_more(scope: &mut Scope<'_, '_>, node: NodeId) {
         body: None,
         credentials,
         no_referrer: false,
+        cors,
     };
     let id = fetch::start(
         scope,
@@ -746,6 +767,9 @@ fn progressive_answer(scope: &mut Scope<'_, '_>, node: NodeId, from: u64, answer
             let n = bytes.len() as u64;
             let (no_header, size_changed) = with(scope, node, |e| {
                 let before = e.size;
+                // Before the metadata, `loadedmetadata` brings the first
+                // `resize`.
+                let had_metadata = e.ready >= HAVE_METADATA;
                 let Source::Progressive(p) = &mut e.source else {
                     return (false, false);
                 };
@@ -764,7 +788,7 @@ fn progressive_answer(scope: &mut Scope<'_, '_>, node: NodeId, from: u64, answer
                 }
                 let no_header =
                     !p.reader.has_moov && (p.end - p.start >= HEADER_LIMIT || p.reader.broken);
-                (no_header, before != e.size)
+                (no_header, had_metadata && before != e.size)
             });
             if no_header {
                 failed(
@@ -1294,24 +1318,15 @@ fn detach(scope: &mut Scope<'_, '_>, ms: PlatformRef) {
         .object::<MediaSourceData>(ms)
         .map(|m| [m.list, m.active_list])
         .unwrap_or_default();
+    let n = buffers.len();
     for list in lists.into_iter().flatten() {
-        for _ in &buffers {
-            events::fire(
-                scope,
-                Target::from_platform(list),
-                "removesourcebuffer",
-                false,
-                false,
-            );
-        }
+        queue_events(
+            scope,
+            Target::from_platform(list),
+            &vec!["removesourcebuffer"; n],
+        );
     }
-    events::fire(
-        scope,
-        Target::from_platform(ms),
-        "sourceclose",
-        false,
-        false,
-    );
+    queue_events(scope, Target::from_platform(ms), &["sourceclose"]);
 }
 
 /// The element a media source plays in, if it is attached.

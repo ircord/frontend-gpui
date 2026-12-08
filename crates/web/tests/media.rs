@@ -96,7 +96,7 @@ fn a_progressive_video_loads_in_ranges_and_keeps_time() {
         "window.log = [];
          const v = document.createElement('video');
          document.body.appendChild(v);
-         for (const t of ['loadstart', 'durationchange', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'play', 'playing', 'pause'])
+         for (const t of ['loadstart', 'durationchange', 'resize', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'play', 'playing', 'pause'])
            v.addEventListener(t, () => log.push(t));
          v.src = '/v.mp4';
          window.v = v;",
@@ -105,7 +105,7 @@ fn a_progressive_video_loads_in_ranges_and_keeps_time() {
     );
     assert_eq!(
         out,
-        "loadstart durationchange loadedmetadata loadeddata canplay canplaythrough | 8 | 640x360 | 4 | 1 | 8 | true"
+        "loadstart durationchange resize loadedmetadata loadeddata canplay canplaythrough | 8 | 640x360 | 4 | 1 | 8 | true"
     );
     let first = server.request("/v.mp4");
     assert_eq!(first.headers["range"], "bytes=0-2097151");
@@ -128,11 +128,76 @@ fn a_progressive_video_loads_in_ranges_and_keeps_time() {
     assert_eq!(out, "true,7.9,false");
     let out = settle(
         &mut p,
-        "window.ended = 0; v.addEventListener('ended', () => window.ended++); v.play();",
+        "window.ended = 0; v.onended = () => window.ended++; v.play();",
         "window.ended > 0",
         "[v.ended, v.paused, v.currentTime].join()",
     );
     assert_eq!(out, "true,true,8");
+}
+
+/// The `Range` headers of the requests for `path`, in the order sent.
+fn ranges(server: &support::Server, path: &str) -> Vec<String> {
+    server
+        .requests(path)
+        .into_iter()
+        .map(|r| r.headers["range"].clone())
+        .collect()
+}
+
+#[test]
+fn a_long_video_is_fetched_in_ranges_and_a_far_seek_starts_over_there() {
+    // 10 s in 5 MB: within the 30 s fetched ahead, so all of it, in three
+    // contiguous ranges.
+    let mut short = header(1000, 10);
+    short.extend(mp4_box(b"mdat", &vec![1u8; 5_000_000]));
+    let short_len = short.len();
+    // 100 s in 5 MB, `preload=metadata`: one range, then a far seek while
+    // paused fetches from its byte estimate.
+    let mut long = header(1000, 100);
+    long.extend(mp4_box(b"mdat", &vec![1u8; 5_000_000]));
+    let long_len = long.len();
+    let server = serve(vec![
+        Reply::ok("/short.mp4", "video/mp4", short).ranged(),
+        Reply::ok("/long.mp4", "video/mp4", long).ranged(),
+    ]);
+    let mut p = support::at(server.url("page"));
+    let out = settle(
+        &mut p,
+        "const s = document.createElement('video'); s.src = '/short.mp4'; window.s = s;",
+        "s.buffered.length === 1 && s.buffered.end(0) === 10",
+        "[s.buffered.start(0), s.buffered.end(0), s.readyState].join()",
+    );
+    assert_eq!(out, "0,10,4");
+    assert_eq!(
+        ranges(&server, "/short.mp4"),
+        [
+            "bytes=0-2097151".to_string(),
+            "bytes=2097152-4194303".into(),
+            format!("bytes=4194304-{}", short_len - 1),
+        ]
+    );
+
+    let out = settle(
+        &mut p,
+        "const l = document.createElement('video'); l.preload = 'metadata'; l.src = '/long.mp4'; window.l = l;",
+        "l.readyState >= 1",
+        "[l.duration, l.paused].join()",
+    );
+    assert_eq!(out, "100,true");
+    p.run_until(std::time::Instant::now() + Duration::from_millis(500));
+    assert_eq!(ranges(&server, "/long.mp4"), ["bytes=0-2097151"]);
+    let out = settle(
+        &mut p,
+        "window.sought = 0; l.onseeked = () => sought++; l.currentTime = 90;",
+        "window.sought > 0",
+        "[l.seeking, l.readyState >= 2, l.currentTime, l.paused].join()",
+    );
+    assert_eq!(out, "false,true,90,true");
+    let at = (90.0 / 100.0 * long_len as f64) as usize;
+    assert_eq!(
+        ranges(&server, "/long.mp4")[1],
+        format!("bytes={at}-{}", (at + (2 << 20) - 1).min(long_len - 1))
+    );
 }
 
 #[test]
@@ -191,13 +256,17 @@ fn the_counting_media_source_takes_fragments_and_plays_them_out() {
            log.push('open');
            const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
            window.sb = sb;
+           sb.addEventListener('error', () => log.push('unreadable'));
            const bytes = new Uint8Array(await (await fetch('/seg')).arrayBuffer());
            const append = part => new Promise(r => {{ sb.addEventListener('updateend', r, {{ once: true }}); sb.appendBuffer(part); }});
+           // A box shorter than its own header: an error, and the buffer
+           // stays usable.
+           await append(new Uint8Array([0, 0, 0, 4, 109, 111, 111, 102]));
            await append(bytes.subarray(0, {init_len}));
            log.push('init ' + ms.duration + ' ' + v.readyState);
            await append(bytes.subarray({init_len}, {init_len} + 7000));
            await append(bytes.subarray({init_len} + 7000));
-           log.push('ranges ' + sb.buffered.length + ' ' + sb.buffered.start(0) + '-' + sb.buffered.end(0));
+           log.push('ranges ' + sb.buffered.length + ' ' + sb.buffered.start(0) + '-' + sb.buffered.end(0) + ' of ' + [...ms.sourceBuffers].length);
            ms.endOfStream();
            window.ready = true;
          }});
@@ -212,7 +281,7 @@ fn the_counting_media_source_takes_fragments_and_plays_them_out() {
     );
     assert_eq!(
         out,
-        "true/false | open | init Infinity 1 | ranges 1 0-2 | ended,2,2,4"
+        "true/false | open | unreadable | init Infinity 1 | ranges 1 0-2 of 1 | ended,2,2,4"
     );
     assert!(p.diagnostics().media_bytes > 40_000);
     let out = settle(

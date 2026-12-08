@@ -49,6 +49,30 @@ interface HTMLMediaElement : HTMLElement {
   attribute double volume;
   attribute boolean muted;
   [CEReactions] attribute boolean defaultMuted;
+
+  // HTML has these in GlobalEventHandlers, which this engine does not
+  // carry yet (`onabort`, `onerror` and `onresize` are on HTMLElement):
+  // here so `video.onended = …` runs. They move once the mixin has them.
+  attribute EventHandler oncanplay;
+  attribute EventHandler oncanplaythrough;
+  attribute EventHandler ondurationchange;
+  attribute EventHandler onemptied;
+  attribute EventHandler onended;
+  attribute EventHandler onloadeddata;
+  attribute EventHandler onloadedmetadata;
+  attribute EventHandler onloadstart;
+  attribute EventHandler onpause;
+  attribute EventHandler onplay;
+  attribute EventHandler onplaying;
+  attribute EventHandler onprogress;
+  attribute EventHandler onratechange;
+  attribute EventHandler onseeked;
+  attribute EventHandler onseeking;
+  attribute EventHandler onstalled;
+  attribute EventHandler onsuspend;
+  attribute EventHandler ontimeupdate;
+  attribute EventHandler onvolumechange;
+  attribute EventHandler onwaiting;
 };
 
 [Exposed=Window]
@@ -136,11 +160,12 @@ interface SourceBuffer : EventTarget {
 };
 
 // The specification's getter is anonymous; this generator binds a named
-// one, so the list also has an `item` method.
+// one, so the list also has an `item` method beside indexing.
 [Exposed=Window]
 interface SourceBufferList : EventTarget {
   readonly attribute unsigned long length;
   attribute EventHandler onaddsourcebuffer;
   attribute EventHandler onremovesourcebuffer;
   getter SourceBuffer? item(unsigned long index);
+  iterable<SourceBuffer>;
 };

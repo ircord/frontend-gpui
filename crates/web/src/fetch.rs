@@ -7,10 +7,12 @@
 //! removes or rewrites what a page asks for beyond what the standard says a
 //! browser does (forbidden request headers are the network's own).
 //!
+//! CORS: cross-origin answers are read only as `Access-Control-Allow-Origin`
+//! allows ([`cors_allows`], [`cors_filter`]); no preflight is sent.
+//!
 //! Not here: streams (`Response.body` is absent, so the player reads
 //! answers whole or through `XMLHttpRequest`), `AbortSignal` (the DOM
-//! stream's), CORS checks beyond credentials (the engine shows one origin's
-//! player, which reads its own answers), and the HTTP cache.
+//! stream's), `data:` URLs, and the HTTP cache.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -193,6 +195,8 @@ pub fn create_object_url(scope: &mut Scope<'_, '_>, what: Value<'_>) -> Result<S
     Ok(url)
 }
 
+/// Only the exact URL is revoked, a fragment included, as the web
+/// platform tests ask ("Only exact matches should revoke URLs").
 pub fn revoke_object_url(scope: &mut Scope<'_, '_>, url: &str) {
     slot::<BlobUrls>(scope).borrow_mut().urls.remove(url);
 }
@@ -206,8 +210,9 @@ pub fn blob_for_url(scope: &mut Scope<'_, '_>, url: &str) -> Option<BlobData> {
     }
 }
 
-/// The media source a `blob:` URL names.
+/// The media source a `blob:` URL names (without its fragment).
 pub fn media_source_for_url(scope: &mut Scope<'_, '_>, url: &str) -> Option<PlatformRef> {
+    let url = url.split('#').next().unwrap_or(url);
     match slot::<BlobUrls>(scope).borrow().urls.get(url) {
         Some(BlobUrl::MediaSource(r, _)) => Some(*r),
         _ => None,
@@ -596,6 +601,9 @@ pub struct Outgoing {
     /// `no-referrer` and friends: the engine sends the document's URL under
     /// its default policy unless the page asks for none.
     pub no_referrer: bool,
+    /// A CORS request (fetch other than `no-cors`, XMLHttpRequest, media
+    /// with `crossorigin`): it names its origin when it leaves it.
+    pub cors: bool,
 }
 
 /// Normalize a method: the standard's six are upper-cased.
@@ -704,12 +712,13 @@ pub fn start(
     if header_get(&headers, "accept").is_none() {
         headers.push(("Accept".into(), "*/*".into()));
     }
-    // A cross-origin request names the page's origin, as browsers do; the
+    // A CORS request leaving the page's origin, and any request other
+    // than GET or HEAD, names the page's origin, as Fetch says; the
     // embedder stays in the Referer of the top-level load.
+    let cross = from.as_ref().is_none_or(|f| f.origin() != req.url.origin());
     if let Some(f) = &from
-        && f.origin() != req.url.origin()
         && f.origin().is_tuple()
-        && (req.method != "GET" && req.method != "HEAD")
+        && ((req.cors && cross) || (req.method != "GET" && req.method != "HEAD"))
     {
         headers.push(("Origin".into(), f.origin().ascii_serialization()));
     }

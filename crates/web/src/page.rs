@@ -14,7 +14,7 @@
 //! `async` and inserted ones when they arrive. Module scripts are not
 //! supported and are listed in the diagnostics.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -111,6 +111,7 @@ impl Page {
             frame_callbacks: RefCell::new(Vec::new()),
             next_frame_callback: Default::default(),
             requests: RefCell::new(HashMap::new()),
+            handling: Cell::new(None),
             listeners: RefCell::new(HashMap::new()),
             handlers: RefCell::new(HashMap::new()),
             diagnostics: RefCell::new(Diagnostics::default()),
@@ -465,6 +466,11 @@ impl Page {
                 self.scanners.remove(&id);
             }
         }
+        // Canceled requests send nothing more: their scanners go.
+        let requests = self.host.requests.borrow();
+        self.scanners
+            .retain(|r, _| *r == id || requests.contains_key(r));
+        drop(requests);
         let realm = match self.host.requests.borrow().get(&id) {
             Some((realm, _)) => *realm,
             None => return,
@@ -476,8 +482,11 @@ impl Page {
             Box::new(move |scope| {
                 let taken = host.requests.borrow_mut().remove(&id);
                 if let Some((realm, mut handler)) = taken {
+                    host.handling.set(Some((id, false)));
                     handler(scope, event);
-                    if !finished {
+                    // A handler may cancel its own request (`Host::cancel`).
+                    let canceled = host.handling.take().is_some_and(|(_, c)| c);
+                    if !finished && !canceled {
                         host.requests.borrow_mut().insert(id, (realm, handler));
                     }
                 }

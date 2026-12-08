@@ -3,9 +3,11 @@
 
 use super::Impl;
 use super::generated::*;
+use super::html_element::handlers;
 use super::media_error::MediaErrorData;
 use super::time_ranges::new_ranges;
 use crate::dom::NodeId;
+use crate::events::{self, Target};
 use crate::js::glue::{self, Error, PlatformRef, Result, Scope, Value};
 use crate::media;
 
@@ -34,6 +36,29 @@ fn finite(name: &str, v: f64) -> Result<f64> {
 }
 
 impl HTMLMediaElementImpl for Impl {
+    handlers!(Target::Node, NodeId;
+        get_oncanplay set_oncanplay "canplay",
+        get_oncanplaythrough set_oncanplaythrough "canplaythrough",
+        get_ondurationchange set_ondurationchange "durationchange",
+        get_onemptied set_onemptied "emptied",
+        get_onended set_onended "ended",
+        get_onloadeddata set_onloadeddata "loadeddata",
+        get_onloadedmetadata set_onloadedmetadata "loadedmetadata",
+        get_onloadstart set_onloadstart "loadstart",
+        get_onpause set_onpause "pause",
+        get_onplay set_onplay "play",
+        get_onplaying set_onplaying "playing",
+        get_onprogress set_onprogress "progress",
+        get_onratechange set_onratechange "ratechange",
+        get_onseeked set_onseeked "seeked",
+        get_onseeking set_onseeking "seeking",
+        get_onstalled set_onstalled "stalled",
+        get_onsuspend set_onsuspend "suspend",
+        get_ontimeupdate set_ontimeupdate "timeupdate",
+        get_onvolumechange set_onvolumechange "volumechange",
+        get_onwaiting set_onwaiting "waiting",
+    );
+
     fn get_error(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<Option<PlatformRef>> {
         let Some((code, message)) = media::with(scope, this, |e| e.error.clone()) else {
             return Ok(None);
@@ -188,7 +213,7 @@ impl HTMLMediaElementImpl for Impl {
             std::mem::replace(&mut e.default_rate, v) != v
         });
         if changed {
-            crate::events::fire(
+            events::fire(
                 scope,
                 crate::events::Target::Node(this),
                 "ratechange",
@@ -215,7 +240,7 @@ impl HTMLMediaElementImpl for Impl {
         }
         let changed = media::with(scope, this, |e| std::mem::replace(&mut e.rate, v) != v);
         if changed {
-            crate::events::fire(
+            events::fire(
                 scope,
                 crate::events::Target::Node(this),
                 "ratechange",
@@ -312,7 +337,7 @@ impl HTMLMediaElementImpl for Impl {
             std::mem::replace(&mut e.volume, value) != value
         });
         if changed {
-            crate::events::fire(
+            events::fire(
                 scope,
                 crate::events::Target::Node(this),
                 "volumechange",
@@ -332,7 +357,7 @@ impl HTMLMediaElementImpl for Impl {
             std::mem::replace(&mut e.muted, value) != value
         });
         if changed {
-            crate::events::fire(
+            events::fire(
                 scope,
                 crate::events::Target::Node(this),
                 "volumechange",

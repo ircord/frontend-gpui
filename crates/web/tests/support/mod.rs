@@ -30,6 +30,8 @@ pub struct Reply {
     pub delay: Duration,
     /// Answer `Range` requests with 206.
     pub ranges: bool,
+    /// Send the head and this many body bytes, wait, then the rest.
+    pub split: Option<(usize, Duration)>,
 }
 
 impl Reply {
@@ -41,6 +43,7 @@ impl Reply {
             body: body.into(),
             delay: Duration::ZERO,
             ranges: false,
+            split: None,
         }
     }
 
@@ -51,6 +54,12 @@ impl Reply {
 
     pub fn after(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    /// The head and `first` bytes now, the rest after `wait`.
+    pub fn split(mut self, first: usize, wait: Duration) -> Self {
+        self.split = Some((first, wait));
         self
     }
 
@@ -185,7 +194,24 @@ pub fn serve(replies: Vec<Reply>) -> Server {
                             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
                         ),
                     }
-                    if stream.write_all(&out).is_err() {
+                    let split = replies
+                        .iter()
+                        .find(|r| r.path == path)
+                        .and_then(|r| r.split);
+                    let wrote = match split {
+                        Some((first, wait)) => {
+                            let head = out
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map_or(out.len(), |i| i + 4);
+                            let at = (head + first).min(out.len());
+                            let now = stream.write_all(&out[..at]).and_then(|_| stream.flush());
+                            std::thread::sleep(wait);
+                            now.and_then(|_| stream.write_all(&out[at..]))
+                        }
+                        None => stream.write_all(&out),
+                    };
+                    if wrote.is_err() {
                         return;
                     }
                 }

@@ -389,6 +389,7 @@ impl XMLHttpRequestImpl for Impl {
             body: bytes,
             credentials,
             no_referrer: false,
+            cors: true,
         };
         let id = fetch::start(
             scope,

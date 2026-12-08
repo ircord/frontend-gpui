@@ -199,6 +199,9 @@ pub struct Host {
     pub frame_callbacks: RefCell<Vec<(u32, RealmId, v8::Global<v8::Function>)>>,
     pub next_frame_callback: Cell<u32>,
     pub requests: RefCell<HashMap<RequestId, (RealmId, NetHandler)>>,
+    /// The request whose handler is running, and whether it was canceled
+    /// meanwhile: such a request is not registered again afterwards.
+    pub handling: Cell<Option<(RequestId, bool)>>,
     pub listeners: RefCell<HashMap<Target, Vec<Rc<Listener>>>>,
     /// Event handler attributes (`onload`…), by target and event type.
     pub handlers: RefCell<HashMap<(Target, String), v8::Global<v8::Value>>>,
@@ -330,6 +333,11 @@ impl Host {
     pub fn cancel(&self, id: RequestId) {
         self.net.cancel(id);
         self.requests.borrow_mut().remove(&id);
+        if let Some((handled, _)) = self.handling.get()
+            && handled == id
+        {
+            self.handling.set(Some((id, true)));
+        }
     }
 
     /// Free the platform objects whose wrappers V8 collected, unless a new

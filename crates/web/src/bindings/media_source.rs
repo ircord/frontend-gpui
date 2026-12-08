@@ -235,8 +235,7 @@ impl MediaSourceImpl for Impl {
             });
         if was_updating {
             let t = Target::from_platform(source_buffer);
-            events::fire(scope, t, "abort", false, false);
-            events::fire(scope, t, "updateend", false, false);
+            media::queue_events(scope, t, &["abort", "updateend"]);
         }
         queue_lists(scope, this, "removesourcebuffer");
         media::source_changed(scope, this);

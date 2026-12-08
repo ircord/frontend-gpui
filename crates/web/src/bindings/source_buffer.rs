@@ -60,13 +60,7 @@ fn reopen(scope: &mut Scope<'_, '_>, source: PlatformRef) {
             ended
         });
     if reopened {
-        events::fire(
-            scope,
-            Target::from_platform(source),
-            "sourceopen",
-            false,
-            false,
-        );
+        media::queue_events(scope, Target::from_platform(source), &["sourceopen"]);
     }
 }
 
@@ -209,6 +203,9 @@ impl SourceBufferImpl for Impl {
                     let had_moov = d.reader.has_moov;
                     let ranges = d.reader.push(&bytes);
                     if d.reader.broken && !had_moov && !d.reader.has_moov {
+                        // The buffer stays usable: a later initialization
+                        // segment is read afresh.
+                        d.reader = Default::default();
                         return Err(());
                     }
                     for (s, e) in ranges {
@@ -276,7 +273,7 @@ impl SourceBufferImpl for Impl {
             std::mem::replace(&mut d.updating, false)
         })?;
         if was {
-            fire(scope, this, &["abort", "updateend"]);
+            media::queue_events(scope, Target::from_platform(this), &["abort", "updateend"]);
         }
         Ok(())
     }

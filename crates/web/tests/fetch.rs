@@ -59,6 +59,8 @@ fn fetch_reads_a_same_origin_answer() {
     assert!(ua.contains("IRCordWeb/") && !ua.contains("Chrome"), "{ua}");
     assert_eq!(seen.headers["referer"], server.url("page").as_str());
     assert_eq!(seen.headers["accept"], "*/*");
+    // A same-origin GET names no origin.
+    assert!(!seen.headers.contains_key("origin"));
 }
 
 #[test]
@@ -80,6 +82,8 @@ fn fetch_sends_a_body_and_keeps_the_engines_own_headers() {
     assert_eq!(seen.headers["x-mine"], "m");
     assert!(seen.headers["user-agent"].contains("IRCordWeb/"));
     assert_eq!(seen.headers["referer"], server.url("page").as_str());
+    // Any request other than GET or HEAD names its origin.
+    assert_eq!(seen.headers["origin"], server.origin());
 }
 
 #[test]
@@ -94,13 +98,71 @@ fn cross_origin_answers_need_cors() {
     let mut p = at(home.url("page"));
     let script = format!(
         "window.out = null;
-         Promise.allSettled([fetch('{closed}'), fetch('{open}').then(r => r.text().then(t => [r.type, t, r.headers.get('x-hidden'), r.headers.get('content-type')].join()))])
-           .then(([a, b]) => window.out = [a.status, a.reason instanceof TypeError, b.value].join(' '));",
+         const show = r => r.status === 'rejected' ? 'rejected ' + r.reason.name : r.value;
+         Promise.allSettled([
+           fetch('{closed}'),
+           fetch('{open}').then(r => r.text().then(t => [r.type, t, r.headers.get('x-hidden'), r.headers.get('content-type')].join())),
+           fetch('{closed}', {{ mode: 'no-cors' }}).then(r => [r.type, r.status].join()),
+           fetch('{closed}', {{ mode: 'bogus' }}),
+           fetch('{closed}', {{ mode: 'same-origin' }}),
+         ]).then(all => window.out = all.map(show).join(' | '));",
         closed = other.url("closed"),
         open = other.url("open"),
     );
     let out = settle(&mut p, &script, "window.out !== null", "window.out");
-    assert_eq!(out, "rejected true cors,shared,,text/plain");
+    assert_eq!(
+        out,
+        "rejected TypeError | cors,shared,,text/plain | opaque,0 | rejected TypeError | rejected TypeError"
+    );
+    // A CORS request names its origin, a GET included.
+    assert_eq!(other.request("/open").headers["origin"], home.origin());
+    // The bad mode and same-origin never left: two requests, the CORS one
+    // and the no-cors one.
+    assert_eq!(other.requests("/closed").len(), 2);
+}
+
+#[test]
+fn a_request_refused_by_cors_is_let_go() {
+    // The head comes at once, the body later: the request is refused while
+    // its answer is still arriving, from inside its own handler.
+    let other = serve(vec![
+        Reply::ok("/late", "text/plain", "0123456789").split(2, Duration::from_millis(700)),
+    ]);
+    let home = serve(vec![]);
+    let mut p = at(home.url("page"));
+    let script = format!(
+        "window.out = []; window.done = 0;
+         fetch('{late}').then(() => out.push('read'), e => out.push('fetch ' + e.name)).finally(() => done++);
+         const x = new XMLHttpRequest();
+         x.onerror = () => out.push('xhr error');
+         x.onloadend = () => done++;
+         x.open('GET', '{late}'); x.send();",
+        late = other.url("late"),
+    );
+    let out = settle(&mut p, &script, "window.done === 2", "out.sort().join()");
+    assert_eq!(out, "fetch TypeError,xhr error");
+    p.run_until(std::time::Instant::now() + Duration::from_millis(1200));
+    assert!(
+        p.host().requests.borrow().is_empty(),
+        "a refused request is still registered"
+    );
+}
+
+#[test]
+fn a_clone_reads_a_body_still_arriving() {
+    let server = serve(vec![
+        Reply::ok("/stream", "text/plain", "abcdef").split(3, Duration::from_millis(300)),
+    ]);
+    let mut p = at(server.url("page"));
+    let out = settle(
+        &mut p,
+        "window.out = null;
+         fetch('/stream').then(r => { const c = r.clone(); return Promise.all([r.text(), c.text()]) })
+           .then(([a, b]) => window.out = a + ',' + b);",
+        "window.out !== null",
+        "window.out",
+    );
+    assert_eq!(out, "abcdef,abcdef");
 }
 
 #[test]
@@ -274,7 +336,7 @@ fn a_request_nobody_holds_still_finishes() {
     let mut p = at(server.url("page"));
     p.eval(
         "window.done = null;
-         (function () { const x = new XMLHttpRequest(); x.onload = () => window.done = x.responseText; x.open('GET', '/late'); x.send(); })();
+         (function () { const x = new XMLHttpRequest(); x.onload = function () { window.done = this.responseText }; x.open('GET', '/late'); x.send(); })();
          fetch('/late').then(r => r.text()).then(t => window.fetched = t);",
     )
     .unwrap();
@@ -286,4 +348,36 @@ fn a_request_nobody_holds_still_finishes() {
         "window.done + window.fetched",
     );
     assert_eq!(out, "okok");
+}
+
+#[test]
+fn xhr_uploads_keeps_the_engines_headers_and_answers_a_blob() {
+    let server = serve(vec![Reply::ok("/echo-blob", "text/plain", "")]);
+    let mut p = at(server.url("page"));
+    let out = settle(
+        &mut p,
+        "window.out = null; window.log = [];
+         const x = new XMLHttpRequest();
+         for (const t of ['loadstart', 'progress', 'load', 'loadend']) x.upload.addEventListener(t, e => log.push('up-' + t));
+         x.open('POST', '/echo-blob');
+         x.setRequestHeader('User-Agent', 'Chrome/1');
+         x.setRequestHeader('Referer', 'https://x.test/');
+         x.responseType = 'blob';
+         x.onload = () => x.response.text().then(t =>
+           window.out = [x.response instanceof Blob, x.response.size, x.response.type, t].join());
+         x.send('abc');",
+        "window.out !== null",
+        "window.out + ' | ' + log.join(' ')",
+    );
+    assert_eq!(
+        out,
+        "true,3,text/plain,abc | up-loadstart up-progress up-load up-loadend"
+    );
+    let seen = server.request("/echo-blob");
+    assert!(
+        seen.headers["user-agent"].contains("IRCordWeb/"),
+        "{:?}",
+        seen.headers
+    );
+    assert_eq!(seen.headers["referer"], server.url("page").as_str());
 }

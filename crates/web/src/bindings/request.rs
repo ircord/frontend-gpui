@@ -116,13 +116,24 @@ pub(crate) fn make_request<'s>(
         if m == "navigate" {
             return Err(Error::Type("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'.".into()));
         }
-        req.mode = m;
+        req.mode = one_of(m, "RequestMode", &["same-origin", "no-cors", "cors"])?;
+    }
+    for (key, slot, ty, values) in [
+        ("cache", &mut req.cache, "RequestCache", CACHE),
+        ("redirect", &mut req.redirect, "RequestRedirect", REDIRECT),
+        (
+            "referrerPolicy",
+            &mut req.referrer_policy,
+            "ReferrerPolicy",
+            POLICY,
+        ),
+    ] {
+        if let Some(v) = get_string(scope, init, key)? {
+            *slot = one_of(v, ty, values)?;
+        }
     }
     for (key, slot) in [
-        ("cache", &mut req.cache),
-        ("redirect", &mut req.redirect),
         ("referrer", &mut req.referrer),
-        ("referrerPolicy", &mut req.referrer_policy),
         ("integrity", &mut req.integrity),
     ] {
         if let Some(v) = get_string(scope, init, key)? {
@@ -131,6 +142,26 @@ pub(crate) fn make_request<'s>(
     }
     if let Some(k) = get(scope, init, "keepalive")? {
         req.keepalive = k.boolean_value(scope);
+    }
+    // What the engine keeps on the request but does not act on.
+    let ignored = [
+        ("RequestInit.cache", req.cache != "default"),
+        ("RequestInit.redirect", req.redirect != "follow"),
+        ("RequestInit.referrer", req.referrer != "about:client"),
+        (
+            "RequestInit.referrerPolicy",
+            !req.referrer_policy.is_empty(),
+        ),
+        ("RequestInit.integrity", !req.integrity.is_empty()),
+        ("RequestInit.keepalive", req.keepalive),
+    ];
+    for (what, set) in ignored {
+        if set {
+            glue::host(scope)
+                .diagnostics
+                .borrow_mut()
+                .unimplemented(what);
+        }
     }
     if let Some(h) = get(scope, init, "headers")? {
         let pairs = headers::headers_init(scope, h)?;
@@ -195,6 +226,38 @@ fn read<'s>(scope: &mut Scope<'s, '_>, this: PlatformRef, how: Consume) -> Resul
 
 /// `fetch(input, init)`: a promise for the answer's head; its body keeps
 /// arriving into the `Response`.
+const CACHE: &[&str] = &[
+    "default",
+    "no-store",
+    "reload",
+    "no-cache",
+    "force-cache",
+    "only-if-cached",
+];
+const REDIRECT: &[&str] = &["follow", "error", "manual"];
+const POLICY: &[&str] = &[
+    "",
+    "no-referrer",
+    "no-referrer-when-downgrade",
+    "same-origin",
+    "origin",
+    "strict-origin",
+    "origin-when-cross-origin",
+    "strict-origin-when-cross-origin",
+    "unsafe-url",
+];
+
+/// A member of an IDL enum, or the TypeError a browser throws.
+fn one_of(v: String, ty: &str, values: &[&str]) -> Result<String> {
+    if values.contains(&v.as_str()) {
+        Ok(v)
+    } else {
+        Err(Error::Type(format!(
+            "Failed to construct 'Request': The provided value '{v}' is not a valid enum value of type {ty}."
+        )))
+    }
+}
+
 pub(crate) fn fetch<'s>(
     scope: &mut Scope<'s, '_>,
     realm: RealmId,
@@ -243,6 +306,7 @@ pub(crate) fn fetch<'s>(
         body: req.body.as_ref().map(|b| b.borrow().bytes.clone()),
         credentials,
         no_referrer: req.referrer.is_empty() || req.referrer_policy == "no-referrer",
+        cors: req.mode != "no-cors",
     };
     let pending = Rc::new(RefCell::new(Some(v8::Global::new(scope, resolver))));
     let body: Rc<RefCell<Option<Body>>> = Rc::default();
@@ -273,7 +337,7 @@ pub(crate) fn fetch<'s>(
             } => {
                 if cross
                     && !is_blob
-                    && mode == "cors"
+                    && mode != "no-cors"
                     && !fetch::cors_allows(&headers, &origin, with_credentials)
                 {
                     if let Some(id) = own_id.get() {

@@ -655,7 +655,7 @@ fn emit_glue(b: &mut String, model: &Model, iface: &Interface) {
             }
             Member::PairIterable => {
                 // One function lists the pairs; the iteration methods are
-                // the runtime's (`glue::pair_iteration`).
+                // the runtime's (`glue::pair_iterator`, `glue::pair_for_each`).
                 let fname = format!("__pairs_{name}");
                 let _ = writeln!(
                     b,
