@@ -12,10 +12,14 @@
 //! `IRCORD_WEB_VIDEO` picks the video (default: YouTube's own developer
 //! sample), `IRCORD_WEB_SECONDS` how long to run (default 60),
 //! `IRCORD_WEB_REPORT` a file to write the report to as well.
+//! `IRCORD_WEB_MSE=count` gives the page the byte-counting `MediaSource`
+//! (`ircord_web::media::MediaMode::Counting`), the attestation gate's
+//! measurement; without it the player takes its plain media URL.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
+use ircord_web::media::MediaMode;
 use ircord_web::protocol::FromEngine;
 use ircord_web::{Config, Page};
 use url::Url;
@@ -29,7 +33,15 @@ fn player_boot() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
     let url = Url::parse(&format!("https://www.youtube.com/embed/{video}")).unwrap();
-    let mut page = Page::new(Config::default()).expect("a page");
+    let media = match std::env::var("IRCORD_WEB_MSE").as_deref() {
+        Ok("count") => MediaMode::Counting,
+        _ => MediaMode::Plain,
+    };
+    let mut page = Page::new(Config {
+        media,
+        ..Config::default()
+    })
+    .expect("a page");
     let started = Instant::now();
     page.load(url.clone());
     let mut outbox = Vec::new();
@@ -48,6 +60,11 @@ fn player_boot() {
         r,
         "scripts run {}, failed {}",
         d.scripts_run, d.scripts_failed
+    );
+    let _ = writeln!(
+        r,
+        "media mode {media:?}: {} media bytes fetched or appended",
+        d.media_bytes
     );
     let statuses: Vec<String> = d.protection.iter().map(u64::to_string).collect();
     let _ = writeln!(

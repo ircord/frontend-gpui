@@ -143,6 +143,9 @@ pub struct Diagnostics {
     /// Every request, in order.
     pub requests: Vec<RequestLog>,
     pub protection: Vec<u64>,
+    /// Media bytes the page fetched for a media element or appended to a
+    /// source buffer: counted, never kept (`crate::media`).
+    pub media_bytes: u64,
     /// What the engine left out on purpose (module scripts, frame loads).
     pub skipped: Vec<String>,
 }

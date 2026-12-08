@@ -204,4 +204,13 @@ impl WindowImpl for Impl {
     fn blur(_scope: &mut Scope<'_, '_>, _this: RealmId) -> Result<()> {
         Ok(())
     }
+
+    fn fetch<'s>(
+        scope: &mut Scope<'s, '_>,
+        this: RealmId,
+        input: Value<'s>,
+        init: Value<'s>,
+    ) -> Result<Value<'s>> {
+        super::request::fetch(scope, this, input, init)
+    }
 }
