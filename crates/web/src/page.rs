@@ -128,6 +128,8 @@ impl Page {
             timer_nesting: Default::default(),
             collected: Default::default(),
             security_token: RefCell::new(None),
+            viewport: Default::default(),
+            state: RefCell::new(HashMap::new()),
         });
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
@@ -419,7 +421,10 @@ impl Page {
     }
 
     fn wants_frame(&self) -> bool {
-        !self.host.frame_callbacks.borrow().is_empty() || self.host.dom.borrow().has_mutations()
+        !self.host.frame_callbacks.borrow().is_empty()
+            || self.host.dom.borrow().has_mutations()
+            || crate::bindings::resize_observer::pending(&self.host)
+            || crate::bindings::intersection_observer::pending(&self.host)
     }
 
     fn handle(&mut self, w: Wake) {
@@ -506,15 +511,17 @@ impl Page {
                 width,
                 height,
                 scale,
-            } => self
-                .host
-                .renderer
-                .borrow_mut()
-                .set_viewport(crate::render::Viewport {
+            } => {
+                let viewport = crate::render::Viewport {
                     width,
                     height,
                     scale,
-                }),
+                };
+                self.host.renderer.borrow_mut().set_viewport(viewport);
+                if self.host.viewport.replace(viewport) != viewport {
+                    crate::bindings::window::resized(&self.host, self.top);
+                }
+            }
             ToEngine::Quit => self.closed = true,
             other => crate::input::queue(&self.host, self.top, other),
         }
@@ -638,9 +645,23 @@ impl Page {
         }
         let doc = self.document();
         let mutations = self.host.dom.borrow_mut().take_mutations();
+        {
+            let dom = self.host.dom.borrow();
+            self.host
+                .renderer
+                .borrow_mut()
+                .update(&dom, doc, &mutations);
+        }
+        // Then the observers, which read the layout just made; what their
+        // callbacks change is drawn at the next frame.
+        let top = self.top;
+        self.enter(top, |scope| {
+            crate::bindings::resize_observer::update(scope);
+            crate::bindings::intersection_observer::update(scope);
+            scope.perform_microtask_checkpoint();
+        });
         let dom = self.host.dom.borrow();
         let mut renderer = self.host.renderer.borrow_mut();
-        renderer.update(&dom, doc, &mutations);
         if let Some(p) = renderer.paint(&dom) {
             drop(renderer);
             drop(dom);
@@ -666,7 +687,7 @@ impl Drop for Page {
         self.host.requests.borrow_mut().clear();
         self.host.objects.borrow_mut().clear();
         *self.host.security_token.borrow_mut() = None;
-        crate::fetch::drop_state(&mut self.isolate);
+        self.host.state.borrow_mut().clear();
         self.isolate.remove_slot::<Rc<Host>>();
     }
 }

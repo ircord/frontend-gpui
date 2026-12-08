@@ -121,10 +121,36 @@ pub enum Mutation {
     Data(NodeId),
 }
 
+/// A change as `MutationObserver` reports it, with what it replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    ChildList {
+        target: NodeId,
+        added: Vec<NodeId>,
+        removed: Vec<NodeId>,
+        previous: Option<NodeId>,
+        next: Option<NodeId>,
+    },
+    Attribute {
+        target: NodeId,
+        name: QualName,
+        old: Option<String>,
+    },
+    CharacterData {
+        target: NodeId,
+        old: String,
+    },
+}
+
 #[derive(Default)]
 pub struct Dom {
     nodes: Vec<Node>,
     mutations: Vec<Mutation>,
+    /// Kept only while [`Dom::record`] is set: while some
+    /// `MutationObserver` observes, which takes them
+    /// ([`Dom::take_records`]).
+    records: Vec<Record>,
+    record: bool,
 }
 
 impl Dom {
@@ -263,6 +289,29 @@ impl Dom {
         !self.mutations.is_empty()
     }
 
+    /// Keep [`Record`]s from now on (`true`), or stop and drop them.
+    pub fn record(&mut self, on: bool) {
+        self.record = on;
+        if !on {
+            self.records.clear();
+        }
+    }
+
+    pub fn has_records(&self) -> bool {
+        !self.records.is_empty()
+    }
+
+    pub fn take_records(&mut self) -> Vec<Record> {
+        std::mem::take(&mut self.records)
+    }
+
+    fn note(&mut self, r: impl FnOnce(&Self) -> Record) {
+        if self.record {
+            let r = r(self);
+            self.records.push(r);
+        }
+    }
+
     // Tree reading.
 
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
@@ -367,6 +416,14 @@ impl Dom {
 
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
         let qual = QualName::new(None, ns!(), LocalName::from(name));
+        if self.node(id).element().is_none() {
+            return;
+        }
+        self.note(|d| Record::Attribute {
+            target: id,
+            name: qual.clone(),
+            old: d.attribute(id, name).map(str::to_string),
+        });
         let Some(e) = self.element_mut(id) else {
             return;
         };
@@ -389,9 +446,18 @@ impl Dom {
         let Some(e) = self.element_mut(id) else {
             return;
         };
-        let before = e.attrs.len();
+        let old = e
+            .attrs
+            .iter()
+            .find(|a| a.name == qual)
+            .map(|a| a.value.clone());
         e.attrs.retain(|a| a.name != qual);
-        if e.attrs.len() != before {
+        if let Some(old) = old {
+            self.note(|_| Record::Attribute {
+                target: id,
+                name: qual.clone(),
+                old: Some(old),
+            });
             self.mutations.push(Mutation::Attribute {
                 node: id,
                 name: qual,
@@ -402,6 +468,7 @@ impl Dom {
 
     /// Set a text, comment or processing instruction's data.
     pub fn set_data(&mut self, id: NodeId, value: &str) {
+        self.note_data(id);
         match &mut self.node_mut(id).data {
             NodeData::Text(t) | NodeData::Comment(t) => *t = value.to_string(),
             NodeData::ProcessingInstruction { data, .. } => *data = value.to_string(),
@@ -431,6 +498,17 @@ impl Dom {
         }
     }
 
+    /// Note the data of a text, comment or processing instruction before
+    /// it changes.
+    fn note_data(&mut self, id: NodeId) {
+        let old = match &self.node(id).data {
+            NodeData::Text(t) | NodeData::Comment(t) => t.clone(),
+            NodeData::ProcessingInstruction { data, .. } => data.clone(),
+            _ => return,
+        };
+        self.note(|_| Record::CharacterData { target: id, old });
+    }
+
     // Tree changes.
 
     /// Take `id` out of its parent, if it has one.
@@ -442,6 +520,13 @@ impl Dom {
             let n = self.node(id);
             (n.prev_sibling, n.next_sibling)
         };
+        self.note(|_| Record::ChildList {
+            target: parent,
+            added: Vec::new(),
+            removed: vec![id],
+            previous: prev,
+            next,
+        });
         match prev {
             Some(p) => self.node_mut(p).next_sibling = next,
             None => self.node_mut(parent).first_child = next,
@@ -488,6 +573,13 @@ impl Dom {
             Some(b) => self.node(b).prev_sibling,
             None => self.node(parent).last_child,
         };
+        self.note(|_| Record::ChildList {
+            target: parent,
+            added: vec![node],
+            removed: Vec::new(),
+            previous: prev,
+            next: before,
+        });
         {
             let n = self.node_mut(node);
             n.parent = Some(parent);
@@ -520,9 +612,12 @@ impl Dom {
     /// parser's way of adding text).
     pub fn append_text(&mut self, parent: NodeId, text: &str) {
         if let Some(last) = self.node(parent).last_child
-            && let NodeData::Text(t) = &mut self.node_mut(last).data
+            && matches!(self.node(last).data, NodeData::Text(_))
         {
-            t.push_str(text);
+            self.note_data(last);
+            if let NodeData::Text(t) = &mut self.node_mut(last).data {
+                t.push_str(text);
+            }
             self.mutations.push(Mutation::Data(last));
             return;
         }
@@ -538,9 +633,12 @@ impl Dom {
             return;
         };
         if let Some(prev) = self.node(sibling).prev_sibling
-            && let NodeData::Text(t) = &mut self.node_mut(prev).data
+            && matches!(self.node(prev).data, NodeData::Text(_))
         {
-            t.push_str(text);
+            self.note_data(prev);
+            if let NodeData::Text(t) = &mut self.node_mut(prev).data {
+                t.push_str(text);
+            }
             self.mutations.push(Mutation::Data(prev));
             return;
         }

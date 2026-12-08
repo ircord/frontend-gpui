@@ -63,7 +63,7 @@ impl EventImpl for Impl {
     }
 
     fn get_src_element(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<Option<PlatformRef>> {
-        Self::get_target(scope, this)
+        <Impl as EventImpl>::get_target(scope, this)
     }
 
     fn get_current_target(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<Option<PlatformRef>> {

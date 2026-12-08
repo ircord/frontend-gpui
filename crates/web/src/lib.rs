@@ -14,8 +14,10 @@
 //! cannot play honestly it asks the app for the link card
 //! (`FromEngine::Fallback`), never for a workaround.
 
+pub mod base64;
 pub mod bindings;
 pub mod child;
+pub mod clone;
 pub mod dom;
 pub mod events;
 pub mod fetch;
@@ -24,6 +26,7 @@ pub mod html;
 pub mod input;
 pub mod js;
 pub mod media;
+pub mod media_query;
 pub mod net;
 pub mod page;
 pub mod render;

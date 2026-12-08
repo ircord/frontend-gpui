@@ -4,7 +4,7 @@
 //! Nothing here may be borrowed across a call into script: script can call
 //! back into any binding, which borrows again.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
@@ -17,7 +17,7 @@ use crate::events::{Listener, Target};
 use crate::js::glue::PlatformRef;
 use crate::net::{Net, NetEvent, Request, RequestId};
 use crate::protocol::{FromEngine, ToEngine};
-use crate::render::Renderer;
+use crate::render::{Renderer, Viewport};
 
 /// A realm: one global, one document, one JavaScript context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -231,6 +231,11 @@ pub struct Host {
     /// Shared by every realm: they are all the page's own origin or
     /// `about:blank` frames of it, which may reach each other.
     pub security_token: RefCell<Option<v8::Global<v8::Value>>>,
+    /// The size the app shows the page at (`ToEngine::Viewport`).
+    pub viewport: Cell<Viewport>,
+    /// What a binding keeps for the whole page, one value per type
+    /// ([`Host::state`]).
+    pub state: RefCell<HashMap<TypeId, Rc<dyn Any>>>,
 }
 
 impl Host {
@@ -382,6 +387,22 @@ impl Host {
         if !seen && objects.len() == r.id as usize + 1 {
             objects.pop();
         }
+    }
+
+    /// The page's one `T`, made the first time it is asked for. A binding
+    /// keeps its page-wide state here (observers, storage, timing entries)
+    /// instead of in a field of its own; `T` holds its own cells.
+    pub fn state<T: Default + 'static>(&self) -> Rc<T> {
+        let id = TypeId::of::<T>();
+        if let Some(s) = self.state.borrow().get(&id) {
+            return s
+                .clone()
+                .downcast::<T>()
+                .expect("state is kept by its type");
+        }
+        let s = Rc::new(T::default());
+        self.state.borrow_mut().insert(id, s.clone());
+        s
     }
 
     /// Milliseconds since the page began (`performance.now()`).

@@ -200,7 +200,7 @@ pub struct MediaState {
 }
 
 pub fn state(scope: &mut Scope<'_, '_>) -> Rc<RefCell<MediaState>> {
-    fetch::slot::<MediaState>(scope)
+    glue::host(scope).state::<RefCell<MediaState>>()
 }
 
 /// Run `f` on the element's state, made on first use.

@@ -69,7 +69,7 @@ pub fn string<'s>(scope: &v8::PinScope<'s, '_, ()>, s: &str) -> v8::Local<'s, v8
     v8::String::new(scope, s).unwrap_or_else(|| v8::String::empty(scope))
 }
 
-fn throw(scope: &mut Scope<'_, '_>, e: Error) {
+pub fn throw(scope: &mut Scope<'_, '_>, e: Error) {
     let exception = match e {
         Error::Thrown => return,
         Error::Type(m) => {
@@ -92,7 +92,7 @@ fn throw(scope: &mut Scope<'_, '_>, e: Error) {
 
 /// A `DOMException` when the realm has the interface, else an `Error`
 /// with the name set.
-fn dom_exception<'s>(scope: &mut Scope<'s, '_>, kind: &str, message: &str) -> Value<'s> {
+pub fn dom_exception<'s>(scope: &mut Scope<'s, '_>, kind: &str, message: &str) -> Value<'s> {
     let global = scope.get_current_context().global(scope);
     let key = name(scope, "DOMException");
     let msg = string(scope, message);
@@ -122,6 +122,9 @@ pub fn finish<'s>(
         Ok(v) => rv.set(v),
         Err(e) => throw(scope, e),
     }
+    // What the call changed in the tree goes to the mutation observers
+    // now, while the tree is as the change left it.
+    crate::bindings::mutation_observer::after_call(scope);
 }
 
 /// An indexed getter's answer.
