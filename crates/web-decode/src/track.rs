@@ -9,6 +9,11 @@
 //! coded frame of a media segment, given to [`crate::Player::push`] in decode
 //! order. Times are seconds on the presentation timeline, after
 //! `timestampOffset`, as the specification's track buffers hold them.
+//!
+//! The source buffers ask [`crate::Player::need`] and answer with
+//! [`crate::Player::push`] on the thread that also seeks the player (the
+//! media element's), so an answer never crosses a seek: a [`crate::Need`]
+//! carries no generation. Feeding from another thread needs one added.
 
 use std::sync::Arc;
 

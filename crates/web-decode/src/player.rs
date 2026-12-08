@@ -4,7 +4,9 @@
 //! - Each track decodes on its own thread. Video pictures are turned into
 //!   BGRA at the size asked for and wait in a short queue; a picture that
 //!   is already late is decoded (later pictures need it) but not converted,
-//!   and counted as dropped.
+//!   and counted as dropped, unless it is the newest there is and nothing
+//!   waits to be shown: a decoder slower than the video then shows fewer
+//!   pictures rather than none.
 //! - The sound is the clock: the frames the sound card has taken, from the
 //!   time of the first sample played ([`ircord_platform::audio::Stream`]).
 //!   Without sound, or once it has ended, a wall clock that waits while no
@@ -13,9 +15,10 @@
 //! - A seek empties everything, restarts the decoders and holds the clock at
 //!   the target until the first picture there is ready.
 //!
-//! The media element drives it through `ircord_platform::video::Video`, as
-//! it drives the system's player for a plain URL. The source buffers feed it
-//! by asking [`Player::need`] and answering with [`Player::push`].
+//! The media element is to drive it through `ircord_platform::video::Video`,
+//! as it drives the system's player for a plain URL, and the source buffers
+//! to feed it by asking [`Player::need`] and answering with [`Player::push`]
+//! (see `track.rs` for what that assumes of them).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -45,7 +48,9 @@ pub enum Sound {
     Null,
 }
 
-/// What a track asks to be fed with next.
+/// What a track asks to be fed with next. It holds until the next seek: the
+/// answer is pushed from the thread that seeks (see `track.rs`), so no push
+/// meant for before a seek arrives after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Need {
     /// The time to feed from.
@@ -69,6 +74,9 @@ const PRESENT_EVERY: Duration = Duration::from_millis(4);
 /// A gap in the sound longer than this is filled with silence, an overlap
 /// longer than this cut.
 const GAP: f64 = 0.02;
+/// The most silence a gap is filled with, in seconds; the clock jumps the
+/// rest.
+const MOST_SILENCE: f64 = 1.0;
 
 /// A decoded picture, converted.
 struct Picture {
@@ -136,6 +144,12 @@ struct Inner {
     muted: bool,
     decoded: u64,
     dropped: u64,
+    /// The most a picture was shown after its time, in seconds.
+    #[cfg(test)]
+    latest: f64,
+    /// Added to every video decode, to play a slow processor.
+    #[cfg(test)]
+    slow: Duration,
     closing: bool,
 }
 
@@ -177,8 +191,11 @@ impl Shared {
 
     /// The card plays while the player does, once the first picture is up
     /// (at the start and after a seek): sound and picture start together.
+    /// After an error it stays silent.
     fn gate_sound(&self, inner: &Inner) {
-        let held = !inner.playing || (inner.video.track.is_some() && !ready(inner));
+        let held = !inner.playing
+            || inner.error.is_some()
+            || (inner.video.track.is_some() && !ready(inner));
         self.with_sound(|s| s.set_paused(held));
     }
 
@@ -202,7 +219,7 @@ pub struct Player {
 
 impl Player {
     /// A player whose pictures are at most `picture_box` (width, height).
-    pub fn new(sound: Sound, picture_box: (u32, u32)) -> Self {
+    pub fn new(sound: Sound, picture_box: (u32, u32)) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 video: Lane::default(),
@@ -233,6 +250,10 @@ impl Player {
                 muted: false,
                 decoded: 0,
                 dropped: 0,
+                #[cfg(test)]
+                latest: 0.0,
+                #[cfg(test)]
+                slow: Duration::ZERO,
                 closing: false,
             }),
             work: Condvar::new(),
@@ -243,14 +264,14 @@ impl Player {
             std::thread::Builder::new()
                 .name("ircord-web-present".into())
                 .spawn(move || present(&shared))
-                .expect("a thread to show pictures")
+                .map_err(|e| e.to_string())?
         };
-        Self {
+        Ok(Self {
             shared,
             sound,
             output: None,
             threads: vec![present],
-        }
+        })
     }
 
     /// Add a track, or change the codec of the one of its kind (a new
@@ -321,9 +342,13 @@ impl Player {
     }
 
     /// What `kind`'s track wants next, if it wants anything: the source
-    /// buffer answers with [`Player::push`].
+    /// buffer answers with [`Player::push`]. Nothing after the end of the
+    /// stream or an error.
     pub fn need(&self, kind: Kind) -> Option<Need> {
         let inner = self.shared.lock();
+        if inner.error.is_some() || inner.end_of_stream {
+            return None;
+        }
         let lane = match kind {
             Kind::Video => &inner.video,
             Kind::Audio => &inner.audio,
@@ -342,9 +367,24 @@ impl Player {
         })
     }
 
-    /// One coded frame of `kind`'s track, in decode order.
+    /// One coded frame of `kind`'s track, in decode order. After the end
+    /// of the stream it takes the end back (an append after
+    /// `endOfStream()`): the clock waits at the end for what comes.
     pub fn push(&self, kind: Kind, sample: Sample) {
         let mut inner = self.shared.lock();
+        if inner.end_of_stream {
+            inner.end_of_stream = false;
+            if inner.sound_ended {
+                // The sound starts its clock again from the first sample
+                // pushed; the card is empty, and counts from nothing.
+                let at = self.shared.clock(&inner);
+                inner.sound_ended = false;
+                inner.sound_base = None;
+                inner.base = at;
+                inner.wall = None;
+                self.shared.with_sound(|s| s.clear());
+            }
+        }
         let lane = match kind {
             Kind::Video => &mut inner.video,
             Kind::Audio => &mut inner.audio,
@@ -489,6 +529,9 @@ impl Video for Player {
     fn position(&self) -> Duration {
         let inner = self.shared.lock();
         let mut t = self.shared.clock(&inner).max(0.0);
+        if ended(&self.shared, &inner) {
+            t = end_time(&inner);
+        }
         if let Some(d) = inner.duration {
             t = t.min(d);
         }
@@ -562,6 +605,15 @@ fn wall_past_end(shared: &Shared, inner: &Inner) -> bool {
     shared.clock(inner) >= inner.video.fed_until - 1e-3
 }
 
+/// The end of what was fed: the position once ended.
+fn end_time(inner: &Inner) -> f64 {
+    [&inner.video, &inner.audio]
+        .into_iter()
+        .filter(|lane| lane.track.is_some() && lane.fed)
+        .map(|lane| lane.fed_until)
+        .fold(0.0, f64::max)
+}
+
 /// Playing, but out of input to play.
 fn starving(shared: &Shared, inner: &Inner) -> bool {
     if inner.end_of_stream {
@@ -586,7 +638,7 @@ fn decode_video(shared: &Shared) {
     loop {
         let mut inner = shared.lock();
         loop {
-            if inner.closing {
+            if inner.closing || inner.error.is_some() {
                 return;
             }
             let room = inner.pictures.len() < PICTURES;
@@ -614,7 +666,8 @@ fn decode_video(shared: &Shared) {
             continue;
         }
         let Some(d) = decoder.as_mut() else {
-            return;
+            drop(inner);
+            return fail(shared, "a video sample came before its track".into());
         };
         if inner.generation != generation {
             generation = inner.generation;
@@ -622,6 +675,8 @@ fn decode_video(shared: &Shared) {
             d.flush();
             continue;
         }
+        #[cfg(test)]
+        let slow = inner.slow;
         let sample = inner.video.input.pop_front();
         inner.video.busy = true;
         drop(inner);
@@ -629,6 +684,8 @@ fn decode_video(shared: &Shared) {
             Some(s) => d.send(&s.data, (s.pts * 1e6).round() as i64),
             None => Ok(()),
         };
+        #[cfg(test)]
+        std::thread::sleep(slow);
         let frame_length = sample.as_ref().map(|s| s.duration).unwrap_or(0.0);
         let result = result.and_then(|()| take_pictures(shared, d, generation, frame_length));
         let mut inner = shared.lock();
@@ -644,52 +701,83 @@ fn decode_video(shared: &Shared) {
 }
 
 /// Every picture the decoder has ready, converted and queued unless late.
+/// Of late pictures only the newest is kept, and only when nothing waits
+/// to be shown: a decoder slower than the video shows fewer pictures, not
+/// none.
 fn take_pictures(
     shared: &Shared,
     decoder: &mut VideoDecoder,
     generation: u64,
     frame_length: f64,
 ) -> Result<(), String> {
+    let mut late: Option<crate::codec::Picture> = None;
     while let Some(p) = decoder.picture()? {
         let pts = p.pts() as f64 / 1e6;
-        let (size, picture_box, late) = {
+        {
             let mut inner = shared.lock();
             if inner.generation != generation {
                 return Ok(());
             }
             inner.decoded += 1;
             let clock = shared.clock(&inner);
-            let before_seek = inner.seek_to.is_some_and(|t| pts + frame_length / 2.0 < t);
+            if inner.seek_to.is_some_and(|t| pts + frame_length / 2.0 < t) {
+                // Before a seek's target: never shown.
+                continue;
+            }
             let running = inner.playing && ready(&inner);
-            let late = before_seek || (running && pts + frame_length.max(0.001) < clock);
-            if late && !before_seek {
+            if late.take().is_some() {
                 inner.dropped += 1;
             }
-            (p.size(), inner.picture_box, late)
-        };
-        if late {
-            continue;
+            if running && pts + frame_length.max(0.001) < clock {
+                late = Some(p);
+                continue;
+            }
         }
-        let Some(yuv) = p.yuv() else {
-            return Err("the video's pictures are not 8-bit".into());
-        };
-        let (w, h) = picture::fit(size.0, size.1, picture_box.0, picture_box.1);
-        let bgra = picture::to_bgra(&yuv, w, h);
+        queue_picture(shared, generation, &p)?;
+    }
+    if let Some(p) = late {
         let mut inner = shared.lock();
         if inner.generation != generation {
             return Ok(());
         }
-        inner.natural = Some(size);
-        inner.pictures.push_back(Picture {
-            pts,
-            frame: Frame {
-                width: w,
-                height: h,
-                bgra,
-                serial: 0,
-            },
-        });
+        if !inner.pictures.is_empty() {
+            inner.dropped += 1;
+            return Ok(());
+        }
+        drop(inner);
+        queue_picture(shared, generation, &p)?;
     }
+    Ok(())
+}
+
+/// A picture converted to the size asked for and queued to be shown.
+fn queue_picture(
+    shared: &Shared,
+    generation: u64,
+    p: &crate::codec::Picture,
+) -> Result<(), String> {
+    let pts = p.pts() as f64 / 1e6;
+    let size = p.size();
+    let picture_box = shared.lock().picture_box;
+    let Some(yuv) = p.yuv() else {
+        return Err("the video's pictures are not 8-bit".into());
+    };
+    let (w, h) = picture::fit(size.0, size.1, picture_box.0, picture_box.1);
+    let bgra = picture::to_bgra(&yuv, w, h);
+    let mut inner = shared.lock();
+    if inner.generation != generation {
+        return Ok(());
+    }
+    inner.natural = Some(size);
+    inner.pictures.push_back(Picture {
+        pts,
+        frame: Frame {
+            width: w,
+            height: h,
+            bgra,
+            serial: 0,
+        },
+    });
     Ok(())
 }
 
@@ -701,7 +789,7 @@ fn decode_audio(shared: &Shared) {
     loop {
         let mut inner = shared.lock();
         loop {
-            if inner.closing {
+            if inner.closing || inner.error.is_some() {
                 return;
             }
             let ahead = shared
@@ -741,7 +829,8 @@ fn decode_audio(shared: &Shared) {
             continue;
         }
         let Some(d) = decoder.as_mut() else {
-            return;
+            drop(inner);
+            return fail(shared, "an audio sample came before its track".into());
         };
         if inner.generation != generation {
             generation = inner.generation;
@@ -769,7 +858,9 @@ fn decode_audio(shared: &Shared) {
 }
 
 /// Decoded samples presented from `pts` to the card: the part before a
-/// seek's target cut off, gaps filled with silence and overlaps cut.
+/// seek's target cut off, gaps filled with silence (up to
+/// [`MOST_SILENCE`]; the clock jumps the rest when the samples are queued,
+/// not when they are heard) and overlaps cut.
 fn queue_sound(
     shared: &Shared,
     generation: u64,
@@ -804,7 +895,14 @@ fn queue_sound(
         Some(_) => {
             let next = inner.sound_next;
             if pts > next + GAP {
-                silence = ((pts - next) * rate_f).round() as usize;
+                let gap = pts - next;
+                let fill = gap.min(MOST_SILENCE);
+                silence = (fill * rate_f).round() as usize;
+                if gap > fill {
+                    let jump = gap - fill;
+                    inner.sound_base = inner.sound_base.map(|b| b + jump);
+                    inner.sound_next += jump;
+                }
             } else if pts < next - GAP {
                 let by = next - pts;
                 cut(&mut pcm, &mut pts, by);
@@ -828,10 +926,15 @@ fn queue_sound(
     });
 }
 
+/// Playback stops for good: the sound is held, nothing more is asked for,
+/// and the other track's thread ends too.
 fn fail(shared: &Shared, error: String) {
     log::warn!("web video: {error}");
     let mut inner = shared.lock();
     inner.error.get_or_insert(error);
+    shared.gate_sound(&inner);
+    drop(inner);
+    shared.work.notify_all();
 }
 
 /// The presenting thread: shows each picture when the clock reaches it.
@@ -878,6 +981,10 @@ fn present(shared: &Shared) {
                 due = inner.pictures.pop_front();
             }
             if let Some(p) = due {
+                #[cfg(test)]
+                {
+                    inner.latest = inner.latest.max(clock - p.pts);
+                }
                 show(&mut inner, p);
                 shown = true;
             }
@@ -887,9 +994,13 @@ fn present(shared: &Shared) {
             shared.gate_sound(&inner);
         }
         // The wall clock runs while playing without sound and a picture
-        // is there to show next; it waits when none is.
+        // is there to show next; it waits when none is, and stops at the
+        // end.
         let wall_clock = inner.audio.track.is_none() || inner.sound_ended;
-        if wall_clock {
+        if ended(shared, &inner) {
+            shared.hold_wall(&mut inner);
+            inner.base = end_time(&inner);
+        } else if wall_clock {
             let waiting = inner.pictures.is_empty() && !inner.end_of_stream;
             if inner.playing && (ready(&inner) || inner.video.track.is_none()) && !waiting {
                 if inner.wall.is_none() {
@@ -959,8 +1070,12 @@ mod tests {
     }
 
     /// The AV1 conformance stream with film grain (10 frames, 352 × 288,
-    /// 30 a second) and half a second of Opus.
-    fn av1_and_opus(picture_box: (u32, u32)) -> (Player, Feeder) {
+    /// 30 a second) and half a second of Opus. Holds the AV1 lock
+    /// ([`testdata::one_av1_decoder`]) as long as the player lives.
+    fn av1_and_opus(
+        picture_box: (u32, u32),
+    ) -> (Player, Feeder, std::sync::MutexGuard<'static, ()>) {
+        let one = testdata::one_av1_decoder();
         let video = testdata::ivf("av1-1-b8-23-film_grain-50.ivf");
         let audio: Vec<Sample> = crate::opus::tests::sine_packets(440.0, 25)
             .into_iter()
@@ -972,7 +1087,7 @@ mod tests {
                 data: data.into(),
             })
             .collect();
-        let mut player = Player::new(Sound::Null, picture_box);
+        let mut player = Player::new(Sound::Null, picture_box).unwrap();
         assert_eq!(
             player.add_track(Track::new(Codec::Av1, Vec::new())),
             Ok(Kind::Video)
@@ -990,13 +1105,14 @@ mod tests {
             next: [0, 0],
             ended: false,
         };
-        (player, feeder)
+        (player, feeder, one)
     }
 
-    /// Runs `step` every 2 ms, feeding, until it says stop or 5 s pass.
+    /// Runs `step` every 2 ms, feeding, until it says stop. The limit is
+    /// only against a hang: no test here counts on a fast processor.
     fn run(p: &Player, f: &mut Feeder, mut step: impl FnMut(&Player) -> bool) {
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(5) {
+        while started.elapsed() < Duration::from_secs(30) {
             f.feed(p);
             if !step(p) {
                 return;
@@ -1006,9 +1122,28 @@ mod tests {
         panic!("timed out in state {:?}", p.state());
     }
 
+    /// Waits until the position stops moving (what the card already took
+    /// counted), and returns it.
+    fn settled_position(p: &Player) -> Duration {
+        let started = Instant::now();
+        let mut last = p.position();
+        loop {
+            std::thread::sleep(Duration::from_millis(40));
+            let now = p.position();
+            if now == last || started.elapsed() > Duration::from_secs(10) {
+                return now;
+            }
+            last = now;
+        }
+    }
+
+    fn latest(p: &Player) -> f64 {
+        p.shared.lock().latest
+    }
+
     #[test]
     fn plays_picture_and_sound_in_step_to_the_end() {
-        let (p, mut f) = av1_and_opus((64, 64));
+        let (p, mut f, _one) = av1_and_opus((64, 64));
         // The first picture comes before playing (the element's
         // HAVE_CURRENT_DATA); the player is ready once a few more are
         // decoded, and the clock waits for that.
@@ -1023,27 +1158,29 @@ mod tests {
         p.play();
         let mut serial = first.serial;
         let mut shown = vec![0.0];
-        let mut worst: f64 = 0.0;
+        let mut early: f64 = 0.0;
         run(&p, &mut f, |p| {
             if let Some(frame) = p.frame(serial) {
                 serial = frame.serial;
                 let at = p.picture_time().unwrap();
+                // Read after the picture went up, so a slow test only makes
+                // the clock look later, never earlier.
                 let clock = p.position().as_secs_f64();
-                worst = worst.max((clock - at).abs());
+                early = early.max(at - clock);
                 shown.push(at);
             }
             p.state() != State::Ended
         });
-        // Every picture, in order, each shown within a frame of the sound.
+        // Every picture, in order, none before the sound reaches it and
+        // none much after (as the presenting thread measured it).
         assert!(shown.windows(2).all(|w| w[1] > w[0]), "{shown:?}");
         let (decoded, dropped) = p.quality();
         assert_eq!(decoded, 10);
         assert_eq!(shown.len() as u64 + dropped, 10, "{shown:?}");
         assert!(dropped <= 2, "{dropped} dropped");
-        assert!(
-            worst < 1.0 / 30.0 + 0.015,
-            "a picture was {worst:.3} s off the sound"
-        );
+        assert!(early <= 0.003, "a picture came {early:.3} s early");
+        let late = latest(&p);
+        assert!(late < 0.1, "a picture came {late:.3} s late");
         // The end is the sound's end, half a second in.
         let end = p.position().as_secs_f64();
         assert!((0.45..=0.5).contains(&end), "ended at {end}");
@@ -1052,10 +1189,13 @@ mod tests {
 
     #[test]
     fn a_seek_restarts_at_the_key_frame_and_shows_the_target() {
-        let (p, mut f) = av1_and_opus((64, 64));
+        let (p, mut f, _one) = av1_and_opus((64, 64));
         run(&p, &mut f, |p| p.frame(0).is_none());
         p.play();
         run(&p, &mut f, |p| p.position() < Duration::from_millis(60));
+        // Paused, so the position after the seek is exact however long the
+        // test takes to look.
+        p.pause();
         p.seek(Duration::from_millis(200));
         assert_eq!((p.seeks_asked(), p.seeks_done()), (Some(1), Some(0)));
         assert_eq!(p.state(), State::Loading);
@@ -1073,14 +1213,15 @@ mod tests {
         let at = p.picture_time().unwrap();
         assert!((0.2 - 1.0 / 60.0..0.25).contains(&at), "showed {at}");
         let pos = p.position().as_secs_f64();
-        assert!((0.2..0.26).contains(&pos), "at {pos}");
+        assert!((0.2..0.201).contains(&pos), "at {pos}");
+        p.play();
         run(&p, &mut f, |p| p.state() != State::Ended);
         assert!(p.position() >= Duration::from_millis(450));
     }
 
     #[test]
     fn without_sound_a_wall_clock_paces_the_pictures() {
-        let mut p = Player::new(Sound::Null, (32, 32));
+        let mut p = Player::new(Sound::Null, (32, 32)).unwrap();
         p.add_track(Track::new(Codec::Vp9, Vec::new())).unwrap();
         let mut f = Feeder {
             video: testdata::ivf("vp9-176x144.ivf"),
@@ -1093,22 +1234,30 @@ mod tests {
         p.play();
         run(&p, &mut f, |p| p.state() != State::Ended);
         let took = started.elapsed().as_secs_f64();
-        // Twelve pictures at 30 a second.
-        assert!((0.35..1.0).contains(&took), "took {took}");
-        let end = p.position().as_secs_f64();
-        assert!((0.38..0.42).contains(&end), "ended at {end}");
+        // Twelve pictures at 30 a second: not faster (the upper limit is
+        // only against a clock that never stops waiting).
+        assert!((0.35..10.0).contains(&took), "took {took}");
+        // The clock stops at the end of the last picture, and stays.
+        let end = p.position();
+        assert!(
+            (0.38..=0.4).contains(&end.as_secs_f64()),
+            "ended at {end:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(p.position(), end);
+        assert_eq!(p.need(Kind::Video), None, "nothing asked after the end");
     }
 
     #[test]
     fn a_pause_stops_the_clock() {
-        let (p, mut f) = av1_and_opus((32, 32));
+        let (p, mut f, _one) = av1_and_opus((32, 32));
         run(&p, &mut f, |p| p.frame(0).is_none());
         p.play();
         run(&p, &mut f, |p| p.position() < Duration::from_millis(100));
         p.pause();
-        // What the card already holds may still count; then it stands.
-        std::thread::sleep(Duration::from_millis(30));
-        let held = p.position();
+        // What the card already took may still count; then it stands.
+        let held = settled_position(&p);
+        assert!(held < Duration::from_millis(400), "held at {held:?}");
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(p.position(), held);
         assert_eq!(p.state(), State::Paused);
@@ -1122,7 +1271,7 @@ mod tests {
 
     #[test]
     fn a_broken_stream_fails() {
-        let mut p = Player::new(Sound::Null, (32, 32));
+        let mut p = Player::new(Sound::Null, (32, 32)).unwrap();
         p.add_track(Track::new(Codec::Vp9, Vec::new())).unwrap();
         p.push(
             Kind::Video,
@@ -1134,15 +1283,113 @@ mod tests {
             },
         );
         let started = Instant::now();
-        while p.state() != State::Failed && started.elapsed() < Duration::from_secs(5) {
+        while p.state() != State::Failed && started.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(p.state(), State::Failed);
         assert!(p.error().unwrap().starts_with("VP9"));
+        // Nothing more is asked for.
+        assert_eq!(p.need(Kind::Video), None);
         // A setup the decoders refuse is refused at once.
         assert!(
             p.add_track(Track::new(Codec::Aac, vec![0x2b, 0x92]))
                 .is_err()
         );
+    }
+
+    /// A decoder slower than the video still moves the picture on, at a
+    /// lower rate: the newest late picture is shown, the rest dropped.
+    #[test]
+    fn a_slow_decoder_shows_fewer_pictures_not_none() {
+        let (p, mut f, _one) = av1_and_opus((32, 32));
+        // 10 pictures a second against the video's 30: from the fifth on,
+        // every picture is late when it comes out.
+        p.shared.lock().slow = Duration::from_millis(100);
+        run(&p, &mut f, |p| p.state() == State::Loading);
+        p.play();
+        let mut serial = 0;
+        let mut shown = Vec::new();
+        run(&p, &mut f, |p| {
+            if let Some(frame) = p.frame(serial) {
+                serial = frame.serial;
+                shown.push(p.picture_time().unwrap());
+            }
+            p.state() != State::Ended
+        });
+        // The last picture (at 0.3 s) is reached, not a still image from
+        // the first few.
+        let last = *shown.last().unwrap();
+        assert!(last >= 0.29, "the picture stopped at {last}: {shown:?}");
+        assert_eq!(p.quality().0, 10);
+    }
+
+    /// Appending after the end of the stream plays on from the end.
+    #[test]
+    fn a_push_after_the_end_plays_on() {
+        let (p, mut f, _one) = av1_and_opus((32, 32));
+        p.play();
+        run(&p, &mut f, |p| p.state() != State::Ended);
+        // Another half second, from the end.
+        p.set_duration(1.0);
+        let later = |samples: &[Sample]| -> Vec<Sample> {
+            samples
+                .iter()
+                .map(|s| Sample {
+                    pts: s.pts + 0.5,
+                    ..s.clone()
+                })
+                .collect()
+        };
+        let (video, audio) = (later(&f.video), later(&f.audio));
+        for s in video {
+            p.push(Kind::Video, s);
+        }
+        for s in audio {
+            p.push(Kind::Audio, s);
+        }
+        p.end_of_stream();
+        let started = Instant::now();
+        while p.state() != State::Ended && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let end = p.position().as_secs_f64();
+        assert!((0.95..=1.0).contains(&end), "ended at {end}");
+        let at = p.picture_time().unwrap();
+        assert!(at >= 0.75, "the last picture shown was at {at}");
+    }
+
+    /// A long gap in the sound is filled with a second of silence at most;
+    /// the clock jumps the rest.
+    #[test]
+    fn a_long_gap_in_the_sound_is_not_filled_whole() {
+        let mut p = Player::new(Sound::Null, (32, 32)).unwrap();
+        let mut head = b"OpusHead".to_vec();
+        head.extend([1, 2, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0]);
+        p.add_track(Track::new(Codec::Opus, head)).unwrap();
+        let packets = crate::opus::tests::sine_packets(440.0, 2);
+        for (pts, data) in [(0.0, &packets[0]), (3600.0, &packets[1])] {
+            p.push(
+                Kind::Audio,
+                Sample {
+                    pts,
+                    duration: 0.02,
+                    key: true,
+                    data: data.clone().into(),
+                },
+            );
+        }
+        let started = Instant::now();
+        while p.shared.lock().sound_next < 3600.0 && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let queued = p.shared.with_sound(|s| s.queued()).unwrap();
+        assert!(queued <= 48_000 * 11 / 10, "{queued} frames queued");
+        let inner = p.shared.lock();
+        assert!(
+            (inner.sound_next - 3600.02).abs() < 1e-6,
+            "{}",
+            inner.sound_next
+        );
+        assert!(inner.sound_base.unwrap() > 3598.0, "{:?}", inner.sound_base);
     }
 }

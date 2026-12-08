@@ -28,10 +28,6 @@ pub struct Decoder {
     pending: Option<Dav1dData>,
 }
 
-// The context is dav1d's, used from one thread at a time (the decoder's
-// own); dav1d's worker threads synchronise among themselves.
-unsafe impl Send for Decoder {}
-
 impl Decoder {
     /// A decoder on `threads` threads (0: one per processor).
     pub fn new(threads: usize) -> Result<Self, String> {
@@ -232,6 +228,7 @@ mod tests {
     /// planes, as `aomdec --i420 --md5` writes them).
     #[test]
     fn decodes_the_conformance_vectors_exactly() {
+        let _one = testdata::one_av1_decoder();
         for name in [
             "av1-1-b8-01-size-226x226.ivf",
             "av1-1-b8-23-film_grain-50.ivf",
@@ -276,10 +273,11 @@ mod tests {
         }
     }
 
-    /// After a flush, decoding starts again from a key frame and gives the
-    /// same pictures.
+    /// A flush forgets the pictures an inter frame refers to: what follows
+    /// it gives nothing until a key frame, which decodes as before.
     #[test]
     fn a_flush_starts_over() {
+        let _one = testdata::one_av1_decoder();
         let frames = testdata::ivf("av1-1-b8-23-film_grain-50.ivf");
         let mut decoder = Decoder::new(1).unwrap();
         let first = |d: &mut Decoder| {
@@ -288,19 +286,33 @@ mod tests {
             (p.pts(), p.size(), p.yuv().unwrap().y[..64].to_vec())
         };
         let a = first(&mut decoder);
+        assert_eq!(a.1, (352, 288));
+        // Without a flush the next frame, an inter frame, decodes.
         decoder.send(&frames[1].data, 8).unwrap();
+        assert_eq!(decoder.picture().unwrap().map(|p| p.pts()), Some(8));
         decoder.flush();
         assert!(decoder.picture().unwrap().is_none());
+        // After it, the frame after that does not.
+        let inter = decoder
+            .send(&frames[2].data, 9)
+            .and_then(|()| decoder.picture());
+        assert!(
+            !matches!(inter, Ok(Some(_))),
+            "an inter frame decoded after a flush"
+        );
+        decoder.flush();
         assert_eq!(first(&mut decoder), a);
-        assert_eq!(a.1, (352, 288));
     }
 
     #[test]
     fn garbage_is_an_error_not_a_crash() {
-        let mut decoder = Decoder::new(1).unwrap();
-        decoder.send(&[0x12, 0x00, 0x0a, 0x0b, 1, 2, 3], 0).unwrap();
-        let _ = decoder.picture();
-        decoder.send(&[0xff; 64], 1).unwrap();
-        assert!(decoder.picture().is_err() || decoder.picture().unwrap().is_none());
+        let _one = testdata::one_av1_decoder();
+        for garbage in [&[0x12, 0x00, 0x0a, 0x0b, 1, 2, 3][..], &[0xff; 64]] {
+            let mut decoder = Decoder::new(1).unwrap();
+            decoder.send(garbage, 0).unwrap();
+            assert!(decoder.picture().is_err(), "{garbage:02x?}");
+            // And it stays an error, not a crash, when asked again.
+            let _ = decoder.picture();
+        }
     }
 }

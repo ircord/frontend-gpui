@@ -1,9 +1,18 @@
 //! The test streams in `tests/data` (see the README there), read into
 //! coded frames as a source buffer would give them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::track::Sample;
+
+/// Held by every test that opens an AV1 decoder, so only one decodes at a
+/// time. Two at once on a few processors trip rav1d's own debug check on
+/// its worker threads (an overlap in its CDEF buffers, `disjoint_mut.rs`),
+/// which aborts the whole test binary; release builds carry no such check.
+pub fn one_av1_decoder() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn read(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));

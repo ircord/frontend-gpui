@@ -182,16 +182,17 @@ opt-level = 1
 [profile.dev.package.async-executor]
 opt-level = 1
 
-# The web engine's decoders (crates/web-decode): their tests play video in
-# real time, which they cannot at opt-level 0.
+# The web engine's decoders (crates/web-decode), optimised as they ship: their
+# tests play video in real time, which they cannot at a lower level on a
+# 2- or 4-processor CI runner.
 [profile.dev.package.rav1d]
-opt-level = 1
+opt-level = 3
 
 [profile.dev.package.rusty_vp9]
-opt-level = 1
+opt-level = 3
 
 [profile.dev.package.opus-pure]
-opt-level = 1
+opt-level = 3
 
 [profile.dev.package.symphonia-codec-aac]
-opt-level = 1
+opt-level = 3

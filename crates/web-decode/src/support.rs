@@ -12,7 +12,8 @@
 //! about a larger picture, a higher frame rate, more channels or another
 //! codec is told no, and YouTube's player then picks a stream this can play.
 //! Parameters besides `codecs`, `width`, `height`, `framerate` and
-//! `channels` are ignored, as browsers ignore them.
+//! `channels` are ignored, as browsers ignore them; one of those four that
+//! is not a number (or a fraction) is a no.
 
 use crate::track::Codec;
 
@@ -43,13 +44,19 @@ pub fn supports(mime: &str) -> bool {
             None => return false,
         }
     }
-    let number = |k: &str| {
-        t.params
-            .iter()
-            .find(|(n, _)| n == k)
-            .and_then(|(_, v)| v.parse::<f64>().ok())
+    // A value given but not a number is not a size this plays.
+    let number = |k: &str| match t.params.iter().find(|(n, _)| n == k) {
+        None => Some(None),
+        Some((_, v)) => number(v).map(Some),
     };
-    let (w, h) = (number("width"), number("height"));
+    let (Some(w), Some(h), Some(framerate), Some(channels)) = (
+        number("width"),
+        number("height"),
+        number("framerate"),
+        number("channels"),
+    ) else {
+        return false;
+    };
     let long = w.unwrap_or(0.0).max(h.unwrap_or(0.0));
     let short = match (w, h) {
         (Some(w), Some(h)) => w.min(h),
@@ -58,13 +65,23 @@ pub fn supports(mime: &str) -> bool {
     if long > LONG_SIDE as f64 || short > SHORT_SIDE as f64 {
         return false;
     }
-    if number("framerate").is_some_and(|f| f > FRAME_RATE) {
+    if framerate.is_some_and(|f| f > FRAME_RATE) {
         return false;
     }
-    if number("channels").is_some_and(|c| c > CHANNELS as f64) {
+    if channels.is_some_and(|c| c > CHANNELS as f64) {
         return false;
     }
     true
+}
+
+/// A parameter's number: decimal, or a fraction such as `framerate=30000/1001`
+/// (RFC 6381 allows both).
+fn number(v: &str) -> Option<f64> {
+    let n = match v.split_once('/') {
+        Some((a, b)) => a.trim().parse::<f64>().ok()? / b.trim().parse::<f64>().ok()?,
+        None => v.parse::<f64>().ok()?,
+    };
+    (n.is_finite() && n >= 0.0).then_some(n)
 }
 
 /// The codec a `codecs` entry names, if this crate plays that form of it
@@ -147,11 +164,14 @@ fn vp9<'a>(parts: &mut impl Iterator<Item = &'a str>) -> bool {
 
 /// Whether colour primaries, transfer characteristics and matrix
 /// coefficients (ISO/IEC 23091-2 code points) are the standard dynamic
-/// range and colours this crate converts: BT.709, BT.601 and unspecified.
+/// range and colours this crate converts: BT.709 (1), BT.601 (5 and 6 for
+/// primaries and matrix, 6 for the transfer), sRGB's transfer (13) and
+/// unspecified (2). BT.2020's are refused, its transfer codes (14, 15)
+/// too.
 fn sdr(primaries: &str, transfer: &str, matrix: &str) -> bool {
     let n = |s: &str| s.parse::<u32>().ok();
     matches!(n(primaries), Some(1 | 2 | 5 | 6))
-        && matches!(n(transfer), Some(1 | 2 | 6 | 13 | 14 | 15))
+        && matches!(n(transfer), Some(1 | 2 | 6 | 13))
         && matches!(n(matrix), Some(1 | 2 | 5 | 6))
 }
 
@@ -206,6 +226,8 @@ mod tests {
             r#"video/mp4; codecs="av01.0.04M.08.0.110.01.01.01.0""#,
             r#"video/webm; codecs="vp9""#,
             r#"video/webm; codecs="vp9"; width=640; height=360; framerate=30"#,
+            r#"video/webm; codecs="vp9"; framerate=30000/1001"#,
+            r#"video/webm; codecs="vp09.00.31.08.01.01.13.01.00""#,
             r#"video/webm; codecs="vp9"; eotf=bt709"#,
             r#"video/webm; codecs="vp09.00.40.08""#,
             r#"video/webm; codecs="vp09.00.31.08.01.01.01.01.00""#,
@@ -237,6 +259,10 @@ mod tests {
             r#"video/webm; codecs="vp9"; height=99999"#,
             r#"video/webm; codecs="vp9"; framerate=9999"#,
             r#"video/webm; codecs="vp9"; framerate=60"#,
+            r#"video/webm; codecs="vp9"; framerate=60000/1001"#,
+            r#"video/webm; codecs="vp9"; framerate=60/0"#,
+            r#"video/webm; codecs="vp9"; framerate=fast"#,
+            r#"video/webm; codecs="vp09.00.31.08.01.01.14.01.00""#,
             r#"video/webm; codecs="vp9"; width=3840; height=2160; bitrate=2000000"#,
             r#"video/webm; codecs="vp9"; width=1920; height=1440"#,
             r#"audio/webm; codecs="opus"; channels=99"#,

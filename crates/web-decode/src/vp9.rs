@@ -178,7 +178,14 @@ mod tests {
             assert!(dark > 176 * 144 / 2, "frame {i}: mostly black ({dark})");
             assert!(bright > 50, "frame {i}: the ball ({bright})");
         }
-        // After a flush the stream starts again at its key frame.
+        // A flush forgets the pictures inter frames refer to: the one after
+        // the key frame at 6 gives nothing, the key frame decodes again.
+        decoder.flush();
+        let inter = decoder.send(&frames[7].data, 7);
+        assert!(
+            inter.is_err() || decoder.picture().is_none(),
+            "an inter frame decoded after a flush"
+        );
         decoder.flush();
         decoder.send(&frames[6].data, 6).unwrap();
         assert_eq!(decoder.picture().map(|p| p.pts()), Some(6));

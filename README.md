@@ -19,7 +19,7 @@ crates/client     HTTP, the event socket, the state store, persistence. No GPUI.
 crates/app        GPUI views and the `ircord` binary
 crates/platform   what the app asks of the OS besides drawing: sound, video, the camera, notifications. No GPUI.
 crates/video-gst  `ircord-video`, the Linux video and camera helper: GStreamer in its own process
-crates/web-decode the web engine's own decoders for Media Source Extensions (experimental): AV1, VP9, Opus, AAC in Rust, played in step. No GPUI.
+crates/web-decode the web engine's own decoders for Media Source Extensions (experimental, not wired yet): AV1, VP9, Opus, AAC in Rust, played in step. No GPUI.
 crates/web-media  the web engine's `<video>` on crates/platform's video, and its picture under the page's. No GPUI.
 crates/web-render layout and paint for the app's own web engine (experimental): Blitz to a BGRA picture. No GPUI.
 xtask/            contract refresh, the build container, builds, integration test, capture
