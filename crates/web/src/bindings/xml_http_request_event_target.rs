@@ -4,8 +4,8 @@
 use super::Impl;
 use super::generated::*;
 use super::html_element::handlers;
-use crate::events::{self, Target};
-use crate::js::glue::{PlatformRef, Result, Scope, Value};
+use crate::events::Target;
+use crate::js::glue::PlatformRef;
 
 impl XMLHttpRequestEventTargetImpl for Impl {
     handlers!(Target::from_platform, PlatformRef;

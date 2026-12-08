@@ -4,8 +4,8 @@
 use super::Impl;
 use super::generated::*;
 use super::html_element::handlers;
-use crate::events::{self, Target};
-use crate::js::glue::{self, PlatformRef, Result, Scope, Value};
+use crate::events::Target;
+use crate::js::glue::{self, PlatformRef, Result, Scope};
 use crate::media::MediaSourceData;
 
 /// Which media source a list belongs to.

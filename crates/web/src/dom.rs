@@ -151,6 +151,8 @@ pub struct Dom {
     /// ([`Dom::take_records`]).
     records: Vec<Record>,
     record: bool,
+    /// Each template contents fragment's template (its "host").
+    template_hosts: std::collections::HashMap<NodeId, NodeId>,
 }
 
 impl Dom {
@@ -352,6 +354,33 @@ impl Dom {
         ancestor == id || self.ancestors(id).any(|a| a == ancestor)
     }
 
+    /// Give `template` its contents fragment.
+    pub fn set_template_contents(&mut self, template: NodeId, contents: NodeId) {
+        if let Some(e) = self.element_mut(template) {
+            e.template_contents = Some(contents);
+            self.template_hosts.insert(contents, template);
+        }
+    }
+
+    /// The template whose contents `fragment` is.
+    pub fn template_host(&self, fragment: NodeId) -> Option<NodeId> {
+        self.template_hosts.get(&fragment).copied()
+    }
+
+    /// The DOM's "host-including inclusive ancestor": the walk up goes on
+    /// from a template's contents to the template, so nothing can be put
+    /// inside itself through a template.
+    pub fn is_host_including_inclusive_ancestor(&self, ancestor: NodeId, id: NodeId) -> bool {
+        let mut n = Some(id);
+        while let Some(c) = n {
+            if c == ancestor {
+                return true;
+            }
+            n = self.node(c).parent.or_else(|| self.template_host(c));
+        }
+        false
+    }
+
     pub fn document_element(&self, doc: NodeId) -> Option<NodeId> {
         self.children(doc)
             .find(|&c| matches!(self.node(c).data, NodeData::Element(_)))
@@ -464,6 +493,149 @@ impl Dom {
                 value: None,
             });
         }
+    }
+
+    // Attributes by namespace and local name, as the DOM identifies them.
+
+    pub fn attribute_ns(&self, id: NodeId, ns: &Namespace, local: &str) -> Option<&str> {
+        self.node(id).element().and_then(|e| {
+            e.attrs
+                .iter()
+                .find(|a| &a.name.ns == ns && &*a.name.local == local)
+                .map(|a| a.value.as_str())
+        })
+    }
+
+    /// Set the attribute with `name`'s namespace and local name, keeping
+    /// its place (and prefix) if it is there.
+    pub fn set_attribute_ns(&mut self, id: NodeId, name: QualName, value: &str) {
+        if self.node(id).element().is_none() {
+            return;
+        }
+        self.note(|d| Record::Attribute {
+            target: id,
+            name: name.clone(),
+            old: d
+                .attribute_ns(id, &name.ns, &name.local)
+                .map(str::to_string),
+        });
+        let Some(e) = self.element_mut(id) else {
+            return;
+        };
+        match e
+            .attrs
+            .iter_mut()
+            .find(|a| a.name.ns == name.ns && a.name.local == name.local)
+        {
+            Some(a) => a.value = value.to_string(),
+            None => e.attrs.push(Attr {
+                name: name.clone(),
+                value: value.to_string(),
+            }),
+        }
+        self.mutations.push(Mutation::Attribute {
+            node: id,
+            name,
+            value: Some(value.to_string()),
+        });
+    }
+
+    /// Remove the attribute with this namespace and local name; true if
+    /// there was one.
+    pub fn remove_attribute_ns(&mut self, id: NodeId, ns: &Namespace, local: &str) -> bool {
+        let Some(e) = self.element_mut(id) else {
+            return false;
+        };
+        let Some(i) = e
+            .attrs
+            .iter()
+            .position(|a| &a.name.ns == ns && &*a.name.local == local)
+        else {
+            return false;
+        };
+        let removed = e.attrs.remove(i);
+        self.note(|_| Record::Attribute {
+            target: id,
+            name: removed.name.clone(),
+            old: Some(removed.value.clone()),
+        });
+        self.mutations.push(Mutation::Attribute {
+            node: id,
+            name: removed.name,
+            value: None,
+        });
+        true
+    }
+
+    /// Move `id` and everything under it (template contents too) to
+    /// document `owner` (`adoptNode`); `id` must have no parent.
+    pub fn adopt(&mut self, id: NodeId, owner: NodeId) {
+        let mut todo = vec![id];
+        while let Some(n) = todo.pop() {
+            self.nodes[n.0 as usize].owner = owner;
+            todo.extend(self.children(n));
+            if let Some(t) = self.node(n).element().and_then(|e| e.template_contents) {
+                todo.push(t);
+            }
+        }
+    }
+
+    /// A copy of `id` owned by `owner`, with its descendants if `deep`
+    /// (`cloneNode`, `importNode`). A script's "already started" flag
+    /// travels with it, as HTML's cloning steps say. The walk keeps its
+    /// own stack: a tree script built deep cannot overflow this one.
+    pub fn clone_node(&mut self, id: NodeId, owner: NodeId, deep: bool) -> NodeId {
+        let (copy, child_owner) = self.clone_one(id, owner);
+        if deep {
+            let mut todo = vec![(id, copy)];
+            while let Some((from, to)) = todo.pop() {
+                let contents =
+                    |d: &Self, n: NodeId| d.node(n).element().and_then(|e| e.template_contents);
+                if let (Some(a), Some(b)) = (contents(self, from), contents(self, to)) {
+                    todo.push((a, b));
+                }
+                let children: Vec<_> = self.children(from).collect();
+                for c in children {
+                    let (cc, _) = self.clone_one(c, child_owner);
+                    self.append(to, cc);
+                    todo.push((c, cc));
+                }
+            }
+        }
+        copy
+    }
+
+    /// One node's copy, with empty template contents if it is a template;
+    /// and the document its descendants' copies belong to.
+    fn clone_one(&mut self, id: NodeId, owner: NodeId) -> (NodeId, NodeId) {
+        let data = match &self.node(id).data {
+            NodeData::Element(e) => NodeData::Element(ElementData {
+                name: e.name.clone(),
+                attrs: e.attrs.clone(),
+                template_contents: None,
+                script_started: e.script_started,
+                parser_inserted: false,
+            }),
+            NodeData::Document(d) => NodeData::Document(DocumentData {
+                url: d.url.clone(),
+                ready_state: ReadyState::Complete,
+                quirks: d.quirks,
+            }),
+            other => other.clone(),
+        };
+        let is_document = matches!(data, NodeData::Document(_));
+        let copy = self.push((!is_document).then_some(owner), data);
+        let child_owner = if is_document { copy } else { owner };
+        if self
+            .node(id)
+            .element()
+            .and_then(|e| e.template_contents)
+            .is_some()
+        {
+            let contents = self.create_fragment(child_owner);
+            self.set_template_contents(copy, contents);
+        }
+        (copy, child_owner)
     }
 
     /// Set a text, comment or processing instruction's data.
@@ -798,6 +970,40 @@ mod tests {
             log.last(),
             Some(Mutation::Attribute { value: None, .. })
         ));
+    }
+
+    #[test]
+    fn clones_copy_attributes_and_optionally_children() {
+        let (mut dom, doc, _html, body) = tree();
+        let div = dom.create_html_element(doc, "div");
+        dom.set_attribute(div, "id", "d");
+        let t = dom.create_text(doc, "x");
+        dom.append(div, t);
+        dom.append(body, div);
+        let shallow = dom.clone_node(div, doc, false);
+        assert_eq!(dom.attribute(shallow, "id"), Some("d"));
+        assert_eq!(dom.children(shallow).count(), 0);
+        assert_eq!(dom.parent(shallow), None);
+        let deep = dom.clone_node(div, doc, true);
+        assert_eq!(dom.text_content(deep), "x");
+        assert_ne!(dom.children(deep).next(), Some(t));
+    }
+
+    #[test]
+    fn namespaced_attributes() {
+        let (mut dom, doc, _html, body) = tree();
+        let xlink = Namespace::from("http://www.w3.org/1999/xlink");
+        let name = QualName::new(
+            Some(Prefix::from("xlink")),
+            xlink.clone(),
+            LocalName::from("href"),
+        );
+        dom.set_attribute_ns(body, name, "#a");
+        assert_eq!(dom.attribute_ns(body, &xlink, "href"), Some("#a"));
+        assert_eq!(dom.attribute(body, "href"), None);
+        assert!(dom.remove_attribute_ns(body, &xlink, "href"));
+        assert!(!dom.remove_attribute_ns(body, &xlink, "href"));
+        let _ = doc;
     }
 
     #[test]

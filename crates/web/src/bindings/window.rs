@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use super::Impl;
 use super::generated::*;
-use super::html_element::handlers;
 use crate::dom::NodeId;
 use crate::events::{self, Target};
 use crate::host::{Host, RealmId, Timer, TimerCallback};
@@ -130,20 +129,8 @@ pub(crate) fn navigated(host: &Host) {
 }
 
 impl WindowImpl for Impl {
-    handlers!(Target::Window, RealmId;
-        get_onabort set_onabort "abort",
-        get_onblur set_onblur "blur",
-        get_onclick set_onclick "click",
-        get_onerror set_onerror "error",
-        get_onfocus set_onfocus "focus",
-        get_onkeydown set_onkeydown "keydown",
-        get_onkeyup set_onkeyup "keyup",
-        get_onload set_onload "load",
-        get_onmousedown set_onmousedown "mousedown",
-        get_onmousemove set_onmousemove "mousemove",
-        get_onmouseup set_onmouseup "mouseup",
-        get_onresize set_onresize "resize",
-        get_onscroll set_onscroll "scroll",
+    super::html_element::global_event_handlers!(Target::Window, RealmId);
+    super::html_element::handlers!(Target::Window, RealmId;
         get_onmessage set_onmessage "message",
         get_onmessageerror set_onmessageerror "messageerror",
     );

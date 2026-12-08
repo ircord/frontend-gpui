@@ -18,6 +18,7 @@ pub mod base64;
 pub mod bindings;
 pub mod child;
 pub mod clone;
+pub mod css;
 pub mod dom;
 pub mod events;
 pub mod fetch;
@@ -30,6 +31,7 @@ pub mod media_query;
 pub mod net;
 pub mod page;
 pub mod render;
+pub mod selector;
 pub mod ump;
 
 pub use ircord_platform::web_engine::protocol;

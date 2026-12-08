@@ -355,6 +355,16 @@ fn storage_by_origin() {
         "2 a null"
     );
     assert_eq!(js(&mut p, "localStorage.getItem('missing')"), "null");
+    // Keys are properties too, as the getter, setter and deleter declare.
+    assert_eq!(
+        js(
+            &mut p,
+            "localStorage.n = 7; const seen = [localStorage.volume, 'n' in localStorage, \
+             Object.keys(localStorage).join(), localStorage.getItem('n'), localStorage.missing]; \
+             delete localStorage.n; seen.join('|') + '|' + localStorage.getItem('n')"
+        ),
+        "42|true|a,n,volume|7||null"
+    );
     js(&mut p, "localStorage.removeItem('a')");
     assert_eq!(js(&mut p, "localStorage.length"), "1");
     assert_eq!(

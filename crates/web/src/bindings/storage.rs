@@ -92,6 +92,11 @@ impl StorageImpl for Impl {
         items(scope, this, |i| i.len() as u32)
     }
 
+    /// The keys, so `storage.key` and `Object.keys(storage)` see them.
+    fn supported_property_names(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<Vec<String>> {
+        items(scope, this, |i| i.keys().cloned().collect())
+    }
+
     fn key(scope: &mut Scope<'_, '_>, this: PlatformRef, index: u32) -> Result<Option<String>> {
         items(scope, this, |i| i.keys().nth(index as usize).cloned())
     }

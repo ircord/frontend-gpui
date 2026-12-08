@@ -17,16 +17,14 @@ fn get(scope: &mut Scope<'_, '_>, this: NodeId, name: &str) -> String {
 }
 
 fn set(scope: &mut Scope<'_, '_>, this: NodeId, name: &str, value: &str) {
-    glue::host(scope).dom.borrow_mut().set_attribute(this, name, value);
+    super::attr::set_local(scope, this, name, value);
 }
 
 fn flag(scope: &mut Scope<'_, '_>, this: NodeId, name: &str, on: bool) {
-    let host = glue::host(scope);
-    let mut dom = host.dom.borrow_mut();
     if on {
-        dom.set_attribute(this, name, "");
+        super::attr::set_local(scope, this, name, "");
     } else {
-        dom.remove_attribute(this, name);
+        super::attr::remove_local(scope, this, name);
     }
 }
 
@@ -131,15 +129,6 @@ impl HTMLScriptElementImpl for Impl {
 
     fn set_referrer_policy(scope: &mut Scope<'_, '_>, this: NodeId, value: String) -> Result<()> {
         set(scope, this, "referrerpolicy", &value);
-        Ok(())
-    }
-
-    fn get_nonce(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<String> {
-        Ok(get(scope, this, "nonce"))
-    }
-
-    fn set_nonce(scope: &mut Scope<'_, '_>, this: NodeId, value: String) -> Result<()> {
-        set(scope, this, "nonce", &value);
         Ok(())
     }
 }

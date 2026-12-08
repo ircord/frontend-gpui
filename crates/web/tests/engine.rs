@@ -335,13 +335,11 @@ fn unimplemented_members_are_counted_and_throw() {
     p.load_html(Url::parse("https://example.test/").unwrap(), "");
     p.run_until_idle(Duration::from_secs(5));
     let out = p
-        .eval("try { document.createElementNS('x', 'y'); 'ran' } catch (e) { e instanceof TypeError }")
+        .eval("try { location.assign('/next'); 'ran' } catch (e) { e instanceof TypeError }")
         .unwrap();
     assert_eq!(out, "true");
     assert_eq!(
-        p.diagnostics()
-            .unimplemented
-            .get("Document.createElementNS"),
+        p.diagnostics().unimplemented.get("Location.assign"),
         Some(&1)
     );
 }

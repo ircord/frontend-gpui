@@ -58,9 +58,19 @@ dictionary EventInit {
 typedef double DOMHighResTimeStamp;
 
 [Exposed=*]
+interface AbortController {
+  constructor();
+  [SameObject] readonly attribute AbortSignal signal;
+  undefined abort(optional any reason);
+};
+
+[Exposed=*]
 interface AbortSignal : EventTarget {
+  [NewObject] static AbortSignal abort(optional any reason);
   readonly attribute boolean aborted;
   readonly attribute any reason;
+  undefined throwIfAborted();
+  attribute EventHandler onabort;
 };
 
 [Exposed=Window]
@@ -109,6 +119,9 @@ interface Node : EventTarget {
   [CEReactions] Node appendChild(Node node);
   [CEReactions] Node replaceChild(Node node, Node child);
   [CEReactions] Node removeChild(Node child);
+  DOMString? lookupPrefix(DOMString? namespace);
+  DOMString? lookupNamespaceURI(DOMString? prefix);
+  boolean isDefaultNamespace(DOMString? namespace);
 };
 
 dictionary GetRootNodeOptions {
@@ -122,7 +135,7 @@ interface NodeList {
   iterable<Node>;
 };
 
-[Exposed=Window]
+[Exposed=Window, LegacyUnenumerableNamedProperties]
 interface HTMLCollection {
   readonly attribute unsigned long length;
   getter Element? item(unsigned long index);
@@ -193,6 +206,7 @@ interface Document : Node {
   readonly attribute DocumentType? doctype;
   readonly attribute Element? documentElement;
   HTMLCollection getElementsByTagName(DOMString qualifiedName);
+  HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
   HTMLCollection getElementsByClassName(DOMString classNames);
   [CEReactions, NewObject] Element createElement(DOMString localName, optional (DOMString or ElementCreationOptions) options = {});
   [CEReactions, NewObject] Element createElementNS(DOMString? namespaceURI, DOMString qualifiedName, optional (DOMString or ElementCreationOptions) options = {});
@@ -201,8 +215,11 @@ interface Document : Node {
   [NewObject] Comment createComment(DOMString data);
   [CEReactions, NewObject] Node importNode(Node node, optional boolean subtree = false);
   [CEReactions] Node adoptNode(Node node);
+  [NewObject] Attr createAttribute(DOMString localName);
+  [NewObject] Attr createAttributeNS(DOMString? namespace, DOMString qualifiedName);
   [NewObject] Event createEvent(DOMString interface);
 };
+Document includes GlobalEventHandlers;
 
 dictionary ElementCreationOptions {
   DOMString is;
@@ -227,6 +244,32 @@ partial interface Document {
   readonly attribute DocumentVisibilityState visibilityState;
   attribute EventHandler onreadystatechange;
   attribute EventHandler onvisibilitychange;
+  NodeList getElementsByName(DOMString elementName);
+  [CEReactions] attribute DOMString dir;
+  [SameObject] readonly attribute HTMLCollection images;
+  [SameObject] readonly attribute HTMLCollection embeds;
+  [SameObject] readonly attribute HTMLCollection plugins;
+  [SameObject] readonly attribute HTMLCollection links;
+  [SameObject] readonly attribute HTMLCollection forms;
+  [SameObject] readonly attribute HTMLCollection scripts;
+};
+
+// CSSOM View's additions to Document.
+partial interface Document {
+  Element? elementFromPoint(double x, double y);
+  sequence<Element> elementsFromPoint(double x, double y);
+  readonly attribute Element? scrollingElement;
+};
+
+// Fullscreen API's additions to Document. The engine has no fullscreen:
+// it says so (fullscreenEnabled is false) rather than pretending.
+partial interface Document {
+  [LegacyLenientSetter, Unscopable] readonly attribute boolean fullscreen;
+  readonly attribute boolean fullscreenEnabled;
+  readonly attribute Element? fullscreenElement;
+  Promise<undefined> exitFullscreen();
+  attribute EventHandler onfullscreenchange;
+  attribute EventHandler onfullscreenerror;
 };
 
 enum DocumentReadyState { "loading", "interactive", "complete" };
@@ -236,6 +279,7 @@ typedef Window WindowProxy;
 
 [Exposed=Window]
 interface DOMImplementation {
+  [NewObject] DocumentType createDocumentType(DOMString qualifiedName, DOMString publicId, DOMString systemId);
   [NewObject] Document createHTMLDocument(optional DOMString title);
   boolean hasFeature();
 };
@@ -261,17 +305,98 @@ interface Element : Node {
   [CEReactions] attribute DOMString id;
   [CEReactions] attribute DOMString className;
   [SameObject, PutForwards=value] readonly attribute DOMTokenList classList;
+  [CEReactions, Unscopable] attribute DOMString slot;
   boolean hasAttributes();
+  [SameObject] readonly attribute NamedNodeMap attributes;
   sequence<DOMString> getAttributeNames();
   DOMString? getAttribute(DOMString qualifiedName);
+  DOMString? getAttributeNS(DOMString? namespace, DOMString localName);
   [CEReactions] undefined setAttribute(DOMString qualifiedName, DOMString value);
+  [CEReactions] undefined setAttributeNS(DOMString? namespace, DOMString qualifiedName, DOMString value);
   [CEReactions] undefined removeAttribute(DOMString qualifiedName);
+  [CEReactions] undefined removeAttributeNS(DOMString? namespace, DOMString localName);
   [CEReactions] boolean toggleAttribute(DOMString qualifiedName, optional boolean force);
   boolean hasAttribute(DOMString qualifiedName);
+  boolean hasAttributeNS(DOMString? namespace, DOMString localName);
+  Attr? getAttributeNode(DOMString qualifiedName);
+  Attr? getAttributeNodeNS(DOMString? namespace, DOMString localName);
+  [CEReactions] Attr? setAttributeNode(Attr attr);
+  [CEReactions] Attr? setAttributeNodeNS(Attr attr);
+  [CEReactions] Attr removeAttributeNode(Attr attr);
   Element? closest(DOMString selectors);
   boolean matches(DOMString selectors);
+  boolean webkitMatchesSelector(DOMString selectors);
   HTMLCollection getElementsByTagName(DOMString qualifiedName);
+  HTMLCollection getElementsByTagNameNS(DOMString? namespace, DOMString localName);
   HTMLCollection getElementsByClassName(DOMString classNames);
+  [CEReactions] Element? insertAdjacentElement(DOMString where, Element element);
+  undefined insertAdjacentText(DOMString where, DOMString data);
+};
+
+// HTML's (DOM Parsing's) markup members.
+partial interface Element {
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString innerHTML;
+  [CEReactions] attribute [LegacyNullToEmptyString] DOMString outerHTML;
+  [CEReactions] undefined insertAdjacentHTML(DOMString position, DOMString string);
+};
+
+// CSSOM View's additions to Element. Boxes come from the renderer
+// (`Renderer::border_box`); without one every box is empty.
+partial interface Element {
+  DOMRectList getClientRects();
+  [NewObject] DOMRect getBoundingClientRect();
+  boolean checkVisibility(optional any options = {});
+  undefined scrollIntoView(optional any arg);
+  undefined scroll(optional any x, optional unrestricted double y);
+  undefined scrollTo(optional any x, optional unrestricted double y);
+  undefined scrollBy(optional any x, optional unrestricted double y);
+  attribute unrestricted double scrollTop;
+  attribute unrestricted double scrollLeft;
+  readonly attribute long scrollWidth;
+  readonly attribute long scrollHeight;
+  readonly attribute long clientTop;
+  readonly attribute long clientLeft;
+  readonly attribute long clientWidth;
+  readonly attribute long clientHeight;
+};
+
+// Pointer Events' and the Fullscreen API's additions to Element.
+partial interface Element {
+  undefined setPointerCapture(long pointerId);
+  undefined releasePointerCapture(long pointerId);
+  boolean hasPointerCapture(long pointerId);
+  Promise<undefined> requestFullscreen(optional any options = {});
+  attribute EventHandler onfullscreenchange;
+  attribute EventHandler onfullscreenerror;
+};
+
+// The DOM standard's attributes. Attr is a Node there; here it is a plain
+// platform object that answers the Node members scripts read from it.
+[Exposed=Window, LegacyUnenumerableNamedProperties]
+interface NamedNodeMap {
+  readonly attribute unsigned long length;
+  getter Attr? item(unsigned long index);
+  getter Attr? getNamedItem(DOMString qualifiedName);
+  Attr? getNamedItemNS(DOMString? namespace, DOMString localName);
+  [CEReactions] Attr? setNamedItem(Attr attr);
+  [CEReactions] Attr? setNamedItemNS(Attr attr);
+  [CEReactions] Attr removeNamedItem(DOMString qualifiedName);
+  [CEReactions] Attr removeNamedItemNS(DOMString? namespace, DOMString localName);
+};
+
+[Exposed=Window]
+interface Attr {
+  readonly attribute DOMString? namespaceURI;
+  readonly attribute DOMString? prefix;
+  readonly attribute DOMString localName;
+  readonly attribute DOMString name;
+  [CEReactions] attribute DOMString value;
+  readonly attribute Element? ownerElement;
+  readonly attribute boolean specified;
+  readonly attribute unsigned short nodeType;
+  readonly attribute DOMString nodeName;
+  [CEReactions] attribute DOMString? nodeValue;
+  [CEReactions] attribute DOMString? textContent;
 };
 
 [Exposed=Window]
