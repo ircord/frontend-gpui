@@ -17,11 +17,16 @@
 //!   Windows and macOS a request with any is refused, and the page falls
 //!   back as for a source it cannot play.
 //! - [`compose`] puts the video picture under the page picture, which shows
-//!   it through the transparent hole the page's painter leaves in the
-//!   `<video>` element's content box.
+//!   it through the transparent hole `ircord-web-render` cuts for a
+//!   `<video>` given to its `Page::attach_media`; [`MediaElement::video_width`]
+//!   and `video_height` are what its `Page::set_media_size` sizes it by.
 //!
-//! Nothing here knows GPUI or a JavaScript engine: the bindings (crates/web)
-//! and the GPUI element sit on either side.
+//! Nothing here knows GPUI, a JavaScript engine or the page's layout. The
+//! engine (`ircord-web`) does not use it yet: its `HTMLMediaElement`
+//! binding would own one [`MediaElement`] per `<video>` and implement
+//! [`Requests`] from its network (`net::user_agent`, `net::referrer_for`
+//! the document's URL, and the jar's cookies for the address, `HttpOnly`
+//! ones included), and the frame it sends the app would be [`compose`]'s.
 mod can_play;
 pub mod compose;
 mod element;

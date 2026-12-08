@@ -1,14 +1,20 @@
 //! The video picture under the page picture.
 //!
-//! The page's painter draws everything but the video, and leaves the
-//! `<video>` element's content box transparent: cleared after the
-//! element's own background, before whatever lies over it (the player's
-//! controls, captions). [`compose`] fills that box from below with the
-//! element's background and the newest video picture, fitted as
-//! `object-fit` says, and lays the page over it.
+//! The page's painter (`ircord-web-render`) draws everything but the video:
+//! a `<video>` given to its `Page::attach_media` is a transparent hole,
+//! cleared at its place in paint order, so what the page drew behind it
+//! (the element's own background, the player's black) is gone there and
+//! what it draws over it (the controls, captions) stays. Its
+//! `Page::media_layers` says where each hole is, in CSS pixels: `rect`,
+//! the element's box, and `visible`, the part no ancestor's `overflow` or
+//! the viewport cuts off. [`Rect::from_css`] turns both into picture
+//! pixels. [`compose`] fills the hole from below with the background the
+//! caller gives and the newest video picture, fitted as `object-fit` says,
+//! and lays the page over it.
 //!
-//! Pictures are BGRA, rows top to bottom, with premultiplied alpha (what a
-//! vector painter such as `vello_cpu` produces). The result is too.
+//! Pictures are BGRA, rows top to bottom, with premultiplied alpha (what
+//! `vello_cpu` produces, and `ircord-web-render`'s `Picture` holds). The
+//! result is too.
 use ircord_platform::video::Frame;
 
 /// A box in picture pixels; it may reach past the picture's edges.
@@ -18,6 +24,26 @@ pub struct Rect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Rect {
+    /// A box in CSS pixels (as `ircord-web-render`'s `MediaLayer` gives
+    /// it) in the pixels of a picture painted at `scale`, each edge on
+    /// the nearest pixel line, as the painter's hole lies.
+    pub fn from_css(x: f64, y: f64, width: f64, height: f64, scale: f64) -> Rect {
+        // Saturating casts: a page can place a box anywhere.
+        let edge = |v: f64| (v * scale).round() as i64;
+        let (x0, y0) = (edge(x), edge(y));
+        let (x1, y1) = (edge(x + width.max(0.0)), edge(y + height.max(0.0)));
+        let to_i32 = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let to_u32 = |v: i64| v.clamp(0, i64::from(u32::MAX)) as u32;
+        Rect {
+            x: to_i32(x0),
+            y: to_i32(y0),
+            width: to_u32(x1.saturating_sub(x0)),
+            height: to_u32(y1.saturating_sub(y0)),
+        }
+    }
 }
 
 /// CSS `object-fit` (centred, as the default `object-position`).
@@ -37,10 +63,19 @@ pub struct Layer<'a> {
     /// The newest picture; `None` before the first one, when only the
     /// background shows.
     pub frame: Option<&'a Frame>,
-    /// The `<video>` element's content box.
+    /// The `<video>` element's box, which the picture is fitted into
+    /// (`MediaLayer::rect`: the border box, which is the content box for a
+    /// `<video>` without padding or border, as players have).
     pub rect: Rect,
-    /// The element's background, premultiplied BGRA (`[0; 4]`, the CSS
-    /// default, leaves the letterbox transparent).
+    /// The part of `rect` that is drawn (`MediaLayer::visible`); `rect`
+    /// itself when nothing clips it. Outside it the page shows as painted,
+    /// even where it left pixels transparent.
+    pub visible: Rect,
+    /// What the letterbox shows, premultiplied BGRA. The hole removed
+    /// whatever lay behind the picture, so this is the element's own
+    /// background, or where that is transparent (the CSS default) the
+    /// colour behind it: YouTube's player is black. `[0; 4]` leaves the
+    /// letterbox clear.
     pub background: [u8; 4],
     pub fit: Fit,
 }
@@ -59,12 +94,20 @@ pub fn compose(page: &[u8], width: u32, height: u32, layers: &[Layer], out: &mut
     }
 }
 
-/// The part of `rect` inside a `width` by `height` picture: x0, y0, x1, y1.
-fn clip(rect: Rect, width: u32, height: u32) -> Option<(usize, usize, usize, usize)> {
-    let x0 = i64::from(rect.x).max(0);
-    let y0 = i64::from(rect.y).max(0);
-    let x1 = (i64::from(rect.x) + i64::from(rect.width)).min(i64::from(width));
-    let y1 = (i64::from(rect.y) + i64::from(rect.height)).min(i64::from(height));
+/// The part of `rect` inside `visible` and a `width` by `height` picture:
+/// x0, y0, x1, y1.
+fn clip(
+    rect: Rect,
+    visible: Rect,
+    width: u32,
+    height: u32,
+) -> Option<(usize, usize, usize, usize)> {
+    let right = |r: Rect| i64::from(r.x) + i64::from(r.width);
+    let bottom = |r: Rect| i64::from(r.y) + i64::from(r.height);
+    let x0 = i64::from(rect.x).max(i64::from(visible.x)).max(0);
+    let y0 = i64::from(rect.y).max(i64::from(visible.y)).max(0);
+    let x1 = right(rect).min(right(visible)).min(i64::from(width));
+    let y1 = bottom(rect).min(bottom(visible)).min(i64::from(height));
     (x1 > x0 && y1 > y0).then_some((x0 as usize, y0 as usize, x1 as usize, y1 as usize))
 }
 
@@ -93,7 +136,7 @@ fn fitted(rect: Rect, frame: &Frame, fit: Fit) -> (f64, f64, f64, f64) {
 }
 
 fn under(out: &mut [u8], width: u32, height: u32, layer: &Layer) {
-    let Some((x0, y0, x1, y1)) = clip(layer.rect, width, height) else {
+    let Some((x0, y0, x1, y1)) = clip(layer.rect, layer.visible, width, height) else {
         return;
     };
     let frame = layer.frame.filter(|f| {
@@ -184,6 +227,7 @@ mod tests {
         Layer {
             frame,
             rect,
+            visible: rect,
             background: [0, 0, 0, 255],
             fit: Fit::Contain,
         }
@@ -332,6 +376,66 @@ mod tests {
         };
         compose(&page, 4, 4, &[layer(Some(&video), away)], &mut out);
         assert_eq!(out, page);
+    }
+
+    #[test]
+    fn a_clipped_video_shows_only_where_it_is_visible() {
+        // A page that drew nothing: without the clip the video would show
+        // all over it.
+        let page = solid(4, 4, CLEAR);
+        let video = frame(4, 4, |_, _| RED);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let clipped = Layer {
+            visible: Rect {
+                x: 1,
+                y: 1,
+                width: 2,
+                height: 2,
+            },
+            ..layer(Some(&video), rect)
+        };
+        let mut out = Vec::new();
+        compose(&page, 4, 4, &[clipped], &mut out);
+        assert_eq!(at(&out, 4, 1, 1), RED);
+        assert_eq!(at(&out, 4, 2, 2), RED);
+        assert_eq!(at(&out, 4, 0, 0), CLEAR);
+        assert_eq!(at(&out, 4, 3, 2), CLEAR);
+        assert_eq!(at(&out, 4, 2, 3), CLEAR);
+    }
+
+    #[test]
+    fn css_pixels_become_picture_pixels() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(
+            Rect::from_css(0.0, 0.0, 320.0, 180.0, 1.0),
+            rect(0, 0, 320, 180)
+        );
+        assert_eq!(
+            Rect::from_css(10.0, -5.0, 320.0, 180.0, 2.0),
+            rect(20, -10, 640, 360)
+        );
+        // Edges on the nearest pixel line: 10.3 * 1.5 = 15.45, 110.3 * 1.5 = 165.45.
+        assert_eq!(
+            Rect::from_css(10.3, 0.0, 100.0, 1.0, 1.5),
+            rect(15, 0, 150, 2)
+        );
+        // Whatever a page does, no panic and no wrap-around.
+        assert_eq!(
+            Rect::from_css(0.0, 0.0, -4.0, f64::NAN, 1.0),
+            rect(0, 0, 0, 0)
+        );
+        assert_eq!(Rect::from_css(1e300, 0.0, 1e300, 1.0, 1.0).x, i32::MAX);
+        assert_eq!(Rect::from_css(-1e300, 0.0, 2e300, 1.0, 1.0).width, u32::MAX);
     }
 
     #[test]

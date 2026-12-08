@@ -121,7 +121,7 @@ struct Page;
 impl Requests for Page {
     fn media_headers(&self, url: &Url) -> Headers {
         Headers {
-            user_agent: Some("IRCord/0.16 (web engine)".into()),
+            user_agent: Some("Mozilla/5.0 (X11; Linux x86_64) IRCordWeb/0.16.0".into()),
             referer: Some("https://www.youtube.com/".into()),
             cookie: (url.host_str() == Some("media.example")).then(|| "k=v".into()),
         }
@@ -269,7 +269,7 @@ fn the_request_carries_the_page_engines_headers_and_the_picture_box() {
         [(
             SRC.to_string(),
             Headers {
-                user_agent: Some("IRCord/0.16 (web engine)".into()),
+                user_agent: Some("Mozilla/5.0 (X11; Linux x86_64) IRCordWeb/0.16.0".into()),
                 referer: Some("https://www.youtube.com/".into()),
                 cookie: Some("k=v".into()),
             },

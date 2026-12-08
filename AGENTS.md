@@ -123,6 +123,12 @@ client; it never speaks IRC itself. Layout and commands are in
   in `ircord_platform::web_engine` (no V8), which both sides use; the app
   shows the page in `features/link_cards.rs`, started by
   `ircord_web::child::launch`.
+- `crates/web-media` (no GPUI, no V8) is the engine's `<video>` for the
+  progressive file, on `ircord_platform::video`, with `compose` to put its
+  picture under `crates/web-render`'s cut-out. `crates/web` does not use it
+  yet; its `lib.rs` says how it would. A redirect is followed there, not by
+  the player, so a cookie never reaches another host. Its live tests (the
+  real helper over a local server) are `crates/video-gst/tests/web_media.rs`.
 - The sign-in lives in the OS credential store; there is deliberately no file
   fallback. A Linux session without a keyring service shows the error.
 

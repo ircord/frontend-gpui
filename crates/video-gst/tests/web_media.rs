@@ -15,7 +15,7 @@ use ircord_web_media::{
     Event, Headers, MediaElement, Opener, ReadyState, Requests, State, System, Task, url::Url,
 };
 
-const AGENT: &str = "IRCord-test/1 (web engine)";
+const AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) IRCordWeb/0.0.0-test";
 const REFERER: &str = "https://www.youtube.com/";
 const COOKIE: &str = "VISITOR=abc; PREF=f1";
 

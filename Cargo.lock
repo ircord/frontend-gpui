@@ -5996,15 +5996,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ircord-web-media"
-version = "0.16.0"
-dependencies = [
- "ircord-platform",
- "log",
- "url",
-]
-
-[[package]]
 name = "ircord-web"
 version = "0.16.0"
 dependencies = [
@@ -6027,6 +6018,15 @@ name = "ircord-web-bindgen"
 version = "0.16.0"
 dependencies = [
  "weedle2",
+]
+
+[[package]]
+name = "ircord-web-media"
+version = "0.16.0"
+dependencies = [
+ "ircord-platform",
+ "log",
+ "url",
 ]
 
 [[package]]
