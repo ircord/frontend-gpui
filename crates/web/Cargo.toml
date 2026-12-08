@@ -14,10 +14,15 @@ test = false
 
 [dependencies]
 anyhow.workspace = true
+# TextEncoder and TextDecoder.
+encoding_rs = "0.8"
 html5ever = "0.40"
 # The app's and the engine's protocol, and the app's side of a page.
 ircord-platform = { path = "../platform" }
 log = "0.4"
+# crypto.getRandomValues, randomUUID and digests, the library rustls
+# already brings.
+ring = "0.17"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset", "cookies", "gzip", "brotli", "deflate"] }
 reqwest_cookie_store = "0.10"
 cookie_store = "0.22"

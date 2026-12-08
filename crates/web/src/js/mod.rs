@@ -1,6 +1,7 @@
 //! V8: started once per process, then one isolate per page.
 
 pub mod glue;
+pub mod values;
 
 use std::sync::Once;
 

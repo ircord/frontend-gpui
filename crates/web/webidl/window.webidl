@@ -24,6 +24,7 @@ interface Window : EventTarget {
   undefined alert();
   boolean confirm(optional DOMString message = "");
   undefined postMessage(any message, USVString targetOrigin, optional sequence<object> transfer = []);
+  undefined postMessage(any message, optional WindowPostMessageOptions options = {});
 };
 
 [Exposed=Window] interface Location {

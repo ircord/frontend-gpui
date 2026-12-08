@@ -55,6 +55,12 @@ pub trait Renderer {
     fn hit_test(&self, dom: &Dom, x: f32, y: f32) -> Option<NodeId>;
     /// The node's border box, for `getBoundingClientRect` and friends.
     fn border_box(&self, dom: &Dom, node: NodeId) -> Option<Rect>;
+    /// Whether a media query list matches, answered as the page's own
+    /// `@media` rules are, so `matchMedia` and the styles agree. `None`
+    /// leaves it to the engine's own evaluator ([`crate::media_query`]).
+    fn match_media(&mut self, _query: &str) -> Option<bool> {
+        None
+    }
 }
 
 pub struct NoRenderer;

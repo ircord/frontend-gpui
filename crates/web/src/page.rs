@@ -128,6 +128,8 @@ impl Page {
             timer_nesting: Default::default(),
             collected: Default::default(),
             security_token: RefCell::new(None),
+            viewport: Default::default(),
+            state: RefCell::new(HashMap::new()),
         });
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
@@ -288,6 +290,7 @@ impl Page {
         for r in host.realms.borrow_mut().iter_mut() {
             r.detached = true;
         }
+        crate::bindings::window::navigated(&host);
         let requests: Vec<RequestId> = host.requests.borrow().keys().copied().collect();
         for id in requests {
             host.cancel(id);
@@ -419,7 +422,10 @@ impl Page {
     }
 
     fn wants_frame(&self) -> bool {
-        !self.host.frame_callbacks.borrow().is_empty() || self.host.dom.borrow().has_mutations()
+        !self.host.frame_callbacks.borrow().is_empty()
+            || self.host.dom.borrow().has_mutations()
+            || crate::bindings::resize_observer::pending(&self.host)
+            || crate::bindings::intersection_observer::pending(&self.host)
     }
 
     fn handle(&mut self, w: Wake) {
@@ -506,15 +512,17 @@ impl Page {
                 width,
                 height,
                 scale,
-            } => self
-                .host
-                .renderer
-                .borrow_mut()
-                .set_viewport(crate::render::Viewport {
+            } => {
+                let viewport = crate::render::Viewport {
                     width,
                     height,
                     scale,
-                }),
+                };
+                self.host.renderer.borrow_mut().set_viewport(viewport);
+                if self.host.viewport.replace(viewport) != viewport {
+                    crate::bindings::window::resized(&self.host, self.top);
+                }
+            }
             ToEngine::Quit => self.closed = true,
             other => crate::input::queue(&self.host, self.top, other),
         }
@@ -638,18 +646,29 @@ impl Page {
         }
         let doc = self.document();
         let mutations = self.host.dom.borrow_mut().take_mutations();
-        let dom = self.host.dom.borrow();
-        let mut renderer = self.host.renderer.borrow_mut();
-        renderer.update(&dom, doc, &mutations);
-        if let Some(p) = renderer.paint(&dom) {
-            drop(renderer);
-            drop(dom);
+        // Lay out and paint the tree as it is now: the picture is of the
+        // tree `update` saw.
+        let picture = {
+            let dom = self.host.dom.borrow();
+            let mut renderer = self.host.renderer.borrow_mut();
+            renderer.update(&dom, doc, &mutations);
+            renderer.paint(&dom)
+        };
+        if let Some(p) = picture {
             self.host.send(FromEngine::Picture {
                 width: p.width,
                 height: p.height,
                 bgra: p.bgra,
             });
         }
+        // Then the observers, which read the layout just made; what their
+        // callbacks change is drawn at the next frame.
+        let top = self.top;
+        self.enter(top, |scope| {
+            crate::bindings::resize_observer::update(scope);
+            crate::bindings::intersection_observer::update(scope);
+            scope.perform_microtask_checkpoint();
+        });
     }
 }
 
@@ -666,7 +685,8 @@ impl Drop for Page {
         self.host.requests.borrow_mut().clear();
         self.host.objects.borrow_mut().clear();
         *self.host.security_token.borrow_mut() = None;
-        crate::fetch::drop_state(&mut self.isolate);
+        let state = std::mem::take(&mut *self.host.state.borrow_mut());
+        drop(state);
         self.isolate.remove_slot::<Rc<Host>>();
     }
 }

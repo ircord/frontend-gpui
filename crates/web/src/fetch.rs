@@ -139,24 +139,9 @@ pub struct BlobUrls {
     urls: HashMap<String, BlobUrl>,
 }
 
-type Shared<T> = Rc<RefCell<T>>;
-
-/// This page's per-isolate state of type `T`, made on first use. Each
-/// is taken down with the page (`Page::drop` through [`drop_state`]).
-pub fn slot<T: Default + 'static>(scope: &mut Scope<'_, '_>) -> Shared<T> {
-    if let Some(s) = scope.get_slot::<Shared<T>>() {
-        return s.clone();
-    }
-    let s: Shared<T> = Rc::default();
-    scope.set_slot(s.clone());
-    s
-}
-
-/// Drop what [`slot`] made for fetch and media before the isolate goes:
-/// it holds handles into it.
-pub fn drop_state(isolate: &mut v8::Isolate) {
-    isolate.remove_slot::<Shared<BlobUrls>>();
-    isolate.remove_slot::<Shared<crate::media::MediaState>>();
+/// This page's blob URLs, in `Host::state` (taken down with the page).
+fn blob_urls(scope: &mut Scope<'_, '_>) -> Rc<RefCell<BlobUrls>> {
+    glue::host(scope).state::<RefCell<BlobUrls>>()
 }
 
 /// `URL.createObjectURL`: `blob:<origin>/<uuid-like id>`.
@@ -176,7 +161,7 @@ pub fn create_object_url(scope: &mut Scope<'_, '_>, what: Value<'_>) -> Result<S
         .map(|u| u.origin().ascii_serialization())
         .filter(|o| o != "null")
         .unwrap_or_else(|| "null".into());
-    let state = slot::<BlobUrls>(scope);
+    let state = blob_urls(scope);
     let mut s = state.borrow_mut();
     s.next += 1;
     // Unique within the page, which is all a blob URL needs to be; the
@@ -198,13 +183,13 @@ pub fn create_object_url(scope: &mut Scope<'_, '_>, what: Value<'_>) -> Result<S
 /// Only the exact URL is revoked, a fragment included, as the web
 /// platform tests ask ("Only exact matches should revoke URLs").
 pub fn revoke_object_url(scope: &mut Scope<'_, '_>, url: &str) {
-    slot::<BlobUrls>(scope).borrow_mut().urls.remove(url);
+    blob_urls(scope).borrow_mut().urls.remove(url);
 }
 
 /// The blob a `blob:` URL names (without its fragment).
 pub fn blob_for_url(scope: &mut Scope<'_, '_>, url: &str) -> Option<BlobData> {
     let url = url.split('#').next().unwrap_or(url);
-    match slot::<BlobUrls>(scope).borrow().urls.get(url) {
+    match blob_urls(scope).borrow().urls.get(url) {
         Some(BlobUrl::Blob(b)) => Some(b.clone()),
         _ => None,
     }
@@ -213,7 +198,7 @@ pub fn blob_for_url(scope: &mut Scope<'_, '_>, url: &str) -> Option<BlobData> {
 /// The media source a `blob:` URL names (without its fragment).
 pub fn media_source_for_url(scope: &mut Scope<'_, '_>, url: &str) -> Option<PlatformRef> {
     let url = url.split('#').next().unwrap_or(url);
-    match slot::<BlobUrls>(scope).borrow().urls.get(url) {
+    match blob_urls(scope).borrow().urls.get(url) {
         Some(BlobUrl::MediaSource(r, _)) => Some(*r),
         _ => None,
     }
