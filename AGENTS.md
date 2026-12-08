@@ -97,6 +97,13 @@ client; it never speaks IRC itself. Layout and commands are in
   `CAPTURE_ONLY=e2ee cargo xtask capture`.
 - Your own messages carry your member ID as `senderId`, not `you`; use
   `Workspace::is_self`.
+- `crates/web-render` (experimental, no GPUI, no script) lays out and paints
+  a web page with Blitz, for `crates/web`'s `render::Renderer` (its `lib.rs`
+  says how they meet), pinned exactly at a beta: bump all `blitz-*` crates
+  together and run its ignored `tests/embed.rs` against a fresh capture of
+  the embed page (its header says how to make one). What Blitz lacks is
+  filled in in that crate, never by editing the page; its `lib.rs` lists
+  what, and a bump checks each item is still needed.
 - `vendor/gpui-pre-windows` is GPUI's Windows backend with
   `vendor/gpui-pre-windows.patch` applied, so the `.exe` cross-builds on Linux.
   Read [vendor/README.md](vendor/README.md) before bumping `gpui-kit`.

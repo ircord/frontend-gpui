@@ -1,0 +1,30 @@
+[package]
+name = "ircord-web-render"
+description = "Layout and paint for the app's own web engine: a DOM styled by Stylo and laid out by Blitz, painted on the CPU to a BGRA picture with damage rectangles, with the geometry and CSSOM that scripts read. No GPUI, no JavaScript."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Blitz is pinned exactly: its crates move together and are still betas.
+# `system-fonts` gives text a fallback when a page's web fonts have not
+# arrived; `svg` draws inline <svg>; `woff` reads WOFF2 web fonts.
+anyrender = "0.15"
+anyrender_vello_cpu = { version = "0.19", default-features = false }
+blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["svg", "woff", "system-fonts", "custom-widget", "text-transform-icu"] }
+blitz-html = { version = "=0.3.0-beta.6", default-features = false }
+blitz-paint = { version = "=0.3.0-beta.6", default-features = false, features = ["svg", "custom-widget"] }
+blitz-traits = { version = "=0.3.0-beta.6", default-features = false }
+# The same versions blitz-dom uses: matchMedia evaluates on Stylo's own
+# device, and inline <svg> is re-parsed with usvg.
+cssparser = "0.38"
+html5ever = "0.40.1"
+kurbo = "0.13.1"
+peniko = "0.6"
+style = { version = "0.24.0", package = "stylo" }
+style_traits = { version = "0.24.0", package = "stylo_traits" }
+usvg = "0.50"
+url = "2"
+
+[dev-dependencies]
+serde_json = "1"
