@@ -21,6 +21,10 @@
 //!   `<video>` given to its `Page::attach_media`; [`MediaElement::video_width`]
 //!   and `video_height` are what its `Page::set_media_size` sizes it by.
 //!
+//! - [`mse`] is Media Source Extensions for the adaptive path: the byte
+//!   stream formats (fragmented MP4, WebM), the source buffers' algorithms
+//!   and the hand-over of their frames to a decoder.
+//!
 //! Nothing here knows GPUI, a JavaScript engine or the page's layout. The
 //! engine (`ircord-web`) uses it in its `video` module, which its
 //! `HTMLMediaElement` binding calls when the page has a player (the engine
@@ -31,6 +35,7 @@
 mod can_play;
 pub mod compose;
 mod element;
+pub mod mse;
 
 pub use can_play::{CanPlay, can_play_type};
 pub use compose::{Fit, Layer, Rect, compose};

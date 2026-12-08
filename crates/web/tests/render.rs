@@ -725,3 +725,70 @@ fn a_hidden_playing_video_does_not_keep_the_page_painting() {
     // every 16 ms.
     assert!(frames < 20, "{frames} rendering opportunities in 1 s");
 }
+
+/// `bytes` as a script array.
+fn js_bytes(bytes: &[u8]) -> String {
+    let list: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    format!("new Uint8Array([{}])", list.join(","))
+}
+
+#[test]
+fn a_media_source_plays_here_beside_the_system_player() {
+    use ircord_web_media::mse::testdata::mp4::{self, S};
+    let fake = Shared::default();
+    let mut p = page_from(Config {
+        allow: Box::new(|_| true),
+        video: player(&fake),
+        media: ircord_web::media::MediaMode::Adaptive,
+        ..Config::default()
+    });
+    p.load_html(
+        Url::parse("https://example.test/embed").unwrap(),
+        &format!(
+            r#"<body style="margin:0"><video id=v style="display:block;width:320px;height:180px"></video>{LOG}</body>"#
+        ),
+    );
+    run(&mut p, Duration::from_millis(300));
+    let init = mp4::init(&[mp4::video(1, 90_000)], None);
+    let samples: Vec<S> = (0..30)
+        .map(|i| {
+            if i == 0 {
+                S::key(3000, 400)
+            } else {
+                S::delta(3000, 100)
+            }
+        })
+        .collect();
+    let segment = mp4::segment(1, 0, &samples);
+    // play() at once, before the media source is even open: the element
+    // stays off the system's player.
+    p.eval(&format!(
+        "const ms = new MediaSource();
+         ms.addEventListener('sourceopen', () => {{
+           const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
+           sb.appendBuffer({});
+           sb.addEventListener('updateend', () => sb.appendBuffer({}), {{ once: true }});
+         }}, {{ once: true }});
+         v.src = URL.createObjectURL(ms);
+         v.play().then(() => log.push('resolved'));",
+        js_bytes(&init),
+        js_bytes(&segment),
+    ))
+    .unwrap();
+    let msgs = run_until(&mut p, "log.includes('resolved') && v.currentTime > 0.2");
+    assert_eq!(fallbacks(&msgs), 0, "{msgs:?}");
+    assert!(
+        fake.lock().unwrap().opened.is_empty(),
+        "the system's player opened"
+    );
+    assert_eq!(
+        p.eval("[v.videoWidth, v.videoHeight, v.readyState >= 3].join()")
+            .unwrap(),
+        "1280,720,true"
+    );
+    // A plain URL afterwards goes to the system's player again.
+    p.eval("v.src = 'https://media.test/v.mp4'; v.play();")
+        .unwrap();
+    run_until(&mut p, "v.videoWidth == 320");
+    assert_eq!(fake.lock().unwrap().opened.len(), 1);
+}

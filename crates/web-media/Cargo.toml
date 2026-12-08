@@ -9,3 +9,8 @@ publish.workspace = true
 ircord-platform = { path = "../platform" }
 log = "0.4"
 url.workspace = true
+
+[features]
+# `mse::testdata`: fragmented MP4 and WebM byte streams for other crates'
+# tests.
+test-support = []

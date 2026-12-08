@@ -34,5 +34,9 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
 url.workspace = true
 v8 = "158"
 
+[dev-dependencies]
+# The byte streams the tests append.
+ircord-web-media = { path = "../web-media", features = ["test-support"] }
+
 [build-dependencies]
 ircord-web-bindgen = { path = "../web-bindgen" }

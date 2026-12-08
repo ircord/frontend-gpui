@@ -136,6 +136,14 @@ client; it never speaks IRC itself. Layout and commands are in
   two trees are kept in step) and, when `Config::video` is set (the child
   the app starts), plays media through `src/video.rs`; without it media run
   in the decode-nothing shell of `src/media/`. Tests: `crates/web/tests/render.rs`.
+  Media Source Extensions' byte streams (fragmented MP4, WebM), track
+  buffers and the feed to a decoder are `ircord_web_media::mse` (its
+  `testdata` builds both formats for tests, feature `test-support`);
+  `crates/web` offers `MediaSource` only in `MediaMode::Adaptive` and only
+  what `Config::decoders` decodes. The app's child takes that path with
+  `--adaptive` (Settings → Experimental → Higher quality) only when
+  `media::system_decoders` has decoders: never claim a codec nothing
+  decodes. `IRCORD_WEB_MSE=1` runs `player_boot` on it, decoding nothing.
 - `crates/web-decode` (no GPUI, no V8; its decoders compile no C) decodes
   what Media Source Extensions append, on the processor: its `Player` is a
   `ircord_platform::video::Video` for the source buffers to feed through

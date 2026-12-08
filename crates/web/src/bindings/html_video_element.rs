@@ -45,7 +45,7 @@ impl HTMLVideoElementImpl for Impl {
     }
 
     fn get_video_width(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<u32> {
-        if glue::host(scope).videos.borrow().plays() {
+        if glue::host(scope).videos.borrow().plays() && !media::in_shell(scope, this) {
             let host = glue::host(scope);
             return Ok(crate::video::read(&host, this, |e| e.video_width()).unwrap_or(0));
         }
@@ -55,7 +55,7 @@ impl HTMLVideoElementImpl for Impl {
     }
 
     fn get_video_height(scope: &mut Scope<'_, '_>, this: NodeId) -> Result<u32> {
-        if glue::host(scope).videos.borrow().plays() {
+        if glue::host(scope).videos.borrow().plays() && !media::in_shell(scope, this) {
             let host = glue::host(scope);
             return Ok(crate::video::read(&host, this, |e| e.video_height()).unwrap_or(0));
         }

@@ -74,6 +74,13 @@ pub fn system() -> Openers {
     Rc::new(move || probe.clone().map(|()| Box::new(System) as Box<dyn Opener>))
 }
 
+/// An element that plays a media source (`crate::media`): its decoder's
+/// newest picture.
+#[derive(Default)]
+struct Decoded {
+    frame: Option<Frame>,
+}
+
 struct Entry {
     realm: RealmId,
     element: MediaElement,
@@ -90,6 +97,7 @@ pub struct Videos {
     /// Device pixels per CSS pixel, for the first picture box.
     scale: f32,
     elements: BTreeMap<NodeId, Entry>,
+    decoded: BTreeMap<NodeId, Decoded>,
     promises: HashMap<u64, v8::Global<v8::PromiseResolver>>,
     next_promise: u64,
     last_tick: Option<Instant>,
@@ -105,6 +113,7 @@ impl Videos {
             openers,
             scale: 1.0,
             elements: BTreeMap::new(),
+            decoded: BTreeMap::new(),
             promises: HashMap::new(),
             next_promise: 0,
             last_tick: None,
@@ -124,7 +133,7 @@ impl Videos {
 
     /// When the next tick is due, while there are elements to tick.
     pub fn next_tick(&self) -> Option<Instant> {
-        if self.elements.is_empty() {
+        if self.elements.is_empty() && self.decoded.is_empty() {
             return None;
         }
         Some(self.last_tick.map_or_else(Instant::now, |t| t + TICK))
@@ -143,7 +152,21 @@ impl Videos {
 
     /// The newest picture of `node`, for composing.
     pub fn picture(&self, node: NodeId) -> Option<&Frame> {
-        self.elements.get(&node)?.frame.as_ref()
+        match self.elements.get(&node) {
+            Some(e) => e.frame.as_ref(),
+            None => self.decoded.get(&node)?.frame.as_ref(),
+        }
+    }
+
+    /// `node` plays a media source: its decoder's pictures are taken at
+    /// each tick.
+    pub fn expect_pictures(&mut self, node: NodeId) {
+        self.decoded.insert(node, Decoded::default());
+    }
+
+    /// `node` no longer plays a media source.
+    pub fn forget_picture(&mut self, node: NodeId) {
+        self.decoded.remove(&node);
     }
 
     /// Ask each element's player for pictures at most this big, in device
@@ -159,6 +182,7 @@ impl Videos {
     /// document.
     pub fn clear(&mut self) {
         self.elements.clear();
+        self.decoded.clear();
         self.promises.clear();
         self.new_picture = false;
     }
@@ -250,6 +274,12 @@ pub fn with<R>(host: &Host, node: NodeId, f: impl FnOnce(&mut MediaElement) -> R
     Some(f(&mut entry.element))
 }
 
+/// Stop `node`'s player and forget it: the element plays a media source
+/// now, in `crate::media`.
+pub fn forget(host: &Host, node: NodeId) {
+    host.videos.borrow_mut().elements.remove(&node);
+}
+
 /// Read `node`'s media element, if it has one yet.
 pub fn read<R>(host: &Host, node: NodeId, f: impl FnOnce(&MediaElement) -> R) -> Option<R> {
     host.videos
@@ -302,10 +332,22 @@ pub fn tick(host: &Rc<Host>, now: Instant) {
     let mut failed = None;
     {
         let mut videos = host.videos.borrow_mut();
-        if videos.elements.is_empty() || videos.last_tick.is_some_and(|t| now < t + TICK) {
+        let idle = videos.elements.is_empty() && videos.decoded.is_empty();
+        if idle || videos.last_tick.is_some_and(|t| now < t + TICK) {
             return;
         }
         videos.last_tick = Some(now);
+        if !videos.decoded.is_empty() {
+            drop(videos);
+            let pictures = crate::media::pictures(host);
+            videos = host.videos.borrow_mut();
+            for (node, frame) in pictures {
+                if let Some(d) = videos.decoded.get_mut(&node) {
+                    d.frame = Some(frame);
+                    videos.new_picture = true;
+                }
+            }
+        }
         let mut new_picture = false;
         let dom = host.dom.borrow();
         for (node, e) in videos.elements.iter_mut() {

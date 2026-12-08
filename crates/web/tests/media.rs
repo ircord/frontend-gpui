@@ -1,7 +1,8 @@
-//! The media element shell and the byte-counting media source: a `<video>`
+//! The media element shell and Media Source Extensions: a `<video>`
 //! fetches a fast-start MP4 in ranges, learns its duration and size, keeps
-//! time while it plays; with `MediaMode::Counting` a `MediaSource` takes
-//! fragmented MP4 and reports what it covers. Nothing is decoded.
+//! time while it plays; with `MediaMode::Adaptive` a `MediaSource` takes
+//! fragmented MP4 and WebM to the specification, and plays through
+//! decoders that decode nothing (`Measure`).
 
 mod support;
 
@@ -9,6 +10,8 @@ use std::time::Duration;
 
 use ircord_web::Config;
 use ircord_web::media::MediaMode;
+use ircord_web_media::mse::testdata::mp4::{self, S};
+use ircord_web_media::mse::testdata::webm::{self, B};
 use support::{Reply, page, page_with, serve, settle};
 
 fn mp4_box(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -51,22 +54,8 @@ fn header(timescale: u32, seconds: u32) -> Vec<u8> {
     [mp4_box(b"ftyp", b"isom\0\0\0\0isomavc1"), moov].concat()
 }
 
-/// A fragment of track 1 from `start` for `samples` × `each` ticks.
-fn fragment(start: u64, samples: u32, each: u32) -> Vec<u8> {
-    let tfhd = mp4_box(
-        b"tfhd",
-        &full(0x8, &[1u32.to_be_bytes(), each.to_be_bytes()].concat()),
-    );
-    let tfdt = mp4_box(b"tfdt", &full(1 << 24, &start.to_be_bytes()));
-    let mut trun = samples.to_be_bytes().to_vec();
-    trun.extend(std::iter::repeat_n(0u8, samples as usize * 4));
-    let trun = mp4_box(b"trun", &full(0x200, &trun));
-    let moof = mp4_box(b"moof", &mp4_box(b"traf", &[tfhd, tfdt, trun].concat()));
-    [moof, mp4_box(b"mdat", &vec![7u8; 20_000])].concat()
-}
-
 #[test]
-fn without_counting_there_is_no_media_source() {
+fn without_adaptive_there_is_no_media_source() {
     let mut p = page();
     let out = p
         .eval(
@@ -232,67 +221,214 @@ fn a_src_it_cannot_take_starts_loading_then_fails() {
     assert_eq!(out, "loadstart error,4,3");
 }
 
-#[test]
-fn the_counting_media_source_takes_fragments_and_plays_them_out() {
-    let mut stream = header(1000, 0);
-    let init_len = stream.len();
-    // Two seconds in two fragments.
-    stream.extend(fragment(0, 25, 40));
-    stream.extend(fragment(1000, 25, 40));
-    let server = serve(vec![Reply::ok("/seg", "application/octet-stream", stream)]);
+/// A page in `MediaMode::Adaptive`, its media sources on the decoders
+/// that decode nothing (`Measure`), at a server with `replies`.
+fn adaptive(replies: Vec<Reply>) -> (support::Server, ircord_web::Page) {
+    let server = serve(replies);
     let mut p = page_with(Config {
-        media: MediaMode::Counting,
+        media: MediaMode::Adaptive,
         ..Config::default()
     });
     p.load_html(server.url("page"), "<body></body>");
     p.run_until_idle(Duration::from_secs(5));
+    (server, p)
+}
+
+/// Thirty frames a second at 90 kHz, a key frame each second.
+fn second(start: u64) -> Vec<u8> {
+    let samples: Vec<S> = (0..30)
+        .map(|i| {
+            if i == 0 {
+                S::key(3000, 400)
+            } else {
+                S::delta(3000, 100)
+            }
+        })
+        .collect();
+    mp4::segment(1, start * 90_000, &samples)
+}
+
+const APPEND: &str = "const append = (sb, part) => new Promise(r => {
+       const seen = [];
+       for (const t of ['updatestart', 'update', 'updateend', 'error', 'abort'])
+         sb.addEventListener(t, () => seen.push(t));
+       sb.addEventListener('updateend', () => r(seen.join(' ')), { once: true });
+       sb.appendBuffer(part);
+     });
+     const get = async path => new Uint8Array(await (await fetch(path)).arrayBuffer());";
+
+#[test]
+fn types_are_answered_for_what_the_decoders_decode() {
+    let (_server, mut p) = adaptive(Vec::new());
+    let out = p
+        .eval(
+            "['video/mp4; codecs=\"avc1.4d401f\"', 'video/webm; codecs=\"vp9\"', 'video/webm; codecs=\"vp09.00.40.08\"',
+              'audio/webm; codecs=\"opus\"', 'audio/mp4; codecs=\"mp4a.40.2\"', 'video/mp4; codecs=\"av01.0.05M.08\"',
+              'video/mp4', 'audio/webm; codecs=\"vorbis\"', 'video/mp4; codecs=\"av99.0.05M.08\"', 'audio/webm; codecs=\"vp9\"',
+              'video/mp4; codecs=\"avc1.4d401f\"; width=99999', 'video/mp4; codecs=\"avc1.4d401f\"; framerate=60',
+              'video/mp4; codecs=\"avc1.4d401f\"; eotf=catavision', 'video/ogg', '']
+             .map(t => MediaSource.isTypeSupported(t) ? 1 : 0).join('')",
+        )
+        .unwrap();
+    assert_eq!(out, "111111100000100");
+}
+
+#[test]
+fn a_media_source_plays_fragmented_mp4_as_the_specification_says() {
+    let (_server, mut p) = adaptive(vec![
+        Reply::ok(
+            "/init",
+            "video/mp4",
+            mp4::init(&[mp4::video(1, 90_000)], None),
+        ),
+        Reply::ok("/s0", "video/mp4", second(0)),
+        Reply::ok("/s1", "video/mp4", second(1)),
+    ]);
     let script = format!(
         "window.log = []; window.ready = false;
+         {APPEND}
          const ms = new MediaSource();
          const v = document.createElement('video');
+         document.body.appendChild(v);
          window.v = v; window.ms = ms;
-         v.addEventListener('ended', () => log.push('ended'));
+         for (const t of ['loadedmetadata', 'canplay', 'ended', 'resize'])
+           v.addEventListener(t, () => log.push(t));
          ms.addEventListener('sourceopen', async () => {{
-           log.push('open');
+           log.push('open ' + ms.readyState);
            const sb = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4d401f\"');
            window.sb = sb;
-           sb.addEventListener('error', () => log.push('unreadable'));
-           const bytes = new Uint8Array(await (await fetch('/seg')).arrayBuffer());
-           const append = part => new Promise(r => {{ sb.addEventListener('updateend', r, {{ once: true }}); sb.appendBuffer(part); }});
-           // A box shorter than its own header: an error, and the buffer
-           // stays usable.
-           await append(new Uint8Array([0, 0, 0, 4, 109, 111, 111, 102]));
-           await append(bytes.subarray(0, {init_len}));
-           log.push('init ' + ms.duration + ' ' + v.readyState);
-           await append(bytes.subarray({init_len}, {init_len} + 7000));
-           await append(bytes.subarray({init_len} + 7000));
-           log.push('ranges ' + sb.buffered.length + ' ' + sb.buffered.start(0) + '-' + sb.buffered.end(0) + ' of ' + [...ms.sourceBuffers].length);
+           ms.activeSourceBuffers.onaddsourcebuffer = () => log.push('active');
+           const events = await append(sb, await get('/init'));
+           log.push('init: ' + events + ' | ' + ms.duration + ' ' + v.readyState + ' ' + v.videoWidth + 'x' + v.videoHeight);
+           const s0 = await get('/s0');
+           sb.appendBuffer(s0);
+           let busy = 'none';
+           try {{ sb.appendBuffer(s0) }} catch (e) {{ busy = e.name }}
+           log.push('busy: ' + busy);
+           await new Promise(r => sb.addEventListener('updateend', r, {{ once: true }}));
+           await append(sb, await get('/s1'));
+           log.push('ranges ' + sb.buffered.length + ' ' + sb.buffered.start(0) + '-' + sb.buffered.end(0));
+           let shorter = 'none';
+           try {{ ms.duration = 1 }} catch (e) {{ shorter = e.name }}
+           log.push('shorter: ' + shorter);
            ms.endOfStream();
            window.ready = true;
-         }});
-         v.src = URL.createObjectURL(ms);
-         log.push([MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.4d401f\"'), MediaSource.isTypeSupported('video/webm; codecs=\"vp9\"')].join('/'));",
+         }}, {{ once: true }});
+         v.src = URL.createObjectURL(ms);",
     );
     let out = settle(
         &mut p,
         &script,
         "window.ready",
-        "log.join(' | ') + ' | ' + [ms.readyState, ms.duration, v.duration, v.readyState].join()",
+        "log.join(' | ') + ' | ' + [ms.readyState, ms.duration, v.duration, v.readyState, ms.sourceBuffers.length, ms.activeSourceBuffers.length].join()",
     );
     assert_eq!(
         out,
-        "true/false | open | unreadable | init Infinity 1 | ranges 1 0-2 of 1 | ended,2,2,4"
+        "open open | resize | loadedmetadata | active | init: updatestart update updateend | Infinity 1 1280x720 | busy: InvalidStateError \
+         | canplay | ranges 1 0-2 | shorter: InvalidStateError | ended,2,2,4,1,1"
     );
-    assert!(p.diagnostics().media_bytes > 40_000);
+    assert!(p.diagnostics().media_bytes > 8_000);
     let out = settle(
         &mut p,
         "v.play();",
         "log.includes('ended')",
-        "[v.currentTime, v.ended].join()",
+        "[v.currentTime, v.ended, v.buffered.end(0)].join()",
     );
-    assert_eq!(out, "2,true");
-    let out = p
-        .eval("let e = 'none'; try { ms.addSourceBuffer('audio/webm; codecs=\"opus\"') } catch (x) { e = x.name } e")
-        .unwrap();
-    assert_eq!(out, "NotSupportedError");
+    assert_eq!(out, "2,true,2");
+    // Seeking back and removing what was played.
+    let out = settle(
+        &mut p,
+        "window.removed = false; v.currentTime = 0.5;
+         try { sb.remove(0, 1) } catch (e) { window.removed = e.name + ': ' + e.message }
+         sb.onupdateend = () => window.removed = true;
+         ms.onsourceopen = () => log.push('reopened');",
+        "window.removed !== false",
+        "(() => { try { return [window.removed, log.at(-1), ms.readyState, sb.buffered.length, sb.buffered.start(0), v.readyState].join() } catch (e) { return e.name + ': ' + e.message } })()",
+    );
+    assert_eq!(out, "true,reopened,open,1,1,1");
+}
+
+#[test]
+fn an_append_the_format_refuses_is_a_decode_error() {
+    let (_server, mut p) = adaptive(Vec::new());
+    let out = settle(
+        &mut p,
+        &format!(
+            "window.log = []; window.done = false;
+             {APPEND}
+             const ms = new MediaSource();
+             const v = document.createElement('video');
+             window.v = v; window.ms = ms;
+             v.addEventListener('error', () => log.push('element error ' + v.error.code));
+             ms.addEventListener('sourceended', () => log.push('sourceended'));
+             ms.addEventListener('sourceclose', () => log.push('sourceclose'));
+             ms.addEventListener('sourceopen', async () => {{
+               const sb = ms.addSourceBuffer('video/mp4');
+               // A box shorter than its own header.
+               log.push(await append(sb, new Uint8Array([0, 0, 0, 4, 109, 111, 111, 102])));
+               window.done = true;
+             }}, {{ once: true }});
+             v.src = URL.createObjectURL(ms);"
+        ),
+        "window.done && log.includes('element error 4')",
+        "log.join(' | ') + ' | ' + ms.readyState",
+    );
+    assert_eq!(
+        out,
+        "updatestart error updateend | sourceended | element error 4 | ended"
+    );
+}
+
+#[test]
+fn webm_sound_and_picture_in_two_buffers() {
+    let blocks = |track: u8, n: i16, step: i16| -> Vec<B> {
+        (0..n)
+            .map(|i| B::simple(track, i * step, i == 0 || track == 2, 60))
+            .collect()
+    };
+    let video = [
+        webm::header(&[webm::vp9(1)], None, false),
+        webm::cluster(0, &blocks(1, 30, 33), true),
+    ]
+    .concat();
+    let audio = [
+        webm::header(&[webm::opus(2)], None, false),
+        webm::cluster(0, &blocks(2, 40, 20), true),
+    ]
+    .concat();
+    let (_server, mut p) = adaptive(vec![
+        Reply::ok("/v", "video/webm", video),
+        Reply::ok("/a", "audio/webm", audio),
+    ]);
+    let out = settle(
+        &mut p,
+        &format!(
+            "window.log = []; window.done = false;
+             {APPEND}
+             const ms = new MediaSource();
+             const v = document.createElement('video');
+             window.v = v; window.ms = ms;
+             ms.addEventListener('sourceopen', async () => {{
+               const vb = ms.addSourceBuffer('video/webm; codecs=\"vp9\"');
+               const ab = ms.addSourceBuffer('audio/webm; codecs=\"opus\"');
+               await append(vb, await get('/v'));
+               log.push('video only: ' + v.readyState + ' ' + ms.activeSourceBuffers.length);
+               await append(ab, await get('/a'));
+               log.push('both: ' + v.readyState + ' ' + ms.activeSourceBuffers.length);
+               log.push([vb.buffered.end(0).toFixed(3), ab.buffered.end(0).toFixed(3), v.buffered.end(0).toFixed(3)].join(' '));
+               ms.endOfStream();
+               log.push(v.buffered.end(0).toFixed(3) + ' ' + ms.duration.toFixed(3));
+               window.done = true;
+             }}, {{ once: true }});
+             v.src = URL.createObjectURL(ms);"
+        ),
+        "window.done",
+        "log.join(' | ')",
+    );
+    // Picture to 0.990 s (the last frame as long as the others), sound to
+    // 0.8 s: together to 0.8 s, and to the end of both once ended.
+    assert_eq!(
+        out,
+        "video only: 0 1 | both: 3 2 | 0.990 0.800 0.800 | 0.990 0.990"
+    );
 }

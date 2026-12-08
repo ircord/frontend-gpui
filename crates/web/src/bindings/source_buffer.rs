@@ -1,9 +1,13 @@
-//! `SourceBuffer` of the byte-counting media source: an append is read
-//! only for the time it covers (`media::mp4`), counted, and dropped.
+//! `SourceBuffer`: the checks, the `updating` flag and the events of Media
+//! Source Extensions; the byte stream and the track buffers are
+//! `ircord_web_media::mse::SourceBuffer` (`SourceBufferData::buffer`).
+
+use ircord_web_media::mse::{Mime, Mode};
 
 use super::Impl;
 use super::generated::*;
 use super::html_element::handlers;
+use super::media_source::queue_list;
 use super::time_ranges::new_ranges;
 use crate::events::{self, Target};
 use crate::fetch;
@@ -29,25 +33,24 @@ fn invalid(what: &str, why: &str) -> Error {
     )
 }
 
+const REMOVED: &str = "This SourceBuffer has been removed from the parent media source.";
+const UPDATING: &str =
+    "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.";
+const PARSING: &str = "A media segment is being parsed; abort() first.";
+
 /// The checks every change makes: still in its source, not updating.
 fn ready_for(scope: &mut Scope<'_, '_>, this: PlatformRef, what: &str) -> Result<PlatformRef> {
     let (removed, updating, source) = with(scope, this, |d| (d.removed, d.updating, d.source))?;
     if removed {
-        return Err(invalid(
-            what,
-            "This SourceBuffer has been removed from the parent media source.",
-        ));
+        return Err(invalid(what, REMOVED));
     }
     if updating {
-        return Err(invalid(
-            what,
-            "This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.",
-        ));
+        return Err(invalid(what, UPDATING));
     }
     Ok(source)
 }
 
-/// An append or removal on a media source that had ended opens it again.
+/// A change to a media source that had ended opens it again.
 fn reopen(scope: &mut Scope<'_, '_>, source: PlatformRef) {
     let host = glue::host(scope);
     let reopened = host
@@ -70,6 +73,79 @@ fn fire(scope: &mut Scope<'_, '_>, this: PlatformRef, types: &[&str]) {
     }
 }
 
+fn ended(scope: &mut Scope<'_, '_>, source: PlatformRef) -> bool {
+    glue::host(scope)
+        .object::<MediaSourceData>(source)
+        .is_some_and(|m| m.ready == "ended")
+}
+
+/// The buffer append algorithm, run as a task after `appendBuffer()`.
+fn append_task(scope: &mut Scope<'_, '_>, this: PlatformRef, generation: u32, bytes: Vec<u8>) {
+    let current = with(scope, this, |d| d.generation == generation && d.updating).unwrap_or(false);
+    if !current {
+        return;
+    }
+    fire(scope, this, &["updatestart"]);
+    // A handler may have aborted or removed it.
+    let still = |scope: &mut Scope<'_, '_>| {
+        with(scope, this, |d| d.generation == generation && d.updating).unwrap_or(false)
+    };
+    if !still(scope) {
+        return;
+    }
+    let host = glue::host(scope);
+    host.diagnostics.borrow_mut().media_bytes += bytes.len() as u64;
+    let decoders = media::decoders(&host);
+    let Ok((source, outcome)) = with(scope, this, |d| (d.source, d.buffer.append(&bytes, decoders.as_ref()))) else {
+        return;
+    };
+    match outcome {
+        Ok(out) => {
+            for d in out.init_durations {
+                let nan = host
+                    .object::<MediaSourceData>(source)
+                    .is_some_and(|m| m.duration.is_nan());
+                if nan {
+                    let _ = media::duration_change(scope, source, d.unwrap_or(f64::INFINITY));
+                }
+            }
+            if out.first_init {
+                let newly = with(scope, this, |d| !std::mem::replace(&mut d.active, true)).unwrap_or(false);
+                if newly {
+                    queue_list(scope, source, true, "addsourcebuffer");
+                }
+            }
+            if let Some(end) = out.group_end {
+                let duration = host
+                    .object::<MediaSourceData>(source)
+                    .map_or(f64::NAN, |m| m.duration);
+                if end > duration || duration.is_nan() {
+                    let _ = media::duration_change(scope, source, duration.max(end));
+                }
+            }
+            with(scope, this, |d| d.updating = false).ok();
+            media::queue_events(scope, Target::from_platform(this), &["update", "updateend"]);
+            media::source_changed(scope, source);
+        }
+        Err(why) => {
+            // The append error algorithm.
+            log::debug!("SourceBuffer: append error: {why}");
+            with(scope, this, |d| {
+                d.buffer.reset_parser_state();
+                d.updating = false;
+            })
+            .ok();
+            media::queue_events(scope, Target::from_platform(this), &["error", "updateend"]);
+            let open = host
+                .object::<MediaSourceData>(source)
+                .is_some_and(|m| m.ready == "open");
+            if open {
+                media::end_of_stream(scope, source, Some("decode"));
+            }
+        }
+    }
+}
+
 impl SourceBufferImpl for Impl {
     handlers!(Target::from_platform, PlatformRef;
         get_onupdatestart set_onupdatestart "updatestart",
@@ -80,21 +156,21 @@ impl SourceBufferImpl for Impl {
     );
 
     fn get_mode(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<String> {
-        with(scope, this, |d| d.mode.clone())
+        with(scope, this, |d| match d.buffer.mode {
+            Mode::Segments => "segments".to_string(),
+            Mode::Sequence => "sequence".to_string(),
+        })
     }
 
     fn set_mode(scope: &mut Scope<'_, '_>, this: PlatformRef, value: String) -> Result<()> {
-        if value != "segments" && value != "sequence" {
-            return Ok(());
-        }
+        let mode = match value.as_str() {
+            "segments" => Mode::Segments,
+            "sequence" => Mode::Sequence,
+            _ => return Ok(()),
+        };
         let source = ready_for(scope, this, "mode")?;
         reopen(scope, source);
-        with(scope, this, |d| {
-            if value == "sequence" {
-                d.group_end = d.ranges.last().map(|r| r.1);
-            }
-            d.mode = value;
-        })
+        with(scope, this, |d| d.buffer.set_mode(mode))?.map_err(|_| invalid("mode", PARSING))
     }
 
     fn get_updating(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<bool> {
@@ -102,18 +178,17 @@ impl SourceBufferImpl for Impl {
     }
 
     fn get_buffered(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<PlatformRef> {
-        let (removed, ranges) = with(scope, this, |d| (d.removed, d.ranges.clone()))?;
+        let (removed, source) = with(scope, this, |d| (d.removed, d.source))?;
         if removed {
-            return Err(invalid(
-                "buffered",
-                "This SourceBuffer has been removed from the parent media source.",
-            ));
+            return Err(invalid("buffered", REMOVED));
         }
+        let ended = ended(scope, source);
+        let ranges = with(scope, this, |d| d.buffer.buffered(ended))?;
         Ok(new_ranges(scope, ranges))
     }
 
     fn get_timestamp_offset(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<f64> {
-        with(scope, this, |d| d.offset)
+        with(scope, this, |d| d.buffer.timestamp_offset())
     }
 
     fn set_timestamp_offset(
@@ -123,16 +198,12 @@ impl SourceBufferImpl for Impl {
     ) -> Result<()> {
         let source = ready_for(scope, this, "timestampOffset")?;
         reopen(scope, source);
-        with(scope, this, |d| {
-            d.offset = value;
-            if d.mode == "sequence" {
-                d.group_end = Some(value);
-            }
-        })
+        with(scope, this, |d| d.buffer.set_timestamp_offset(value))?
+            .map_err(|_| invalid("timestampOffset", PARSING))
     }
 
     fn get_append_window_start(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<f64> {
-        with(scope, this, |d| d.window.0)
+        with(scope, this, |d| d.buffer.append_window.0)
     }
 
     fn set_append_window_start(
@@ -142,16 +213,18 @@ impl SourceBufferImpl for Impl {
     ) -> Result<()> {
         ready_for(scope, this, "appendWindowStart")?;
         with(scope, this, |d| {
-            if value < 0.0 || value >= d.window.1 {
-                return Err(Error::Type("Failed to set the 'appendWindowStart' property on 'SourceBuffer': out of range".into()));
+            if value < 0.0 || value >= d.buffer.append_window.1 {
+                return Err(Error::Type(format!(
+                    "Failed to set the 'appendWindowStart' property on 'SourceBuffer': The value provided ({value}) is negative or not less than appendWindowEnd."
+                )));
             }
-            d.window.0 = value;
+            d.buffer.append_window.0 = value;
             Ok(())
         })?
     }
 
     fn get_append_window_end(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<f64> {
-        with(scope, this, |d| d.window.1)
+        with(scope, this, |d| d.buffer.append_window.1)
     }
 
     fn set_append_window_end(
@@ -161,13 +234,12 @@ impl SourceBufferImpl for Impl {
     ) -> Result<()> {
         ready_for(scope, this, "appendWindowEnd")?;
         with(scope, this, |d| {
-            if value.is_nan() || value <= d.window.0 {
-                return Err(Error::Type(
-                    "Failed to set the 'appendWindowEnd' property on 'SourceBuffer': out of range"
-                        .into(),
-                ));
+            if value.is_nan() || value <= d.buffer.append_window.0 {
+                return Err(Error::Type(format!(
+                    "Failed to set the 'appendWindowEnd' property on 'SourceBuffer': The value provided ({value}) is NaN or not greater than appendWindowStart."
+                )));
             }
-            d.window.1 = value;
+            d.buffer.append_window.1 = value;
             Ok(())
         })?
     }
@@ -180,84 +252,43 @@ impl SourceBufferImpl for Impl {
         let bytes = fetch::buffer_bytes(data).ok_or_else(|| {
             Error::Type("Failed to execute 'appendBuffer' on 'SourceBuffer': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.".into())
         })?;
+        // The prepare append algorithm.
         let source = ready_for(scope, this, "appendBuffer")?;
+        let host = glue::host(scope);
+        let node = media::element_of(&host, source);
+        if let Some(node) = node
+            && media::with(scope, node, |e| e.error.is_some())
+        {
+            return Err(invalid(
+                "appendBuffer",
+                "The HTMLMediaElement.error attribute is not null.",
+            ));
+        }
         reopen(scope, source);
+        let position = node.map_or(0.0, |n| media::with(scope, n, |e| e.time));
+        let room = with(scope, this, |d| d.buffer.evict(bytes.len(), position))?;
+        // What eviction took may change what plays.
+        media::source_changed(scope, source);
+        if !room {
+            return Err(Error::Dom(
+                "QuotaExceededError",
+                "Failed to execute 'appendBuffer' on 'SourceBuffer': The SourceBuffer is full, and cannot free space to append additional buffers.".into(),
+            ));
+        }
         let generation = with(scope, this, |d| {
             d.updating = true;
             d.generation
         })?;
-        let host = glue::host(scope);
         let realm = glue::current_realm(scope);
         host.queue_task(
             realm,
-            Box::new(move |scope| {
-                let current = with(scope, this, |d| d.generation == generation && d.updating)
-                    .unwrap_or(false);
-                if !current {
-                    return;
-                }
-                fire(scope, this, &["updatestart"]);
-                let host = glue::host(scope);
-                host.diagnostics.borrow_mut().media_bytes += bytes.len() as u64;
-                let outcome = with(scope, this, |d| {
-                    let had_moov = d.reader.has_moov;
-                    let ranges = d.reader.push(&bytes);
-                    if d.reader.broken && !had_moov && !d.reader.has_moov {
-                        // The buffer stays usable: a later initialization
-                        // segment is read afresh.
-                        d.reader = Default::default();
-                        return Err(());
-                    }
-                    for (s, e) in ranges {
-                        let (s, e) = match (d.mode.as_str(), d.group_end) {
-                            // In sequence mode, media follows on from the
-                            // last, whatever its own times say.
-                            ("sequence", Some(at)) => (at, at + (e - s)),
-                            ("sequence", None) => {
-                                d.offset = -s;
-                                (0.0, e - s)
-                            }
-                            _ => (s + d.offset, e + d.offset),
-                        };
-                        if d.mode == "sequence" {
-                            d.group_end = Some(e);
-                        }
-                        let s = s.max(d.window.0);
-                        let e = e.min(d.window.1);
-                        media::add_range(&mut d.ranges, (s, e));
-                    }
-                    Ok(d.reader.duration.filter(|_| d.reader.has_moov))
-                })
-                .unwrap_or(Err(()));
-                let still = with(scope, this, |d| d.generation == generation).unwrap_or(false);
-                if !still {
-                    return;
-                }
-                with(scope, this, |d| d.updating = false).ok();
-                match outcome {
-                    Ok(init_duration) => {
-                        // A first initialization segment gives the source its
-                        // duration, when the page has not.
-                        if let Some(mut m) = host.object_mut::<MediaSourceData>(source)
-                            && m.duration.is_nan()
-                        {
-                            m.duration = init_duration.unwrap_or(f64::INFINITY);
-                        }
-                        fire(scope, this, &["update", "updateend"]);
-                        media::source_changed(scope, source);
-                    }
-                    Err(()) => {
-                        log::debug!("SourceBuffer: an append this engine cannot read");
-                        fire(scope, this, &["error", "updateend"]);
-                    }
-                }
-            }),
+            Box::new(move |scope| append_task(scope, this, generation, bytes)),
         );
         Ok(())
     }
 
     fn abort(scope: &mut Scope<'_, '_>, this: PlatformRef) -> Result<()> {
-        let (removed, source) = with(scope, this, |d| (d.removed, d.source))?;
+        let (removed, source, removing) = with(scope, this, |d| (d.removed, d.source, d.removing))?;
         let open = glue::host(scope)
             .object::<MediaSourceData>(source)
             .is_some_and(|m| m.ready == "open");
@@ -267,14 +298,17 @@ impl SourceBufferImpl for Impl {
                 "The parent media source's readyState is not 'open'.",
             ));
         }
+        if removing {
+            return Err(invalid("abort", "A remove() is in progress."));
+        }
         let was = with(scope, this, |d| {
             d.generation = d.generation.wrapping_add(1);
-            d.window = (0.0, f64::INFINITY);
             std::mem::replace(&mut d.updating, false)
         })?;
         if was {
             media::queue_events(scope, Target::from_platform(this), &["abort", "updateend"]);
         }
+        with(scope, this, |d| d.buffer.abort())?;
         Ok(())
     }
 
@@ -286,7 +320,9 @@ impl SourceBufferImpl for Impl {
             ));
         }
         let source = ready_for(scope, this, "changeType")?;
-        if !media::is_type_supported(&r#type) {
+        let host = glue::host(scope);
+        let mime = Mime::parse(&r#type).filter(|_| media::is_type_supported(&host, &r#type));
+        let Some(mime) = mime else {
             return Err(Error::Dom(
                 "NotSupportedError",
                 format!(
@@ -294,9 +330,9 @@ impl SourceBufferImpl for Impl {
                     r#type
                 ),
             ));
-        }
+        };
         reopen(scope, source);
-        with(scope, this, |d| d.mime = r#type)
+        with(scope, this, |d| d.buffer.change_type(mime))
     }
 
     fn remove(scope: &mut Scope<'_, '_>, this: PlatformRef, start: f64, end: f64) -> Result<()> {
@@ -310,6 +346,7 @@ impl SourceBufferImpl for Impl {
         reopen(scope, source);
         let generation = with(scope, this, |d| {
             d.updating = true;
+            d.removing = true;
             d.generation
         })?;
         let host = glue::host(scope);
@@ -324,8 +361,9 @@ impl SourceBufferImpl for Impl {
                 }
                 fire(scope, this, &["updatestart"]);
                 with(scope, this, |d| {
-                    media::remove_range(&mut d.ranges, start, end);
+                    d.buffer.remove_range(start, end);
                     d.updating = false;
+                    d.removing = false;
                 })
                 .ok();
                 fire(scope, this, &["update", "updateend"]);

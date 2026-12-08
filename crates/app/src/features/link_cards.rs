@@ -59,8 +59,9 @@ const TICK: Duration = Duration::from_millis(250);
 /// The setting's place in the app's state file.
 const SECTION: &str = "inlinePlayer";
 
-/// Opens one engine page.
-pub type Launch = Rc<dyn Fn() -> Result<Connection, String>>;
+/// Opens one engine page; `true` lets the player take its adaptive
+/// streams ([`adaptive`]).
+pub type Launch = Rc<dyn Fn(bool) -> Result<Connection, String>>;
 
 /// The web engine, when this build has one (see [`install`]).
 pub struct Engine(pub Launch);
@@ -81,6 +82,11 @@ pub fn install(launch: Launch, cx: &mut App) {
                     SettingsRow::new("link-cards-inline-player", t!("link-cards-inline-player"))
                         .description(t!("link-cards-inline-player-help"))
                         .keywords(t!("link-cards-inline-player-keywords")),
+                )
+                .row(
+                    SettingsRow::new("link-cards-adaptive", t!("link-cards-adaptive"))
+                        .description(t!("link-cards-adaptive-help"))
+                        .keywords(t!("link-cards-adaptive-keywords")),
                 ),
         );
     });
@@ -92,34 +98,61 @@ pub fn available(cx: &App) -> bool {
     cx.has_global::<Engine>()
 }
 
-/// The setting, once read from the state file.
+/// The settings, once read from the state file: `on` ("Play YouTube
+/// here") and `adaptive` (its higher quality), both off until turned on.
 #[derive(Default)]
-struct Setting(Option<bool>);
+struct Setting(Option<BTreeMap<String, bool>>);
 impl Global for Setting {}
+
+fn setting(session: &Entity<Session>, key: &str, cx: &mut App) -> bool {
+    if cx.try_global::<Setting>().is_none_or(|s| s.0.is_none()) {
+        let saved: BTreeMap<String, bool> = session.read(cx).config.section(SECTION);
+        cx.default_global::<Setting>().0 = Some(saved);
+    }
+    cx.global::<Setting>()
+        .0
+        .as_ref()
+        .and_then(|s| s.get(key).copied())
+        .unwrap_or(false)
+}
+
+fn set_setting(session: &Entity<Session>, key: &str, on: bool, cx: &mut App) {
+    setting(session, key, cx);
+    let config = session.read(cx).config.clone();
+    let mut saved: BTreeMap<String, bool> = config.section(SECTION);
+    saved.insert(key.into(), on);
+    if let Err(e) = config.save_section(SECTION, &saved) {
+        log::warn!("save the inline player setting: {e}");
+    }
+    if let Some(s) = cx.default_global::<Setting>().0.as_mut() {
+        s.insert(key.into(), on);
+    }
+}
 
 /// Whether "Play YouTube here" is on (off until turned on).
 pub fn enabled(session: &Entity<Session>, cx: &mut App) -> bool {
-    if let Some(on) = cx.try_global::<Setting>().and_then(|s| s.0) {
-        return on;
-    }
-    let saved: BTreeMap<String, bool> = session.read(cx).config.section(SECTION);
-    let on = saved.get("on").copied().unwrap_or(false);
-    cx.default_global::<Setting>().0 = Some(on);
-    on
+    setting(session, "on", cx)
 }
 
 /// Turn "Play YouTube here" on or off; off closes a playing page.
 pub fn set_enabled(session: &Entity<Session>, on: bool, cx: &mut App) {
-    let config = session.read(cx).config.clone();
-    let mut saved: BTreeMap<String, bool> = config.section(SECTION);
-    saved.insert("on".into(), on);
-    if let Err(e) = config.save_section(SECTION, &saved) {
-        log::warn!("save the inline player setting: {e}");
-    }
-    cx.default_global::<Setting>().0 = Some(on);
+    set_setting(session, "on", on, cx);
     if !on {
         stop(cx);
     }
+    cx.refresh_windows();
+}
+
+/// Whether the player may take YouTube's adaptive streams, for higher
+/// quality (off until turned on). The engine does so only where it can
+/// decode them; otherwise the plain stream plays, as with it off.
+pub fn adaptive(session: &Entity<Session>, cx: &mut App) -> bool {
+    setting(session, "adaptive", cx)
+}
+
+/// Turn the adaptive streams on or off, for the next page played.
+pub fn set_adaptive(session: &Entity<Session>, on: bool, cx: &mut App) {
+    set_setting(session, "adaptive", on, cx);
     cx.refresh_windows();
 }
 
@@ -247,7 +280,7 @@ fn play(ctx: &EmbedCtx, window: &mut Window, cx: &mut App) {
     let Some(launch) = cx.try_global::<Engine>().map(|e| e.0.clone()) else {
         return;
     };
-    let connection = match launch() {
+    let connection = match launch(adaptive(&ctx.session, cx)) {
         Ok(c) => c,
         Err(why) => return fail(&ctx.key, &why, cx),
     };
@@ -448,7 +481,23 @@ fn poster(ctx: &EmbedCtx, theme: &Theme) -> impl IntoElement + use<> {
 fn settings(ctx: &SettingsCtx, _window: &mut Window, cx: &mut App) -> AnyElement {
     let theme = theme::get(cx).clone();
     let on = enabled(&ctx.session, cx);
+    let higher = adaptive(&ctx.session, cx);
     let session = ctx.session.clone();
+    let adaptive_session = ctx.session.clone();
+    let adaptive_row = crate::settings::row(
+        ctx,
+        "link-cards-adaptive",
+        t!("link-cards-adaptive"),
+        Some(t!("link-cards-adaptive-help").into()),
+        Switch::new("link-cards-adaptive-switch")
+            .checked(higher)
+            .accessibility_label(t!("link-cards-adaptive"))
+            .on_click(move |on, _, cx| {
+                set_adaptive(&adaptive_session, *on, cx);
+                crate::settings::saved(cx);
+            }),
+        &theme,
+    );
     div()
         .id("experimental-settings")
         .test_support()
@@ -475,5 +524,6 @@ fn settings(ctx: &SettingsCtx, _window: &mut Window, cx: &mut App) -> AnyElement
                 }),
             &theme,
         ))
+        .child(adaptive_row)
         .into_any_element()
 }

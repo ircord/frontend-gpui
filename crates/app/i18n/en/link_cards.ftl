@@ -6,6 +6,9 @@ link-cards-experimental-note = Features still being built. They may change, stop
 link-cards-inline-player = Play YouTube here
 link-cards-inline-player-help = Plays YouTube links inside the message with IRCord's own web engine. When it cannot play one, the link opens in your browser as before.
 link-cards-inline-player-keywords = youtube, inline, embed, player, video, web engine
+link-cards-adaptive = Higher quality
+link-cards-adaptive-help = Lets the player choose YouTube's adaptive streams, 720p and up, where IRCord can decode them itself. Where it cannot, or when YouTube withholds a stream, nothing changes: the plain stream plays, or the link opens in your browser.
+link-cards-adaptive-keywords = quality, hd, 720p, 1080p, adaptive, streaming, media source
 
 link-cards-play = Play { $title } here
 link-cards-page = { $title }, playing in the message
