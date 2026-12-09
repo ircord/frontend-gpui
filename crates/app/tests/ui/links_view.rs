@@ -1062,6 +1062,17 @@ fn a_card_copies_its_link_by_button_and_key(cx: &mut TestAppContext) {
 
     // The key copies the chosen card's, but not a hidden card's, which
     // shows nothing of its link until shown.
+    // The hint along the bottom names the key Copy link is bound to.
+    let key = ircord_app::features::shortcuts::chord_label(COPY, cfg!(target_os = "macos"));
+    reads(
+        &f,
+        cx,
+        "links-keyboard",
+        &format!(
+            "↑ ↓ to choose · Enter to jump to the post · {key} to copy its link · Esc to return"
+        ),
+    );
+
     // The keys work in the filter box, where the view puts the focus.
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     click(&f, cx, "links-filter");
@@ -1072,8 +1083,8 @@ fn a_card_copies_its_link_by_button_and_key(cx: &mut TestAppContext) {
     press(&f, cx, COPY);
     assert_eq!(clipboard(cx).as_deref(), Some("before"));
     click(&f, cx, "links-card-1-show");
+    // Show puts the focus back in the filter box: the key works at once.
     shows(&f, cx, "links-card-1-copy");
-    click(&f, cx, "links-filter");
     press(&f, cx, COPY);
     assert_eq!(
         clipboard(cx).as_deref(),

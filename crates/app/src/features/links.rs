@@ -1446,6 +1446,12 @@ impl LinksView {
         }
     }
 
+    /// Put the focus back in the filter box, where the view's keys work, after
+    /// a click removed the control that held it (Show, a chip, Clear…).
+    fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.focus_handle(cx).focus(window, cx);
+    }
+
     /// Copy the chosen card's link, unless the card hides behind its notice.
     fn copy_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client(cx) else {
@@ -1472,6 +1478,7 @@ impl LinksView {
         card: &LinkCard,
         selected: bool,
         theme: &Theme,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, hint) = notice_text(why);
         let card = card.clone();
@@ -1518,7 +1525,10 @@ impl LinksView {
                             )
                             .child(div().text_xs().text_color(theme.muted).child(hint)),
                     )
-                    .on_click(move |_, window, cx| reveal_card(&card, why, window, cx)),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        reveal_card(&card, why, window, cx);
+                        this.focus_filter(window, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1536,7 +1546,7 @@ impl LinksView {
         let id = format!("links-card-{i}");
         let selected = i == self.selected;
         if let Some(why) = shown.hidden {
-            return self.hidden_card(id, why, card, selected, theme);
+            return self.hidden_card(id, why, card, selected, theme, cx);
         }
         let source = card.sources.first();
         let response = match &shown.preview {
@@ -2092,7 +2102,10 @@ impl Render for LinksView {
                     .child(div().text_color(theme.accent).child(format!("{key}:")))
                     .child(div().text_color(theme.text).child(value))
                     .child(ui::icon::icon(IconName::Close, theme.muted))
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove(&chip, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove(&chip, cx);
+                        this.focus_filter(window, cx);
+                    })),
             );
         }
         let toolbar = div()
@@ -2172,7 +2185,10 @@ impl Render for LinksView {
                     "links-retry",
                     t!("links-view-try-again"),
                     &theme,
-                    cx.listener(|this, _, _, cx| this.reload(cx)),
+                    cx.listener(|this, _, window, cx| {
+                        this.reload(cx);
+                        this.focus_filter(window, cx);
+                    }),
                 ))
                 .into_any_element()
         } else if !l.loaded || (pending && l.items.is_empty()) {
@@ -2221,7 +2237,10 @@ impl Render for LinksView {
                         "links-clear",
                         t!("links-view-clear-filters"),
                         &theme,
-                        cx.listener(|this, _, window, cx| this.clear(window, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.clear(window, cx);
+                            this.focus_filter(window, cx);
+                        }),
                     ))
                 })
                 .into_any_element()
@@ -2234,7 +2253,10 @@ impl Render for LinksView {
                 l.loading_more,
                 l.more_error.as_deref(),
                 &theme,
-                cx.listener(|this, _, _, cx| this.load_more(cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.load_more(cx);
+                    this.focus_filter(window, cx);
+                }),
             );
             let w_guard = client.clone();
             let w = w_guard.read();
@@ -2320,6 +2342,9 @@ impl Render for LinksView {
             .child(div().px_4().pb_4().child(body))
             .child(
                 div()
+                    .id("links-keyboard")
+                    .test_support()
+                    .aria_label(SharedString::from(keyboard.clone()))
                     .px_4()
                     .py_1()
                     .border_t_1()
