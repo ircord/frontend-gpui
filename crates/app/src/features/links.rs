@@ -77,8 +77,15 @@ gpui_kit::actions!(
     [
         /// Open the links view.
         OpenLinks,
+        /// Copy the chosen card's link.
+        CopyLink,
     ]
 );
+
+/// The key context of the links view, where its own keys apply.
+const KEY_CONTEXT: &str = "LinksView";
+/// The registered key ID of Copy link.
+const COPY_KEY: &str = "links-copy";
 
 /// How long typing pauses before the list is read for it.
 const DEBOUNCE: Duration = Duration::from_millis(220);
@@ -121,6 +128,17 @@ pub fn init(cx: &mut App) {
             "",
             Some("Root"),
             OpenLinks,
+        ));
+        r.keys.add(KeyDefault::new(
+            COPY_KEY,
+            t!("links-view-copy-key"),
+            if cfg!(target_os = "macos") {
+                "cmd-shift-c"
+            } else {
+                "ctrl-shift-c"
+            },
+            Some(KEY_CONTEXT),
+            CopyLink,
         ));
     });
 }
@@ -1428,6 +1446,25 @@ impl LinksView {
         }
     }
 
+    /// Put the focus back in the filter box, where the view's keys work, after
+    /// a click removed the control that held it (Show, a chip, Clear…).
+    fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.focus_handle(cx).focus(window, cx);
+    }
+
+    /// Copy the chosen card's link, unless the card hides behind its notice.
+    fn copy_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        let Some(card) = self.list.items.get(self.selected).cloned() else {
+            return;
+        };
+        if card_covered(&client, &card, cx).is_none() {
+            crate::features::viewer::copy_link(&card.url, window, cx);
+        }
+    }
+
     fn open_posts(&self, card: &LinkCard, window: &mut Window, cx: &mut App) {
         open_posts(&self.session, card, window, cx);
     }
@@ -1441,6 +1478,7 @@ impl LinksView {
         card: &LinkCard,
         selected: bool,
         theme: &Theme,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let (title, hint) = notice_text(why);
         let card = card.clone();
@@ -1487,7 +1525,10 @@ impl LinksView {
                             )
                             .child(div().text_xs().text_color(theme.muted).child(hint)),
                     )
-                    .on_click(move |_, window, cx| reveal_card(&card, why, window, cx)),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        reveal_card(&card, why, window, cx);
+                        this.focus_filter(window, cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1505,7 +1546,7 @@ impl LinksView {
         let id = format!("links-card-{i}");
         let selected = i == self.selected;
         if let Some(why) = shown.hidden {
-            return self.hidden_card(id, why, card, selected, theme);
+            return self.hidden_card(id, why, card, selected, theme, cx);
         }
         let source = card.sources.first();
         let response = match &shown.preview {
@@ -1624,6 +1665,20 @@ impl LinksView {
                     cx.listener(move |this, _, window, cx| this.open_posts(&card, window, cx)),
                 )
         });
+
+        let copy = {
+            let url = card.url.clone();
+            ui::icon::button(
+                ElementId::Name(format!("{id}-copy").into()),
+                IconName::Copy,
+                t!("links-view-copy"),
+                theme,
+                move |_, window, cx| {
+                    cx.stop_propagation();
+                    crate::features::viewer::copy_link(&url, window, cx);
+                },
+            )
+        };
 
         // The preview shows the site and title, so the body leaves them out.
         let graphic = shown.picture.is_none() || overlaid;
@@ -1757,7 +1812,8 @@ impl LinksView {
                                     .child(div().flex_1().min_w_0().truncate().child(site))
                             })
                             .when(graphic, |d| d.justify_end())
-                            .children(posted),
+                            .children(posted)
+                            .child(copy),
                     )
                     .children(title_el)
                     .when_some(line, |d, line| {
@@ -2046,7 +2102,10 @@ impl Render for LinksView {
                     .child(div().text_color(theme.accent).child(format!("{key}:")))
                     .child(div().text_color(theme.text).child(value))
                     .child(ui::icon::icon(IconName::Close, theme.muted))
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove(&chip, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove(&chip, cx);
+                        this.focus_filter(window, cx);
+                    })),
             );
         }
         let toolbar = div()
@@ -2126,7 +2185,10 @@ impl Render for LinksView {
                     "links-retry",
                     t!("links-view-try-again"),
                     &theme,
-                    cx.listener(|this, _, _, cx| this.reload(cx)),
+                    cx.listener(|this, _, window, cx| {
+                        this.reload(cx);
+                        this.focus_filter(window, cx);
+                    }),
                 ))
                 .into_any_element()
         } else if !l.loaded || (pending && l.items.is_empty()) {
@@ -2175,7 +2237,10 @@ impl Render for LinksView {
                         "links-clear",
                         t!("links-view-clear-filters"),
                         &theme,
-                        cx.listener(|this, _, window, cx| this.clear(window, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.clear(window, cx);
+                            this.focus_filter(window, cx);
+                        }),
                     ))
                 })
                 .into_any_element()
@@ -2188,7 +2253,10 @@ impl Render for LinksView {
                 l.loading_more,
                 l.more_error.as_deref(),
                 &theme,
-                cx.listener(|this, _, _, cx| this.load_more(cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.load_more(cx);
+                    this.focus_filter(window, cx);
+                }),
             );
             let w_guard = client.clone();
             let w = w_guard.read();
@@ -2220,10 +2288,23 @@ impl Render for LinksView {
         let indexing = l.indexing;
 
         let count = self.list.items.len();
+        // The key Copy link is bound to now, for the hint along the bottom.
+        let copy_key = registry::get(cx)
+            .keys
+            .iter()
+            .find(|k| k.id == COPY_KEY)
+            .and_then(|k| registry::keys_of(cx, k).into_iter().next())
+            .map(|k| crate::features::shortcuts::chord_label(&k, cfg!(target_os = "macos")));
+        let keyboard = match copy_key {
+            Some(key) => t!("links-view-keyboard-copy", copy = key),
+            None => t!("links-view-keyboard").to_string(),
+        };
         let page = div()
             .id("links-page-root")
+            .key_context(KEY_CONTEXT)
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &CopyLink, window, cx| this.copy_selected(window, cx)))
             .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
                 if count > 0 {
                     this.selected = (this.selected + 1) % count;
@@ -2261,13 +2342,16 @@ impl Render for LinksView {
             .child(div().px_4().pb_4().child(body))
             .child(
                 div()
+                    .id("links-keyboard")
+                    .test_support()
+                    .aria_label(SharedString::from(keyboard.clone()))
                     .px_4()
                     .py_1()
                     .border_t_1()
                     .border_color(theme.rail)
                     .text_xs()
                     .text_color(theme.faint)
-                    .child(t!("links-view-keyboard")),
+                    .child(keyboard),
             );
         let mut frame = ui::page::Page::new("links-page", t!("links-view-title"), page);
         if let Some(meta) = meta {
