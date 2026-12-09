@@ -1014,3 +1014,172 @@ fn two_windows_keep_their_own_gallery_page(cx: &mut TestAppContext) {
         "B drawing its page rebuilt A's"
     );
 }
+
+/// The text on the clipboard.
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.read_from_clipboard().and_then(|c| c.text())
+}
+
+/// Press `keys` in the window, as the person would.
+fn press(f: &Fixture, cx: &mut TestAppContext, keys: &'static str) {
+    frame(f, cx, |window, cx| window.press(keys, cx));
+}
+
+/// Wait until card `index` is the chosen one.
+fn chosen(f: &Fixture, cx: &mut TestAppContext, index: usize) {
+    let window = f.window;
+    let id = format!("links-card-{index}");
+    wait(cx, &format!("{id} chosen"), move |cx| {
+        window
+            .update(cx, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find(gpui_kit::ElementId::Name(id.clone().into()))
+                    .and_then(|e| e.selected())
+                    == Some(true)
+            })
+            .unwrap_or(false)
+    });
+}
+
+const COPY: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-c"
+} else {
+    "ctrl-shift-c"
+};
+
+#[gpui_kit::test]
+fn a_card_copies_its_link_by_button_and_key(cx: &mut TestAppContext) {
+    let f = open(cx);
+    click(&f, cx, "sidebar-links");
+    reads(&f, cx, "links-card-0", "IRCord, the IRC client");
+
+    // The button copies the card's link as it was posted.
+    reads(&f, cx, "links-card-0-copy", "Copy link");
+    click(&f, cx, "links-card-0-copy");
+    assert_eq!(clipboard(cx).as_deref(), Some("https://ircord.com"));
+    assert_eq!(route(&f, cx), Some(Route::Links(None)), "copying stays");
+
+    // The key copies the chosen card's, but not a hidden card's, which
+    // shows nothing of its link until shown.
+    // The keys work in the filter box, where the view puts the focus.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    click(&f, cx, "links-filter");
+    press(&f, cx, "down");
+    chosen(&f, cx, 1);
+    reads(&f, cx, "links-card-1", "Channel settings unavailable");
+    assert!(gone(&f, cx, "links-card-1-copy"));
+    press(&f, cx, COPY);
+    assert_eq!(clipboard(cx).as_deref(), Some("before"));
+    click(&f, cx, "links-card-1-show");
+    shows(&f, cx, "links-card-1-copy");
+    click(&f, cx, "links-filter");
+    press(&f, cx, COPY);
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("https://example.com/cat.png")
+    );
+    press(&f, cx, "up");
+    chosen(&f, cx, 0);
+    press(&f, cx, COPY);
+    assert_eq!(clipboard(cx).as_deref(), Some("https://ircord.com"));
+}
+
+#[gpui_kit::test]
+fn up_down_enter_and_escape_move_through_the_links(cx: &mut TestAppContext) {
+    let f = open(cx);
+    click(&f, cx, "sidebar-links");
+    reads(&f, cx, "links-card-0", "IRCord, the IRC client");
+    chosen(&f, cx, 0);
+
+    // Down and Up move the choice, and wrap at either end.
+    press(&f, cx, "down");
+    chosen(&f, cx, 1);
+    press(&f, cx, "down");
+    chosen(&f, cx, 0);
+    press(&f, cx, "up");
+    chosen(&f, cx, 1);
+    press(&f, cx, "up");
+    chosen(&f, cx, 0);
+
+    // Escape returns to the conversation the view was opened from.
+    press(&f, cx, "escape");
+    wait(cx, "the conversation after Escape", |cx| {
+        f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
+    });
+
+    // Enter jumps to the chosen card's newest post.
+    cx.update(|cx| {
+        f.session
+            .update(cx, |s, cx| s.select_conversation("c-random", cx))
+    });
+    click(&f, cx, "sidebar-links");
+    reads(&f, cx, "links-card-0", "IRCord, the IRC client");
+    press(&f, cx, "enter");
+    wait(cx, "the post's conversation after Enter", |cx| {
+        f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
+    });
+}
+
+/// Type `text` into the composer of the open conversation.
+fn draft(f: &Fixture, cx: &mut TestAppContext, text: &'static str) {
+    frame(f, cx, |window, cx| {
+        window.click("composer-input", cx);
+        window.input(text, cx);
+    });
+}
+
+fn stored_draft(f: &Fixture, cx: &mut TestAppContext, conversation: &str) -> String {
+    cx.update(|cx| {
+        let s = f.session.read(cx);
+        s.client()
+            .unwrap()
+            .read()
+            .drafts
+            .text(conversation)
+            .to_string()
+    })
+}
+
+#[gpui_kit::test]
+fn a_jump_to_the_source_keeps_the_drafts(cx: &mut TestAppContext) {
+    let f = open(cx);
+    // A draft in the post's channel, and one in the channel you jump from.
+    draft(&f, cx, "half a thought");
+    cx.update(|cx| {
+        f.session
+            .update(cx, |s, cx| s.select_conversation("c-random", cx))
+    });
+    draft(&f, cx, "other");
+    assert_eq!(stored_draft(&f, cx, "c-random"), "other");
+
+    click(&f, cx, "sidebar-links");
+    reads(
+        &f,
+        cx,
+        "links-card-0-source",
+        "Jump to the message: bob in #general",
+    );
+    click(&f, cx, "links-card-0-source");
+    wait(cx, "the post's conversation", |cx| {
+        f.session.read(cx).route() == Some(Route::Conversation("c-general".into()))
+    });
+    frame(&f, cx, |_, _| {});
+    cx.update(|cx| {
+        assert_eq!(
+            ircord_app::features::message_actions::box_text(cx),
+            "half a thought",
+            "the post's channel shows its draft"
+        )
+    });
+    assert_eq!(stored_draft(&f, cx, "c-general"), "half a thought");
+    assert_eq!(stored_draft(&f, cx, "c-random"), "other");
+
+    // Back in the channel jumped from, its draft is in the box again.
+    cx.update(|cx| {
+        f.session
+            .update(cx, |s, cx| s.select_conversation("c-random", cx))
+    });
+    frame(&f, cx, |_, _| {});
+    cx.update(|cx| assert_eq!(ircord_app::features::message_actions::box_text(cx), "other"));
+}

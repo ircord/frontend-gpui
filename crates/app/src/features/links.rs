@@ -77,8 +77,15 @@ gpui_kit::actions!(
     [
         /// Open the links view.
         OpenLinks,
+        /// Copy the chosen card's link.
+        CopyLink,
     ]
 );
+
+/// The key context of the links view, where its own keys apply.
+const KEY_CONTEXT: &str = "LinksView";
+/// The registered key ID of Copy link.
+const COPY_KEY: &str = "links-copy";
 
 /// How long typing pauses before the list is read for it.
 const DEBOUNCE: Duration = Duration::from_millis(220);
@@ -121,6 +128,17 @@ pub fn init(cx: &mut App) {
             "",
             Some("Root"),
             OpenLinks,
+        ));
+        r.keys.add(KeyDefault::new(
+            COPY_KEY,
+            t!("links-view-copy-key"),
+            if cfg!(target_os = "macos") {
+                "cmd-shift-c"
+            } else {
+                "ctrl-shift-c"
+            },
+            Some(KEY_CONTEXT),
+            CopyLink,
         ));
     });
 }
@@ -1428,6 +1446,19 @@ impl LinksView {
         }
     }
 
+    /// Copy the chosen card's link, unless the card hides behind its notice.
+    fn copy_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client(cx) else {
+            return;
+        };
+        let Some(card) = self.list.items.get(self.selected).cloned() else {
+            return;
+        };
+        if card_covered(&client, &card, cx).is_none() {
+            crate::features::viewer::copy_link(&card.url, window, cx);
+        }
+    }
+
     fn open_posts(&self, card: &LinkCard, window: &mut Window, cx: &mut App) {
         open_posts(&self.session, card, window, cx);
     }
@@ -1625,6 +1656,20 @@ impl LinksView {
                 )
         });
 
+        let copy = {
+            let url = card.url.clone();
+            ui::icon::button(
+                ElementId::Name(format!("{id}-copy").into()),
+                IconName::Copy,
+                t!("links-view-copy"),
+                theme,
+                move |_, window, cx| {
+                    cx.stop_propagation();
+                    crate::features::viewer::copy_link(&url, window, cx);
+                },
+            )
+        };
+
         // The preview shows the site and title, so the body leaves them out.
         let graphic = shown.picture.is_none() || overlaid;
         let url = card.url.clone();
@@ -1757,7 +1802,8 @@ impl LinksView {
                                     .child(div().flex_1().min_w_0().truncate().child(site))
                             })
                             .when(graphic, |d| d.justify_end())
-                            .children(posted),
+                            .children(posted)
+                            .child(copy),
                     )
                     .children(title_el)
                     .when_some(line, |d, line| {
@@ -2220,10 +2266,23 @@ impl Render for LinksView {
         let indexing = l.indexing;
 
         let count = self.list.items.len();
+        // The key Copy link is bound to now, for the hint along the bottom.
+        let copy_key = registry::get(cx)
+            .keys
+            .iter()
+            .find(|k| k.id == COPY_KEY)
+            .and_then(|k| registry::keys_of(cx, k).into_iter().next())
+            .map(|k| crate::features::shortcuts::chord_label(&k, cfg!(target_os = "macos")));
+        let keyboard = match copy_key {
+            Some(key) => t!("links-view-keyboard-copy", copy = key),
+            None => t!("links-view-keyboard").to_string(),
+        };
         let page = div()
             .id("links-page-root")
+            .key_context(KEY_CONTEXT)
             .flex()
             .flex_col()
+            .on_action(cx.listener(|this, _: &CopyLink, window, cx| this.copy_selected(window, cx)))
             .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
                 if count > 0 {
                     this.selected = (this.selected + 1) % count;
@@ -2267,7 +2326,7 @@ impl Render for LinksView {
                     .border_color(theme.rail)
                     .text_xs()
                     .text_color(theme.faint)
-                    .child(t!("links-view-keyboard")),
+                    .child(keyboard),
             );
         let mut frame = ui::page::Page::new("links-page", t!("links-view-title"), page);
         if let Some(meta) = meta {
