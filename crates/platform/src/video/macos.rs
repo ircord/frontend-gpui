@@ -22,9 +22,6 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
 use super::{Frame, State, Video};
 
-/// Set to true once a person has watched video play on a Mac (see the plan).
-pub const PROVEN: bool = false;
-
 pub struct MacVideo {
     player: Retained<AVPlayer>,
     item: Retained<AVPlayerItem>,

@@ -118,8 +118,8 @@ impl Headers {
 pub enum Probe {
     /// Video plays.
     Ready,
-    /// No video here, and nothing for the person to install: turned off,
-    /// not proven on this system, or (Linux) no video helper in this build.
+    /// No video here, and nothing for the person to install: turned off
+    /// with `IRCORD_VIDEO=0`, or (Linux) no video helper in this build.
     Off,
     /// Linux: the helper is here, but the system's GStreamer lacks these.
     Missing(Vec<Part>),
@@ -144,8 +144,7 @@ pub enum Part {
 ///
 /// Windows: always on, with no switch (the project owner's decision); a video that
 /// fails shows its card and logs why. Elsewhere `IRCORD_VIDEO=0` turns video
-/// off, and `IRCORD_VIDEO=1` turns it on where the backend exists but nobody
-/// has watched it play yet (macOS `PROVEN` is false).
+/// off.
 pub fn probe() -> Probe {
     #[cfg(windows)]
     {
@@ -157,14 +156,8 @@ pub fn probe() -> Probe {
         if choice.as_deref() == Some("0") {
             return Probe::Off;
         }
-        #[allow(unused_variables)]
-        let forced = choice.as_deref() == Some("1");
         #[cfg(target_os = "macos")]
-        return if forced || macos::PROVEN {
-            Probe::Ready
-        } else {
-            Probe::Off
-        };
+        return Probe::Ready;
         #[cfg(target_os = "linux")]
         return linux::probe();
         #[allow(unreachable_code)]

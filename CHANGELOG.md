@@ -4,6 +4,7 @@
 
 ### New
 
+- Videos in the timeline now play on macOS, as on Windows and Linux. `IRCORD_VIDEO=0` turns video off.
 - Settings → Experimental → Higher quality lets the YouTube player in the message take YouTube's adaptive streams, 720p and up, decoded by IRCord itself (AV1, VP9, Opus, AAC, up to 1080p at 30 frames). A video YouTube withholds those streams from shows its link card instead of playing here. Off by default.
 - Links cards have a Copy link button, and Ctrl+Shift+C (⌘⇧C on a Mac) copies the chosen card's link; a card hidden behind its NSFW notice copies nothing until shown. The key can be changed in Settings → Shortcuts.
 
