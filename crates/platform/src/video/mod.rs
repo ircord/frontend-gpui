@@ -119,7 +119,9 @@ pub enum Probe {
     /// Video plays.
     Ready,
     /// No video here, and nothing for the person to install: turned off
-    /// with `IRCORD_VIDEO=0`, or (Linux) no video helper in this build.
+    /// with `IRCORD_VIDEO=0`, or this build has no working video backend
+    /// (Linux: no helper beside the app, or one that crashed or did not
+    /// start; other systems: none).
     Off,
     /// Linux: the helper is here, but the system's GStreamer lacks these.
     Missing(Vec<Part>),
@@ -271,6 +273,13 @@ pub fn open_with(
 
 #[cfg(test)]
 mod tests {
+    /// Fails in a shell that has `IRCORD_VIDEO=0` exported, rightly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn video_is_on_unless_turned_off() {
+        assert_eq!(super::probe(), super::Probe::Ready);
+    }
+
     use super::*;
 
     #[test]
