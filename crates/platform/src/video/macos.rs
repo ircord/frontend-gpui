@@ -22,15 +22,14 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
 use super::{Frame, State, Video};
 
-/// Set to true once a person has watched video play on a Mac (see the plan).
-pub const PROVEN: bool = false;
-
 pub struct MacVideo {
     player: Retained<AVPlayer>,
     item: Retained<AVPlayerItem>,
     output: Retained<AVPlayerItemVideoOutput>,
     serial: Cell<u64>,
     last: std::cell::RefCell<Option<Frame>>,
+    /// Said once why the item failed, as Windows says with MediaFailed.
+    failed: Cell<bool>,
 }
 
 fn key(k: &CFString) -> &NSString {
@@ -86,6 +85,7 @@ pub fn open(url: &str, width: u32, height: u32) -> Result<MacVideo, String> {
             output,
             serial: Cell::new(0),
             last: Default::default(),
+            failed: Cell::new(false),
         })
     }
 }
@@ -109,6 +109,11 @@ impl Video for MacVideo {
     fn state(&self) -> State {
         unsafe {
             if self.item.status() == AVPlayerItemStatus::Failed {
+                if !self.failed.replace(true)
+                    && let Some(error) = self.item.error()
+                {
+                    log::warn!("video failed: {}", error.localizedDescription());
+                }
                 return State::Failed;
             }
             if let (Some(at), Some(end)) = (
