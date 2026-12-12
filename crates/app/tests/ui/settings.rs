@@ -766,20 +766,36 @@ fn passkeys_retry_a_failed_policy_keep_a_shown_list_and_wait_while_busy(cx: &mut
 const HANDOFFS: &str = "/api/v1/auth/passkeys/confirmation-handoffs";
 const COLLECT: &str = "/api/v1/auth/passkeys/confirmation-handoffs/h1/collect";
 
-/// The server hands out hand-off `h1`, whose collect gives `confirmation`.
-fn serve_confirmation(f: &Fixture, confirmation: &str) {
+/// Whether the browser has come back, after which the server gives out the
+/// confirmation, as the real one does once the page has confirmed.
+type CameBack = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// The server hands out hand-off `h1`, whose collect gives `confirmation`
+/// once the browser has come back, and "not yet" before. Were it given out
+/// sooner, the app's own collect (every two seconds) could take it, stop
+/// waiting and close the loopback port before the browser got there.
+fn serve_confirmation(f: &Fixture, confirmation: &str) -> CameBack {
+    use std::sync::atomic::Ordering;
     f.server.route(
         "POST",
         HANDOFFS,
         201,
         json!({"id": "h1", "expiresAt": "2026-11-30T10:05:00Z"}),
     );
-    f.server.route(
-        "POST",
-        COLLECT,
-        200,
-        json!({"confirmation": confirmation, "expiresAt": "2026-11-30T10:05:00Z"}),
-    );
+    let came_back = CameBack::default();
+    let confirmed = came_back.clone();
+    let confirmation = confirmation.to_string();
+    f.server.route_fn("POST", COLLECT, move |_| {
+        if confirmed.load(Ordering::SeqCst) {
+            Reply::json(
+                200,
+                json!({"confirmation": confirmation, "expiresAt": "2026-11-30T10:05:00Z"}),
+            )
+        } else {
+            Reply::problem(409, "not yet")
+        }
+    });
+    came_back
 }
 
 /// The page the app opened in the browser at `path`, once it is not `before`.
@@ -805,8 +821,9 @@ fn query(page: &url::Url, name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The browser coming back to the app's loopback port.
-fn come_back(page: &url::Url, target: &str) -> String {
+/// The browser coming back to the app's loopback port; from then on the
+/// server gives out the confirmation (see [`serve_confirmation`]).
+fn come_back(page: &url::Url, target: &str, came_back: &CameBack) -> String {
     use std::io::{Read, Write};
     let port: u16 = query(page, "port").parse().unwrap();
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -817,6 +834,7 @@ fn come_back(page: &url::Url, target: &str) -> String {
     .unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
+    came_back.store(true, std::sync::atomic::Ordering::SeqCst);
     answer
 }
 
@@ -848,7 +866,7 @@ fn a_passkey_changes_the_password_and_deletes_the_account_through_the_browser(
 ) {
     let f = signed_in(cx);
     serve_passkeys(&f, true);
-    serve_confirmation(&f, "c-password");
+    let password_back = serve_confirmation(&f, "c-password");
     f.server
         .route_reply("POST", "/api/v1/auth/password", Reply::empty());
     f.server
@@ -879,7 +897,7 @@ fn a_passkey_changes_the_password_and_deletes_the_account_through_the_browser(
         assert!(problems.is_empty(), "{problems:#?}");
     })
     .unwrap();
-    assert!(come_back(&page, "/callback?confirmed=1").starts_with("HTTP/1.1 200"));
+    assert!(come_back(&page, "/callback?confirmed=1", &password_back).starts_with("HTTP/1.1 200"));
     shows(&f, cx, "password-saved");
     let sent = f
         .server
@@ -892,7 +910,7 @@ fn a_passkey_changes_the_password_and_deletes_the_account_through_the_browser(
     // Done: the form asks for the password again next time.
     shows(&f, cx, "current-password");
 
-    serve_confirmation(&f, "c-delete");
+    let delete_back = serve_confirmation(&f, "c-delete");
     ask_delete(&f, cx);
     click(&f, cx, "delete-passkey");
     assert!(!asks(&f, cx), "the dialog closes for the browser");
@@ -903,7 +921,7 @@ fn a_passkey_changes_the_password_and_deletes_the_account_through_the_browser(
         json!({"action": "delete-account"})
     );
     shows(&f, cx, "delete-passkey-waiting");
-    come_back(&page, "/callback?confirmed=1");
+    come_back(&page, "/callback?confirmed=1", &delete_back);
     wait(cx, "signed out", |cx| {
         matches!(f.session.read(cx).phase, Phase::SignIn { .. })
     });
