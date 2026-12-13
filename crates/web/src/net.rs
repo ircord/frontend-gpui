@@ -173,7 +173,9 @@ pub struct Net {
 impl Net {
     pub fn new() -> anyhow::Result<Self> {
         // reqwest is built without a crypto provider of its own; ring is the
-        // one the rest of the app already compiles.
+        // one the rest of the app already compiles. rustls deprecates it for
+        // lacking post-quantum key exchange; aws-lc-rs is a build change.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cookies = Arc::new(CookieStoreMutex::default());
         // Redirects are followed in `fetch`, which sets the Referer again

@@ -59,6 +59,9 @@ impl Conn for WsConn {
     }
 }
 
+// rustls deprecates its ring provider for lacking post-quantum key exchange;
+// moving to aws-lc-rs is a build change of its own.
+#[allow(deprecated)]
 pub fn tls_config() -> Arc<rustls::ClientConfig> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
