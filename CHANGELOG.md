@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.17.0 — 2026-12-13
+
 ### New
 
 - Videos in the timeline now play on macOS, as on Windows and Linux. `IRCORD_VIDEO=0` turns video off.
