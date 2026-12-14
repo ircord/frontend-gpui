@@ -821,6 +821,9 @@ pub struct Capabilities {
     /// Application upload service availability and limits; distinct from IRC network features.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload: Option<UploadCapability>,
+    /// This instance supports server-wide voice rooms for signed-in accounts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -1636,6 +1639,17 @@ pub struct ConversationUpdatedEvent {
     pub seq: i64,
     pub r#type: String,
     pub v: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Credential {
+    pub id: String,
+    /// Subscribe-only credential for the private microphone test.
+    #[serde(rename = "playbackToken", skip_serializing_if = "Option::is_none")]
+    pub playback_token: Option<String>,
+    pub token: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -5580,6 +5594,26 @@ pub struct RevisionUpdate {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Room {
+    pub available: bool,
+    #[serde(rename = "bitrateKbps")]
+    pub bitrate_kbps: i64,
+    pub capacity: i64,
+    pub id: String,
+    pub name: String,
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomSettings {
+    #[serde(rename = "bitrateKbps")]
+    pub bitrate_kbps: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RoutingSnapshot {
     /// Opaque current-socket capability, private to this connection; fence activity reports with it.
     #[serde(rename = "connectionId", skip_serializing_if = "Option::is_none")]
@@ -6674,6 +6708,13 @@ pub struct UsernameCheck {
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceRosterEvent {
+    pub r#type: String,
+    pub v: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

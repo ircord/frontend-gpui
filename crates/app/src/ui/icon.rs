@@ -16,7 +16,20 @@ gpui_kit::assets::icon_assets!(
         Send,
         ShieldAlert,
         ShieldCheck,
-        Users
+        Users,
+        // Voice channels.
+        AudioLines,
+        HeadphoneOff,
+        Headphones,
+        Mic,
+        MicOff,
+        PhoneOff,
+        Volume2,
+        // Editing a voice channel.
+        Pencil,
+        // A call's connection quality.
+        Signal,
+        SignalLow,
     ]
 );
 

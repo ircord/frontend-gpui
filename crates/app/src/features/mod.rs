@@ -42,6 +42,7 @@ pub mod text;
 pub mod updates;
 pub mod video;
 pub mod viewer;
+pub mod voice;
 
 pub fn init(cx: &mut App) {
     // Timeline reading (R1) lives with the timeline it extends.
@@ -81,4 +82,5 @@ pub fn init(cx: &mut App) {
     video::init(cx);
     updates::init(cx);
     encryption::init(cx);
+    voice::init(cx);
 }
