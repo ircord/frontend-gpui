@@ -15,6 +15,7 @@ mod e2ee;
 mod server;
 #[cfg(test)]
 mod tests;
+pub mod voice;
 
 use std::time::{Duration, Instant};
 

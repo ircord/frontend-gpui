@@ -82,6 +82,7 @@ pub const CATALOGS: &[(&str, &str)] = &[
     ("updates", include_str!("../../i18n/en/updates.ftl")),
     ("ircoid", include_str!("../../i18n/en/ircoid.ftl")),
     ("encryption", include_str!("../../i18n/en/encryption.ftl")),
+    ("voice", include_str!("../../i18n/en/voice.ftl")),
 ];
 
 /// Look up text by ID, with `{ $name }` placeholders filled in:

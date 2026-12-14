@@ -42,5 +42,7 @@
     <true/>
     <key>NSCameraUsageDescription</key>
     <string>IRCord uses the camera only while you scan a QR code, to approve a new device or verify someone in an encrypted chat. Nothing it sees is kept or sent.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>IRCord uses the microphone in voice channels.</string>
 </dict>
 </plist>

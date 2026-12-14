@@ -18,6 +18,7 @@ crates/contract   types generated from the pinned openapi.json, and the socket e
 crates/client     HTTP, the event socket, the state store, persistence. No GPUI.
 crates/app        GPUI views and the `ircord` binary
 crates/platform   what the app asks of the OS besides drawing: sound, video, the camera, notifications. No GPUI.
+crates/call       voice calls on the server's LiveKit: the media connection, microphone, speakers. No GPUI.
 crates/video-gst  `ircord-video`, the Linux video and camera helper: GStreamer in its own process
 crates/web-decode the web engine's own decoders for Media Source Extensions (experimental): AV1, VP9, Opus, AAC in Rust, played in step. No GPUI.
 crates/web-media  the web engine's `<video>` on crates/platform's video, its picture under the page's, and Media Source Extensions (fragmented MP4, WebM). No GPUI.
@@ -39,7 +40,7 @@ Everything that compiles runs in a Docker image built from
 | Command | What it does |
 | --- | --- |
 | `cargo xtask ladder` | `check`, compile checks of the app for Linux and Windows, then the Windows and Linux installers when the change touches a path that makes CI build them |
-| `cargo xtask check` | fmt, clippy (and `crates/platform` for macOS and Windows), contract check and tests: what CI runs on a pull request |
+| `cargo xtask check` | fmt, clippy (and `crates/platform` for macOS and Windows, `crates/call` for Windows), contract check and tests: what CI runs on a pull request |
 | `cargo xtask build windows` | cross-build `dist/ircord.exe`, with its icon and version |
 | `cargo xtask build linux` | build `dist/ircord`, `dist/ircord-video` and `dist/ircord-linux-x86_64.tar.gz` |
 | `cargo xtask build macos` | on a Mac only: build `dist/IRCord GPUI.app` (see below) |

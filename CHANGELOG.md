@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Voice channels, as in the web client: on a server that offers them, the sidebar lists its voice rooms and who is in each. Click one to join with your microphone off, then unmute, deafen or leave from the call controls at the foot of the sidebar, see who is speaking, and set how loud each person plays for you. Server owners create, rename and delete rooms and choose each room's audio bitrate, up to 192 kbps. Settings → Voice chooses the microphone and speaker, sets noise suppression (Off, Standard, or Enhanced with RNNoise), echo cancellation, automatic gain and microphone gain, and tests the microphone by recording four seconds in private and playing them back. It needs a server updated for it.
+
 ## v0.17.0 — 2026-12-13
 
 ### New

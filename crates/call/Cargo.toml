@@ -1,0 +1,35 @@
+[package]
+name = "ircord-call"
+description = "Voice calls on the IRCord server's LiveKit: the media connection, the microphone and the speakers. No GPUI."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ircord-client.workspace = true
+log = "0.4"
+url.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+futures-util = "0.3"
+# The media connection. Its prebuilt libwebrtc (with the audio processing
+# this crate uses: echo cancellation, automatic gain, noise suppression)
+# needs clang 21 to build; it compiles Objective-C++ for macOS, which the
+# Linux container cannot, so this crate is checked for macOS only on the
+# CI Mac.
+livekit = { version = "=0.12.1", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
+# livekit 0.12.1 asks for these with `^`, but their newer patch releases
+# move to livekit-protocol 0.11 while livekit stays on 0.9, and it no longer
+# compiles. Held at the releases it was built with; bump with livekit.
+livekit-common = "=0.2.0"
+livekit-data-stream = "=0.3.0"
+livekit-datatrack = "=0.3.0"
+livekit-rpc = "=0.4.0"
+# The microphone and speaker (the version rodio already brings).
+cpal = "0.18"
+# RNNoise in Rust, for "Enhanced" noise suppression (the web client's).
+nnnoiseless = { version = "0.5", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# PulseAudio (which PipeWire serves too) in Rust, for device names people
+# know; ALSA stays the fallback.
+cpal = { version = "0.18", features = ["pulseaudio"] }
