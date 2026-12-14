@@ -6110,7 +6110,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "ircord-app"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "accesskit 0.24.1",
  "anyhow",
@@ -6139,7 +6139,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-call"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "cpal",
  "futures-util",
@@ -6157,7 +6157,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-client"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -6197,7 +6197,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-contract"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6205,7 +6205,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-dev"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ircord-app",
 ]
@@ -6244,7 +6244,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-platform"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6274,7 +6274,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-video-gst"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
@@ -6284,7 +6284,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-web"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "cookie_store",
@@ -6307,14 +6307,14 @@ dependencies = [
 
 [[package]]
 name = "ircord-web-bindgen"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "weedle2",
 ]
 
 [[package]]
 name = "ircord-web-decode"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ircord-platform",
  "libc",
@@ -6329,7 +6329,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-web-media"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "ircord-platform",
  "log",
@@ -6338,7 +6338,7 @@ dependencies = [
 
 [[package]]
 name = "ircord-web-render"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyrender",
  "anyrender_vello_cpu",
@@ -15061,7 +15061,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
