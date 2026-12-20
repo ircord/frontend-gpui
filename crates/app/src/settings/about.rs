@@ -12,6 +12,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use ircord_client::christmas;
 use ircord_client::contract as c;
+use ircord_platform::update;
 
 use super::block;
 use crate::features::ircoid;
@@ -34,6 +35,13 @@ pub fn init(cx: &mut App) {
             SettingsSection::new("about", t!("settings-about"), |ctx, window, cx| {
                 let view = view(&ctx.session, window, cx);
                 view.update(cx, |v, _| v.ctx = Some(ctx.clone()));
+                // State under a key lasts while the page is drawn, so this
+                // runs once each time the page is opened.
+                window.use_keyed_state("about-opened", cx, |_, cx| {
+                    if let Some(updates) = view.read(cx).updates.clone() {
+                        cx.defer(move |cx| updates::about_opened(&updates, cx));
+                    }
+                });
                 view.into_any_element()
             })
             .group(SettingsGroup::Server)
@@ -178,11 +186,11 @@ fn update_row(updates: &Entity<Updates>, theme: &Theme, cx: &App) -> AnyElement 
     let check = Button::new("about-check-updates")
         .small()
         .label(t!("updates-check"))
-        .on_click(move |_, _, cx| updates::check(&checker, cx, false));
+        .on_click(move |_, _, cx| updates::check(&checker, cx));
     let install = match status {
         Status::Available(update) => {
             let installer = updates.clone();
-            let label = if ircord_platform::update::installs() {
+            let label = if update::installs() {
                 t!("updates-install")
             } else {
                 t!("updates-open-release")
@@ -215,6 +223,35 @@ fn update_row(updates: &Entity<Updates>, theme: &Theme, cx: &App) -> AnyElement 
         }))
         .child(check)
         .children(install)
+        .into_any_element()
+}
+
+/// In a build that never checks: that it is a test build, and where the
+/// releases are.
+fn test_build_row(theme: &Theme) -> AnyElement {
+    let line = t!("updates-test-build");
+    div()
+        .id("about-updates")
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .id("about-update-status")
+                .w_full()
+                .text_sm()
+                .text_color(theme.muted)
+                .aria_label(line)
+                .child(line)
+                .test_support(),
+        )
+        .child(
+            Button::new("about-open-releases")
+                .small()
+                .label(t!("updates-open-release"))
+                .on_click(|_, _, cx| cx.open_url(update::RELEASES_URL)),
+        )
         .into_any_element()
 }
 
@@ -444,11 +481,10 @@ impl Render for AboutView {
                         &theme,
                     )),
             )
-            .children(
-                self.updates
-                    .clone()
-                    .map(|updates| update_row(&updates, &theme, cx)),
-            )
+            .children(match &self.updates {
+                Some(updates) => Some(update_row(updates, &theme, cx)),
+                None => (!update::available()).then(|| test_build_row(&theme)),
+            })
             .children(address.map(|address| {
                 let line = t!("settings-about-server", address = address).to_string();
                 div()

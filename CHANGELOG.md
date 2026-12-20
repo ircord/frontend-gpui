@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- IRCord looks for a new release every four hours while it runs, and when you open Settings → About, instead of only once after it starts. A copy left running in the tray now offers each new release once.
+- A test build, which does not update itself, says so in Settings → About and links to the release page.
+
 ## v0.19.0 — 2026-12-20
 
 ### New

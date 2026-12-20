@@ -1,5 +1,10 @@
 //! Checking for a newer IRCord (package B2): Settings → About's "Check for
-//! updates", and the prompt after the first check of a start.
+//! updates", and the prompt when a release is found.
+//!
+//! IRCord checks shortly after a start, every [`CHECK_EVERY`] while it runs
+//! (closing the window leaves it in the tray, often for weeks), and when
+//! Settings → About is opened. Only the first two offer what they find, in a
+//! dialog, once per version until the next start.
 //!
 //! Only builds with `IRCORD_UPDATES=1` check at all
 //! ([`ircord_platform::update::available`]). The check runs on the session's
@@ -10,7 +15,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt;
@@ -22,11 +27,24 @@ use crate::session::Session;
 
 /// How long after a start the first check waits.
 const FIRST_CHECK: Duration = Duration::from_secs(10);
+/// How long after a check the next one is due while IRCord runs.
+const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+/// How old the last check must be for opening About to check again.
+const FRESH: Duration = Duration::from_secs(5 * 60);
+/// How often the running app looks whether a check is due. Timers stand still
+/// while a computer sleeps, so the wait is many short ones against the wall
+/// clock, not one long one.
+const TICK: Duration = Duration::from_secs(60);
 
-/// The updater this build uses, and how long after a start it first checks.
+type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// The updater this build uses, and when it checks.
+#[derive(Clone)]
 struct Installer {
     updater: Arc<dyn Updater>,
     first_check: Duration,
+    tick: Duration,
+    clock: Clock,
 }
 impl Global for Installer {}
 
@@ -41,12 +59,51 @@ pub enum Status {
     Failed(String),
 }
 
+/// A check that is running, and what is to happen with its result.
+#[derive(Clone, Copy, Default)]
+struct Running {
+    /// A person pressed the button, so a failure is shown even over an offer.
+    asked: bool,
+    /// A release found is offered in a dialog.
+    offer: bool,
+}
+
 /// The update state the About page shows. One per session.
 pub struct Updates {
     runtime: Arc<Runtime>,
     updater: Arc<dyn Updater>,
     session: WeakEntity<Session>,
     pub status: Status,
+    clock: Clock,
+    running: Option<Running>,
+    /// When the last check started.
+    last_check: Option<SystemTime>,
+    /// A release to offer once no dialog is in the way.
+    to_offer: Option<Update>,
+    /// The releases already offered, or installed from About, since the start.
+    offered: Vec<Update>,
+}
+
+impl Updates {
+    /// Whether the last check is at least `age` old. A clock set back to
+    /// before it counts as old, or no check would run until it caught up.
+    fn older_than(&self, age: Duration) -> bool {
+        self.last_check.is_none_or(|last| {
+            (self.clock)()
+                .duration_since(last)
+                .map_or(true, |since| since >= age)
+        })
+    }
+
+    /// `update` was offered, or is being installed: not to be offered again.
+    fn answered(&mut self, update: &Update) {
+        if self.to_offer.as_ref() == Some(update) {
+            self.to_offer = None;
+        }
+        if !self.offered.contains(update) {
+            self.offered.push(update.clone());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -61,9 +118,12 @@ pub fn init(cx: &mut App) {
         }
     }
     cx.observe_new::<Session>(|session, _, cx| {
-        let Some((updater, first_check)) = cx
-            .try_global::<Installer>()
-            .map(|i| (i.updater.clone(), i.first_check))
+        let Some(Installer {
+            updater,
+            first_check,
+            tick,
+            clock,
+        }) = cx.try_global::<Installer>().cloned()
         else {
             return;
         };
@@ -74,16 +134,32 @@ pub fn init(cx: &mut App) {
             updater,
             session: session_handle,
             status: Status::Idle,
+            clock,
+            running: None,
+            last_check: None,
+            to_offer: None,
+            offered: Vec::new(),
         });
-        cx.set_global(Tracked(updates.clone()));
-        // The first check waits on the runtime, not on a GPUI timer, which
-        // does not fire in the headless tests.
+        let weak = updates.downgrade();
+        cx.set_global(Tracked(updates));
+        // The waits are on the runtime, not on a GPUI timer, which does not
+        // fire in the headless tests.
         cx.spawn(async move |_, cx| {
-            // The timer is made inside the runtime: it needs its reactor.
-            let _ = runtime
-                .spawn(async move { tokio::time::sleep(first_check).await })
-                .await;
-            cx.update(|cx| check(&updates, cx, true));
+            let mut wait = first_check;
+            let mut first = true;
+            loop {
+                // The timer is made inside the runtime: it needs its reactor.
+                let slept = runtime.spawn(async move { tokio::time::sleep(wait).await });
+                if slept.await.is_err() {
+                    return;
+                }
+                let Some(updates) = weak.upgrade() else {
+                    return;
+                };
+                cx.update(|cx| turn(&updates, first, cx));
+                first = false;
+                wait = tick;
+            }
         })
         .detach();
     })
@@ -97,29 +173,81 @@ pub fn tracked(cx: &App) -> Option<Entity<Updates>> {
 }
 
 /// Use `updater` for this build's checks, the first one `first_check` after a
-/// start. [`init`] installs the platform's; a test puts a fake in its place
-/// before the session starts.
+/// start and then every [`CHECK_EVERY`]. [`init`] installs the platform's; a
+/// test puts a fake in its place before the session starts.
 pub fn use_updater(cx: &mut App, updater: Arc<dyn Updater>, first_check: Duration) {
     cx.set_global(Installer {
         updater,
         first_check,
+        tick: TICK,
+        clock: Arc::new(SystemTime::now),
     });
 }
 
-/// Look for a newer release now. With `prompt`, a release found is offered
-/// in a dialog.
-pub fn check(updates: &Entity<Updates>, cx: &mut App, prompt: bool) {
-    let (runtime, updater) = {
-        let state = updates.read(cx);
-        if matches!(state.status, Status::Checking | Status::Installing) {
-            return;
-        }
-        (state.runtime.clone(), state.updater.clone())
+/// For a test, after [`use_updater`] and before the session starts: tell the
+/// time by `clock`, and look every `tick` whether a check is due.
+pub fn use_clock(
+    cx: &mut App,
+    clock: impl Fn() -> SystemTime + Send + Sync + 'static,
+    tick: Duration,
+) {
+    let installer = cx.global_mut::<Installer>();
+    installer.clock = Arc::new(clock);
+    installer.tick = tick;
+}
+
+/// One turn of the running app: check when one is due, and offer a release
+/// that had to wait for a dialog to close.
+fn turn(updates: &Entity<Updates>, first: bool, cx: &mut App) {
+    if first || updates.read(cx).older_than(CHECK_EVERY) {
+        let offer = Running {
+            offer: true,
+            ..Running::default()
+        };
+        look(updates, offer, cx);
+    }
+    offer(updates, cx);
+}
+
+/// Look for a newer release now, because a person asked.
+pub fn check(updates: &Entity<Updates>, cx: &mut App) {
+    let asked = Running {
+        asked: true,
+        ..Running::default()
     };
-    updates.update(cx, |u, cx| {
-        u.status = Status::Checking;
-        cx.notify();
+    look(updates, asked, cx);
+}
+
+/// About was opened: check, unless that was done in the last few minutes.
+pub fn about_opened(updates: &Entity<Updates>, cx: &mut App) {
+    if updates.read(cx).older_than(FRESH) {
+        look(updates, Running::default(), cx);
+    }
+}
+
+/// Run a check, or add `wanted` to the one that is running.
+fn look(updates: &Entity<Updates>, wanted: Running, cx: &mut App) {
+    let start = updates.update(cx, |u, cx| {
+        if u.status == Status::Installing {
+            return None;
+        }
+        // A release already found stays on show while IRCord checks by itself.
+        if wanted.asked || !matches!(u.status, Status::Available(_)) {
+            u.status = Status::Checking;
+            cx.notify();
+        }
+        if let Some(running) = &mut u.running {
+            running.asked |= wanted.asked;
+            running.offer |= wanted.offer;
+            return None;
+        }
+        u.running = Some(wanted);
+        u.last_check = Some((u.clock)());
+        Some((u.runtime.clone(), u.updater.clone()))
     });
+    let Some((runtime, updater)) = start else {
+        return;
+    };
     let task = runtime.spawn_blocking(move || updater.check());
     let updates = updates.clone();
     cx.spawn(async move |cx| {
@@ -129,37 +257,63 @@ pub fn check(updates: &Entity<Updates>, cx: &mut App, prompt: bool) {
             Err(e) => Err(e.to_string()),
         };
         cx.update(|cx| {
-            let found = match &result {
-                Ok(Checked::Available(update)) => Some(update.clone()),
-                _ => None,
-            };
             updates.update(cx, |u, cx| {
-                u.status = match result {
-                    Ok(Checked::UpToDate) => Status::UpToDate,
-                    Ok(Checked::Available(update)) => Status::Available(update),
+                let running = u.running.take().unwrap_or_default();
+                // An install begun meanwhile, from the dialog or About, has
+                // the say.
+                if u.status == Status::Installing {
+                    return;
+                }
+                match result {
+                    Ok(Checked::UpToDate) => {
+                        u.status = Status::UpToDate;
+                        u.to_offer = None;
+                    }
+                    Ok(Checked::Available(update)) => {
+                        if running.offer {
+                            u.to_offer = Some(update.clone());
+                        }
+                        u.status = Status::Available(update);
+                    }
                     Err(e) => {
                         log::warn!("update check: {e}");
-                        Status::Failed(e)
+                        if running.asked || !matches!(u.status, Status::Available(_)) {
+                            u.status = Status::Failed(e);
+                        }
                     }
-                };
+                }
                 cx.notify();
             });
-            if let (true, Some(update)) = (prompt, found) {
-                // A later task, not this update: the window may be mid-update
-                // where this runs.
-                let updates = updates.clone();
-                cx.spawn(async move |cx| {
-                    cx.update(|cx| prompt_install(updates, update, cx));
-                })
-                .detach();
-            }
+            // A later task, not this update: the window may be mid-update
+            // where this runs.
+            cx.spawn(async move |cx| {
+                cx.update(|cx| offer(&updates, cx));
+            })
+            .detach();
         });
     })
     .detach();
 }
 
-/// Ask whether to install `update` now, in the main window.
-fn prompt_install(updates: Entity<Updates>, update: Update, cx: &mut App) {
+/// Offer the release that waits to be offered, unless a person has had that
+/// one already. While a dialog is open or an install runs it keeps waiting,
+/// for a later [`turn`].
+fn offer(updates: &Entity<Updates>, cx: &mut App) {
+    let state = updates.read(cx);
+    let Some(update) = state.to_offer.clone() else {
+        return;
+    };
+    if state.status == Status::Installing {
+        return;
+    }
+    if state.offered.contains(&update) || prompt_install(updates.clone(), update.clone(), cx) {
+        updates.update(cx, |u, _| u.answered(&update));
+    }
+}
+
+/// Ask whether to install `update` now, in the main window. Whether the
+/// dialog opened: not without a window, or over another dialog.
+fn prompt_install(updates: Entity<Updates>, update: Update, cx: &mut App) -> bool {
     // The untyped handle: the typed one leases the root view, which the
     // dialog reads.
     let Some(window) = cx
@@ -167,7 +321,7 @@ fn prompt_install(updates: Entity<Updates>, update: Update, cx: &mut App) {
         .into_iter()
         .find(|handle| handle.downcast::<Root>().is_some())
     else {
-        return;
+        return false;
     };
     let version = update.version.to_string();
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -195,7 +349,10 @@ fn prompt_install(updates: Entity<Updates>, update: Update, cx: &mut App) {
     let title = t!("updates-prompt-title").to_string();
     let later = t!("updates-later").to_string();
     let on_ok = Rc::new(move |cx: &mut App| install(&updates, &update, cx));
-    let _ = window.update(cx, |_, window, cx| {
+    let opened = window.update(cx, |_, window, cx| {
+        if window.has_active_dialog(cx) {
+            return false;
+        }
         window.open_alert_dialog(cx, move |alert, _, _| {
             let on_ok = on_ok.clone();
             alert
@@ -209,7 +366,9 @@ fn prompt_install(updates: Entity<Updates>, update: Update, cx: &mut App) {
                     true
                 })
         });
+        true
     });
+    opened.unwrap_or(false)
 }
 
 /// Save what is unsaved before an install that may end this process: the
@@ -233,6 +392,7 @@ fn save_state(updates: &Entity<Updates>, cx: &mut App) {
 /// Download and install the update, or where this copy cannot (a Linux
 /// `.deb`) open the release page.
 pub fn install(updates: &Entity<Updates>, update: &Update, cx: &mut App) {
+    updates.update(cx, |u, _| u.answered(update));
     if !update::installs() {
         cx.open_url(update::RELEASES_URL);
         return;
