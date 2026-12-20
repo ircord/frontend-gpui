@@ -35,7 +35,10 @@ struct State {
     system: Option<Mode>,
     /// Clients whose documents are being watched.
     watched: HashSet<usize>,
+    /// What is drawn.
     compiled: Option<Compiled>,
+    /// The account's own look, when the day's is drawn over it.
+    own: Option<Compiled>,
     _session: Option<Subscription>,
 }
 
@@ -46,6 +49,7 @@ pub(super) fn init(cx: &mut App) {
         return;
     }
     cx.set_global(State::default());
+    super::christmas::init(cx);
     cx.observe_new::<Session>(|_, _, cx| {
         let session = cx.entity();
         cx.defer(move |cx| attach(session, cx));
@@ -58,6 +62,15 @@ pub(super) fn init(cx: &mut App) {
         set_rem_size(window, cx);
         cx.observe_window_appearance(window, |_, window, cx| {
             system_changed(mode_of(window.appearance()), true, cx);
+        })
+        .detach();
+        // Coming back to the window is a moment to read the calendar: the
+        // computer may have slept past midnight.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                super::christmas::check(cx);
+                super::christmas::snow::flurry(cx);
+            }
         })
         .detach();
         let system = mode_of(window.appearance());
@@ -96,6 +109,7 @@ fn attach(session: Entity<Session>, cx: &mut App) {
     state.config = Some(config);
     state.session = Some(session.downgrade());
     state._session = Some(subscription);
+    super::christmas::attach(&session.read(cx).config.clone(), cx);
     watch(&session, cx);
     // This device's copy is what the window opens in: it shows at once.
     apply_with(cx, false);
@@ -118,6 +132,7 @@ fn on_session(session: &Entity<Session>, event: &SessionEvent, cx: &mut App) {
                 apply(cx);
             }
         }
+        SessionEvent::Selection => super::christmas::snow::flurry(cx),
         _ => {}
     }
 }
@@ -195,10 +210,12 @@ pub fn sync(cx: &App) -> bool {
     cx.try_global::<State>().is_none_or(|s| s.device.sync)
 }
 
-/// The appearance as drawn, or as drawn once a fade in progress ends.
+/// The account's appearance as drawn, or as drawn once a fade in progress
+/// ends. On a day `christmas` draws over it, it is still the account's own:
+/// the settings describe what the person chose.
 pub fn compiled(cx: &App) -> Compiled {
     cx.try_global::<State>()
-        .and_then(|s| s.compiled.clone())
+        .and_then(|s| s.own.clone().or_else(|| s.compiled.clone()))
         .unwrap_or_else(|| look::compile(&Look::default(), Mode::Dark, &[], false))
 }
 
@@ -210,7 +227,23 @@ pub fn system_mode(cx: &App) -> Mode {
 }
 
 /// Change the appearance. Returns false when nothing changed.
-pub fn edit(cx: &mut App, change: impl FnOnce(&mut Appearance)) -> bool {
+///
+/// A change that chooses colours is the person's pick: on the first day of
+/// Christmas the day's look steps aside for it, also when the colours chosen
+/// are the ones the account already has (they were not what was drawn).
+pub fn edit(cx: &mut App, change: impl Fn(&mut Appearance)) -> bool {
+    let picked = super::christmas::on(cx)
+        && ircord_client::christmas::chooses_colours(&current(cx), &change)
+        && super::christmas::picked(cx);
+    let changed = edit_other(cx, |a| change(a));
+    if picked && !changed {
+        apply(cx);
+    }
+    changed
+}
+
+/// [`edit`] for a change that chooses no colours (the message settings).
+pub fn edit_other(cx: &mut App, change: impl FnOnce(&mut Appearance)) -> bool {
     let before = current(cx);
     let mut next = before.clone();
     change(&mut next);
@@ -247,6 +280,7 @@ pub fn edit(cx: &mut App, change: impl FnOnce(&mut Appearance)) -> bool {
 /// Follow the account's appearance on this device, or keep this device's own.
 pub fn set_sync(cx: &mut App, on: bool) {
     let shown = current(cx);
+    let before = Look::of(&shown);
     let state = cx.global_mut::<State>();
     if state.device.sync == on {
         return;
@@ -259,16 +293,32 @@ pub fn set_sync(cx: &mut App, on: bool) {
         follow(cx);
     }
     crate::settings::saved(cx);
+    // Adopting the account's colours is a pick like any other. One corner is
+    // left as it is: with the account's copy not read yet there is nothing to
+    // adopt here, and when it arrives it is taken for a change from another
+    // device, so the day's look stays on over it.
+    if ircord_client::christmas::is_pick(&before, &look(cx)) {
+        super::christmas::picked(cx);
+    }
     apply(cx);
 }
 
 /// Store the account's theme library as the server answered it.
 pub fn set_library(themes: Themes, cx: &mut App) {
+    // The theme in use was edited here: that is the person's look changing.
+    let in_use = |list: &[UserTheme], cx: &App| {
+        let id = look(cx).theme?;
+        list.iter().find(|t| t.id.as_deref() == Some(&id)).cloned()
+    };
+    let edited = in_use(&self::themes(cx), cx) != in_use(&themes.themes, cx);
     if let Some(client) = client(cx) {
         client.change(|w| {
             w.documents.themes.read_done(Ok(themes));
             ircord_client::store::Changes::topic_id(topic::DOCUMENTS, document_id(THEMES.document))
         });
+    }
+    if edited && super::christmas::picked(cx) {
+        apply(cx);
     }
 }
 
@@ -315,10 +365,23 @@ pub fn apply(cx: &mut App) {
 fn apply_with(cx: &mut App, fade: bool) {
     let look = look(cx);
     let mode = look.resolve_mode(system_mode(cx));
-    let compiled = look::compile_with_css(&look, mode, &themes(cx), false, css_allowed(cx));
+    let own = look::compile_with_css(&look, mode, &themes(cx), false, css_allowed(cx));
+    // A layer over the look for the day; the account's own stays as it is.
+    let (compiled, own) = if super::christmas::on(cx) {
+        let dressed = ircord_client::christmas::compile(&look, mode, false);
+        (dressed, Some(own))
+    } else {
+        (own, None)
+    };
     super::backdrop::sync(compiled.backdrop.as_ref(), client(cx), cx);
     let state = cx.global_mut::<State>();
+    let own_changed = state.own != own;
+    state.own = own;
     if state.compiled.as_ref() == Some(&compiled) {
+        // Nothing drawn changed, but the settings may describe another look.
+        if own_changed {
+            cx.refresh_windows();
+        }
         return;
     }
     state.compiled = Some(compiled.clone());

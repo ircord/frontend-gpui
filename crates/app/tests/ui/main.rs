@@ -17,6 +17,7 @@ mod backdrop;
 mod bots;
 mod channel_settings;
 mod channels;
+mod christmas;
 mod commands;
 mod copy_lines;
 mod desktop;

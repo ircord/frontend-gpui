@@ -289,6 +289,7 @@ pub fn run() {
         notify::identify(cx);
         gpui_kit::init(cx);
         init(cx);
+        theme::christmas::follow_calendar(cx);
         // The inline player, with this executable as the engine's process.
         // Its setting is off until someone turns it on.
         #[cfg(feature = "web-engine")]

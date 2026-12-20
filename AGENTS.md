@@ -18,9 +18,10 @@ client; it never speaks IRC itself. Layout and commands are in
   build against a disposable backend and leaves screenshots in
   `target/capture/`. Your own Xvfb must run with `-extension COMPOSITE`, or
   every capture is black (see `xtask/src/capture.rs`, whose header lists the
-  `CAPTURE_ONLY` scenes: `fade`, `news`, `attract`, `theme`, `appimage`, `ircoid`, `web-player`, `e2ee`, `e2ee-group`, `admin`, `admin-locked`, `passkeys`, `bots`, `tags`, `owner-tags`, `gallery`, `news-view`).
+  `CAPTURE_ONLY` scenes: `fade`, `news`, `attract`, `theme`, `appimage`, `ircoid`, `web-player`, `e2ee`, `e2ee-group`, `christmas`, `admin`, `admin-locked`, `passkeys`, `bots`, `tags`, `owner-tags`, `gallery`, `news-view`).
 - A theme's background picture is `theme::backdrop` (read with the session, decoded once, floors from `store::appearance::theme_backdrop`); a surface it shows through takes its colour from `backdrop::shell`/`get`, never `theme.sidebar` directly. `CAPTURE_ONLY=theme` and `CAPTURE_THEME=<dir with theme.json and picture.*>` narrow `cargo xtask capture` to that scene. `CAPTURE_ONLY=fade` captures a theme change fading (a few frames, light to dark).
 - A theme change fades in over 200 ms (`theme::fade`): `theme::get` holds in-between colours meanwhile, so a UI test that reads colours after an edit, or after the account's look arrives, waits for `!theme::fade::active(cx)`; `theme::set` snaps. Anything costly per colour set (diagrams, the ambient light) reads `theme::settled`, the final colours.
+- On 25 December, by the local date, `theme::christmas` lays a look of its own over the account's for the day (rules: `ircord_client::christmas`). It is never written to the appearance document and is named nowhere in the interface, on purpose. Only the running app follows the calendar (`follow_calendar`); a UI test has no day until it picks one with `theme::christmas::use_clock`. A setting that chooses colours saves through `theme::appearance::edit`, which puts the look away for the day; any other through `edit_other`.
 - `crates/client` must not depend on GPUI: everything except drawing is
   tested there, without a window.
 - Anything that calls the operating system for sound, video, the camera or

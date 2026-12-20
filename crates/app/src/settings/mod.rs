@@ -87,6 +87,26 @@ pub fn open(session: &Entity<Session>, row: Option<&str>, cx: &mut App) {
     session.update(cx, |s, cx| s.navigate(Route::Settings, cx));
 }
 
+/// Whether the settings page is open on `section`, with no search over it.
+pub fn showing(section: &str, cx: &App) -> bool {
+    let Some(Settings(view)) = cx.try_global::<Settings>() else {
+        return false;
+    };
+    let view = view.read(cx);
+    if view.session.read(cx).route() != Some(Route::Settings)
+        || !view.query.read(cx).value().trim().is_empty()
+    {
+        return false;
+    }
+    let sections = registry::get(cx).settings_sections.to_vec();
+    let open = view
+        .open
+        .clone()
+        .filter(|id| sections.iter().any(|s| &s.id == id))
+        .or_else(|| ordered(&sections).first().map(|s| s.id.clone()));
+    open.as_deref() == Some(section)
+}
+
 /// A row to land on once the view exists.
 struct Pending(Option<(SharedString, SharedString)>);
 impl Global for Pending {}

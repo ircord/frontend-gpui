@@ -240,10 +240,10 @@ pub fn events(w: &Workspace) -> ClientPreferencesEvents {
 }
 
 /// Change the message settings: in the account's appearance with sync on,
-/// on this device with it off (`theme::appearance::edit`), and lay the
+/// on this device with it off (`theme::appearance::edit_other`), and lay the
 /// timeline out again.
 pub fn edit_appearance(cx: &mut App, f: impl FnOnce(&mut Appearance)) {
-    if crate::theme::appearance::edit(cx, f) {
+    if crate::theme::appearance::edit_other(cx, f) {
         crate::timeline::refresh(cx);
         cx.refresh_windows();
     }

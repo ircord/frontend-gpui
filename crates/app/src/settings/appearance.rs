@@ -836,7 +836,8 @@ fn accents(
     theme: &Theme,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let compiled_accent = theme.accent;
+    // The scheme's own accent, also while the app draws another for a day.
+    let compiled_accent = theme::hex(appearance::compiled(cx).tokens.accent);
     let mut list = div()
         .id("appearance-accents")
         .test_support()
@@ -1326,7 +1327,7 @@ fn theme_row(
                     .test_support()
                     .on_click(move |_, _, cx| {
                         let id = use_id.clone();
-                        appearance::edit(cx, |a| a.theme = Some(id));
+                        appearance::edit(cx, |a| a.theme = Some(id.clone()));
                     }),
             )
         })
@@ -1604,7 +1605,7 @@ fn save(
                         e.notice = done.map(|text| (text.into(), false));
                     });
                     if then_use {
-                        appearance::edit(cx, |a| a.theme = id);
+                        appearance::edit(cx, |a| a.theme = id.clone());
                     }
                     appearance::apply(cx);
                 }
