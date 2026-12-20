@@ -40,7 +40,7 @@ Everything that compiles runs in a Docker image built from
 | Command | What it does |
 | --- | --- |
 | `cargo xtask ladder` | `check`, compile checks of the app for Linux and Windows, then the Windows and Linux installers when the change touches a path that makes CI build them |
-| `cargo xtask check` | fmt, clippy (and `crates/platform` for macOS and Windows, `crates/call` for Windows), contract check and tests: what CI runs on a pull request |
+| `cargo xtask check` | fmt, clippy (and `crates/platform` for macOS and Windows, `crates/call` for Windows), contract check and tests: what CI runs on a pull request (`check lint` and `check tests` run one half) |
 | `cargo xtask build windows` | cross-build `dist/ircord.exe`, with its icon and version |
 | `cargo xtask build linux` | build `dist/ircord`, `dist/ircord-video` and `dist/ircord-linux-x86_64.tar.gz` |
 | `cargo xtask build macos` | on a Mac only: build `dist/IRCord GPUI.app` (see below) |
@@ -178,11 +178,13 @@ screenshots, so a change can be looked at without a screen.
 ## Publishing a release
 
 Pull requests run `.github/workflows/check.yaml` once they are marked ready
-(drafts run nothing). Those that change how installers are made, or
-`crates/platform`, also run `build-installers.yaml`, which builds the `.deb`
-and the AppImage and starts them on clean Debian and Ubuntu, cross-builds the
-Windows setup and installs and starts it on Windows, and
-builds the Mac disk image on macOS.
+(drafts run nothing), with lint and tests side by side. On `main` and in a
+release the check is skipped when an earlier run has passed it on the same git
+tree; the log of its `source` job names that run. Pull requests that change how
+installers are made, or `crates/platform`, also run `build-installers.yaml`,
+which builds the `.deb` and the AppImage and starts them on clean Debian and
+Ubuntu, cross-builds the Windows setup and installs and starts it on Windows,
+and builds the Mac disk image on macOS.
 
 A release is `.github/workflows/publish.yaml`, started by hand:
 

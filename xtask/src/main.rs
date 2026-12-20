@@ -34,6 +34,8 @@ usage: cargo xtask <command>
   package windows      build dist/IRCord-GPUI-Windows-x64-setup.exe in the build container
   package macos        build the .dmg and the updater's .app.tar.gz in dist/ (on a Mac)
   check                fmt, clippy, contract check and tests: what CI runs on a pull request
+  check lint           its first half alone: fmt, clippy and the contract check
+  check tests          its second half alone: cargo test
   ladder               the local ladder: check, compile checks, and the installers when the change needs them
   release-assets <version> <installers> <out> <owner/repo>
                        sign the installers, write latest.json and SHA256SUMS (publish job)
@@ -61,6 +63,8 @@ fn main() -> Result<()> {
         ["package", "windows"] => package::windows(&root),
         ["package", "macos"] => package::macos(&root),
         ["check"] => check(&root),
+        ["check", "lint"] => lint(&root),
+        ["check", "tests"] => tests(&root),
         ["ladder"] => ladder(&root),
         ["release-assets", version, installers, out, repo] => release::run(
             &root,
@@ -140,8 +144,16 @@ fn ladder(root: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Ladder steps 1 to 3.
+/// Ladder steps 1 to 3. `check.yaml` runs the two halves side by side.
 fn check(root: &std::path::Path) -> Result<()> {
+    lint(root)?;
+    tests(root)?;
+    println!("\ncheck passed");
+    Ok(())
+}
+
+/// Ladder steps 1 and 2.
+fn lint(root: &std::path::Path) -> Result<()> {
     step("cargo fmt --check");
     container::run(root, &["cargo", "fmt", "--all", "--check"])?;
     step("cargo clippy");
@@ -213,11 +225,13 @@ fn check(root: &std::path::Path) -> Result<()> {
         ],
     )?;
     step("cargo xtask contract --check");
-    contract::run(root, true)?;
+    contract::run(root, true)
+}
+
+/// Ladder step 3.
+fn tests(root: &std::path::Path) -> Result<()> {
     step("cargo test --workspace");
-    container::run(root, &["cargo", "test", "--workspace"])?;
-    println!("\ncheck passed");
-    Ok(())
+    container::run(root, &["cargo", "test", "--workspace"])
 }
 
 /// Runs a host command and fails when it does.
