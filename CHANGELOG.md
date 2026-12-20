@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v0.19.0 — 2026-12-20
+
+### New
+
+- A small seasonal surprise.
+
 ## v0.18.0 — 2026-12-14
 
 ### New
