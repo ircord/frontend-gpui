@@ -21,6 +21,10 @@ jobs:
   # workflow has already passed the whole check on that same tree. The lint and
   # tests jobs carry the tree in their names, which is the record a later run
   # looks for: a run's own head_sha is the branch's head, not what it tested.
+  # The branch's own tree must match as well, so only a pull request that was
+  # up to date with main counts. A push to main that changes the build image is
+  # checked in full all the same: that run saves the image's layers where pull
+  # requests can read them.
   # Anything unclear leaves `proof` empty, and the check runs in full.
   source:
     # Draft pull requests run nothing; marking one ready runs the check.
@@ -40,6 +44,7 @@ jobs:
         timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
         run: |
           api="repos/$GITHUB_REPOSITORY"
           if ! TREE=$(gh api "$api/git/commits/$GITHUB_SHA" --jq .tree.sha) || [[ ! "$TREE" =~ ^[0-9a-f]{40}$ ]]; then
@@ -52,6 +57,15 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             echo "A pull request is always checked in full."
             exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            # GitHub lists at most 300 files, so a full list may lack some.
+            if ! image=$(gh api "$api/compare/$BEFORE...$GITHUB_SHA" --jq '
+              (.files | length) >= 300 or any(.files[]; .filename == "tools/build.Dockerfile")') \
+              || [[ "$image" != false ]]; then
+              echo "The build image changed, or may have: running the full check."
+              exit 0
+            fi
           fi
           if ! runs=$(gh api "$api/actions/workflows/check.yaml/runs?status=success&per_page=100" --jq '
             .workflow_runs[]
@@ -141,8 +155,11 @@ jobs:
 
   # The one result others rely on: main's branch protection requires a check
   # of this name. It runs even when the run is cancelled, because GitHub counts
-  # a skipped required check as passed.
+  # a skipped required check as passed. For the same reason a draft's skipped
+  # job has another name: it would stand in for the real one, which GitHub only
+  # creates once lint and tests have ended.
   check:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'check (draft)' || 'check' }}
     needs: [source, lint, tests]
     if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04

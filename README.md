@@ -195,7 +195,8 @@ A release is `.github/workflows/publish.yaml`, started by hand:
    release if it changed. If a new name is a second spelling of someone
    already listed, add a line to `.mailmap` and run it again.
 2. Run the workflow with that version and **verify only** ticked. It checks
-   the version, runs the checks, builds every installer, signs the Windows
+   the version, runs the checks unless this tree has already passed them,
+   builds every installer, signs the Windows
    setup, the macOS `.app.tar.gz` and the AppImage for the updater, writes `latest.json`
    and `SHA256SUMS`, and keeps them as the `ircord-gpui-release` artifact.
 3. Run it again without **verify only** to tag `v<version>` and publish the
