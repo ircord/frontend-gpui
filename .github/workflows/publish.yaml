@@ -59,6 +59,9 @@ jobs:
 
   check:
     needs: prepare
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/check.yaml
 
   build:
@@ -71,6 +74,12 @@ jobs:
   # The only job that sees the signing key.
   publish:
     needs: [prepare, check, build]
+    # Spelled out because the check skips its lint and tests when this tree
+    # has already passed them, and a skipped job anywhere upstream would
+    # otherwise skip this one too.
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      needs.check.result == 'success' && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

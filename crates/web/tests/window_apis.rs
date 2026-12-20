@@ -762,10 +762,18 @@ fn intersection_and_resize_observers() {
 #[test]
 fn idle_callbacks_and_links() {
     let mut p = page();
+    // The engine counts the 50 ms from the request, which it makes due 1 ms
+    // later. On a slow machine they can be over before the callback runs:
+    // none left is right then, and only then.
     js(
         &mut p,
         "window.log = [];
-         requestIdleCallback(d => log.push(d.timeRemaining() > 0 && d.timeRemaining() <= 50 && !d.didTimeout));
+         const asked = performance.now();
+         requestIdleCallback(d => {
+           const left = d.timeRemaining();
+           const waited = performance.now() - asked;
+           log.push(left <= 51 && (left > 0 || (left === 0 && waited >= 50)) && !d.didTimeout);
+         });
          cancelIdleCallback(requestIdleCallback(() => log.push('canceled')));
          open('https://www.youtube.com/watch?v=x');
          open('javascript:alert(1)');",

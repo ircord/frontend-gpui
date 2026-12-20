@@ -16,9 +16,86 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  check:
+  # Finds out which tree this run tests (for a pull request, the merge
+  # commit's) and, except on a pull request, whether an earlier run of this
+  # workflow has already passed the whole check on that same tree. The lint and
+  # tests jobs carry the tree in their names, which is the record a later run
+  # looks for: a run's own head_sha is the branch's head, not what it tested.
+  # The branch's own tree must match as well, so only a pull request that was
+  # up to date with main counts. A push to main that changes the build image is
+  # checked in full all the same: that run saves the image's layers where pull
+  # requests can read them.
+  # Anything unclear leaves `proof` empty, and the check runs in full.
+  source:
     # Draft pull requests run nothing; marking one ready runs the check.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+      proof: ${{ steps.tree.outputs.proof }}
+    steps:
+      - id: tree
+        name: Look for an earlier pass of the same tree
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+          if ! TREE=$(gh api "$api/git/commits/$GITHUB_SHA" --jq .tree.sha) || [[ ! "$TREE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Could not read the tree of $GITHUB_SHA: running the full check."
+            exit 0
+          fi
+          export TREE
+          echo "tree=$TREE" >> "$GITHUB_OUTPUT"
+          echo "This run is for tree $TREE."
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            echo "A pull request is always checked in full."
+            exit 0
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            # GitHub lists at most 300 files, so a full list may lack some.
+            if ! image=$(gh api "$api/compare/$BEFORE...$GITHUB_SHA" --jq '
+              (.files | length) >= 300 or any(.files[]; .filename == "tools/build.Dockerfile")') \
+              || [[ "$image" != false ]]; then
+              echo "The build image changed, or may have: running the full check."
+              exit 0
+            fi
+          fi
+          if ! runs=$(gh api "$api/actions/workflows/check.yaml/runs?status=success&per_page=100" --jq '
+            .workflow_runs[]
+            | select(.conclusion == "success"
+                and .head_repository.full_name == env.GITHUB_REPOSITORY
+                and .head_commit.tree_id == env.TREE)
+            | "\(.id) \(.html_url)"'); then
+            echo "Could not list earlier runs: running the full check."
+            exit 0
+          fi
+          while read -r id url; do
+            [[ -n "$id" ]] || continue
+            # Both halves must have run and passed: a run that skipped them
+            # is no proof of its own.
+            # shellcheck disable=SC2016 # $passed and $job are jq's
+            if passed=$(gh api "$api/actions/runs/$id/jobs?per_page=100" --jq '
+              [.jobs[] | select(.conclusion == "success") | .name] as $passed
+              | ["lint", "tests"] | all("\(.) (tree \(env.TREE))" as $job | $passed | index([$job]) != null)') \
+              && [[ "$passed" == true ]]; then
+              echo "Already passed in $url: skipping lint and tests."
+              echo "proof=$url" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$runs"
+          echo "No earlier run passed this tree: running the full check."
+
+  lint:
+    needs: source
+    if: ${{ !cancelled() && needs.source.result != 'skipped' && needs.source.outputs.proof == '' }}
+    name: lint (tree ${{ needs.source.outputs.tree }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -50,7 +127,52 @@ jobs:
           key: cargo-xwin-${{ hashFiles('tools/build.Dockerfile') }}
           restore-keys: cargo-xwin-
       - uses: ./.github/actions/build-image
-      - name: cargo xtask check
+      - name: cargo xtask check lint
         env:
           IRCORD_BACKEND: ${{ github.workspace }}/target/ircord-backend
-        run: cargo xtask check
+        run: cargo xtask check lint
+
+  tests:
+    needs: source
+    if: ${{ !cancelled() && needs.source.result != 'skipped' && needs.source.outputs.proof == '' }}
+    name: tests (tree ${{ needs.source.outputs.tree }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-
+      - uses: ./.github/actions/build-image
+      - run: cargo xtask check tests
+
+  # The one result others rely on: main's branch protection requires a check
+  # of this name. It runs even when the run is cancelled, because GitHub counts
+  # a skipped required check as passed. For the same reason a draft's skipped
+  # job has another name: it would stand in for the real one, which GitHub only
+  # creates once lint and tests have ended.
+  check:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'check (draft)' || 'check' }}
+    needs: [source, lint, tests]
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          PROOF: ${{ needs.source.outputs.proof }}
+          LINT: ${{ needs.lint.result }}
+          TESTS: ${{ needs.tests.result }}
+        run: |
+          if [[ -n "$PROOF" ]]; then
+            echo "This tree already passed the full check in $PROOF."
+            exit 0
+          fi
+          echo "lint: $LINT, tests: $TESTS"
+          [[ "$LINT" == success && "$TESTS" == success ]]
