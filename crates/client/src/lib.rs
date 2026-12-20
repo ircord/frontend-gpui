@@ -17,6 +17,7 @@
 //!   [`documents`]: the server's revisioned documents.
 //! - [`features`] and [`irc`]: what a network allows, channel ranks.
 //! - [`ircoid`]: the rules of the game behind About's logo.
+//! - [`christmas`]: the look of the first day of Christmas, and when it is on.
 //! - [`channel_modes`]: channel modes, list masks and the mask builder.
 //! - [`search_filter`]: message search filters, recent searches and where
 //!   results come from.
@@ -28,6 +29,7 @@ pub mod address;
 pub mod api;
 pub mod browser_sign_in;
 pub mod channel_modes;
+pub mod christmas;
 pub mod client;
 pub mod commands;
 pub mod config;

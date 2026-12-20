@@ -159,6 +159,25 @@ pub(super) fn sync(spec: Option<&Backdrop>, client: Option<Rc<Client>>, cx: &mut
         }
         return;
     }
+    // The app's own picture is painted, not read.
+    if let Some(mode) = ircord_client::christmas::picture_mode(&spec.path) {
+        let key = (spec.path.clone(), 0);
+        if state.requested.as_ref() == Some(&key) {
+            return;
+        }
+        state.requested = Some(key);
+        state.generation += 1;
+        let generation = state.generation;
+        let path = spec.path.clone();
+        cx.spawn(async move |cx| {
+            let painted = cx
+                .background_spawn(async move { super::christmas::picture::paint(mode) })
+                .await;
+            cx.update(|cx| read(path, painted, generation, cx));
+        })
+        .detach();
+        return;
+    }
     let Some(client) = client else {
         return;
     };
@@ -202,18 +221,22 @@ pub(super) fn sync(spec: Option<&Backdrop>, client: Option<Rc<Client>>, cx: &mut
             failed(cx);
             return;
         };
-        cx.update(|cx| {
-            let state = cx.default_global::<State>();
-            if state.generation != generation {
-                return;
-            }
-            let source = Arc::new(decoded);
-            state.source = Some((path.clone(), source.clone()));
-            let blur = state.spec.as_ref().map_or(0, |s| s.blur as u32);
-            build(path, source, blur, cx);
-        });
+        cx.update(|cx| read(path, decoded, generation, cx));
     })
     .detach();
+}
+
+/// The picture for `path` is here: make its textures, when it is still the
+/// one asked for.
+fn read(path: String, picture: image::RgbaImage, generation: u64, cx: &mut App) {
+    let state = cx.default_global::<State>();
+    if state.generation != generation {
+        return;
+    }
+    let source = Arc::new(picture);
+    state.source = Some((path.clone(), source.clone()));
+    let blur = state.spec.as_ref().map_or(0, |s| s.blur as u32);
+    build(path, source, blur, cx);
 }
 
 /// Make the textures for `path` at `blur` off the UI thread, and keep them

@@ -10,6 +10,7 @@ use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use ircord_client::christmas;
 use ircord_client::contract as c;
 
 use super::block;
@@ -44,6 +45,37 @@ pub fn init(cx: &mut App) {
             ),
         );
     });
+    cx.set_global(Typed(christmas::Typed::default()));
+    cx.intercept_keystrokes(on_key).detach();
+}
+
+/// What was typed on this page, for the word that turns the Christmas look
+/// on and off by hand (`theme::christmas`).
+struct Typed(christmas::Typed);
+impl Global for Typed {}
+
+/// A key typed while About shows and nothing that takes text has the focus.
+/// The word is nothing else: not a shortcut, not text for a box. The key
+/// itself is not consumed.
+fn on_key(event: &KeystrokeEvent, _window: &mut Window, cx: &mut App) {
+    if !super::showing("about", cx) {
+        cx.global_mut::<Typed>().0.forget();
+        return;
+    }
+    let key = &event.keystroke;
+    let m = key.modifiers;
+    if m.control || m.alt || m.platform || m.function {
+        return;
+    }
+    let Some(typed) = key.key_char.as_deref().filter(|c| !c.is_empty()) else {
+        return;
+    };
+    if event.context_stack.iter().any(|c| c.contains("Input")) {
+        return;
+    }
+    if cx.global_mut::<Typed>().0.key(typed) {
+        theme::christmas::toggle(cx);
+    }
 }
 
 /// A release: its version, its date (empty when not released) and its notes

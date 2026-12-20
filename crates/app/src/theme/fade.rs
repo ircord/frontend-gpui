@@ -72,7 +72,7 @@ macro_rules! colours {
         fn listed(theme: Theme) {
             let Theme {
                 $($field: _,)*
-                dark: _, hibiki: _, font: _, mono_font: _, message_font: _,
+                dark: _, hibiki: _, christmas: _, font: _, mono_font: _, message_font: _,
                 message_size: _, group_gap: _, row_padding: _, radius: _,
                 radius_large: _, compact: _, scale: _, reduced_motion: _,
             } = theme;

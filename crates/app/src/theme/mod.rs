@@ -7,10 +7,12 @@
 //! The tokens are compiled from the account's appearance (scheme, accent,
 //! font, scale, corners, density, motion, personal theme) by
 //! `ircord_client::store::appearance`; [`appearance`] keeps them applied and
-//! is what settings edit.
+//! is what settings edit. On the first day of Christmas [`christmas`] lays
+//! its look over that for the day.
 
 pub mod appearance;
 pub mod backdrop;
+pub mod christmas;
 pub mod depth;
 pub mod fade;
 pub mod fonts;
@@ -63,6 +65,8 @@ pub struct Theme {
     pub dark: bool,
     /// Hibiki uses ambient light and a brighter selection treatment.
     pub hibiki: bool,
+    /// The Christmas look is on: a string of lights, and snow now and then.
+    pub christmas: bool,
     /// The interface font family.
     pub font: SharedString,
     /// The monospace family for code.
@@ -122,6 +126,7 @@ impl Theme {
             body: hex(t.body),
             dark: c.mode == Mode::Dark,
             hibiki: matches!(c.scheme, "hibiki-dark" | "hibiki-light"),
+            christmas: ircord_client::christmas::is_scheme(c.scheme),
             font: c.font.unwrap_or(".SystemUIFont").into(),
             mono_font: look::MONO_FAMILY.into(),
             message_font: None,

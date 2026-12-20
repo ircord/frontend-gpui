@@ -13,6 +13,9 @@
 //! the backend over the internet).
 //! `CAPTURE_ONLY=attract` captures `/attract` on a first line, a later line, a message with a reaction and a reply.
 //! `CAPTURE_ONLY=fade` captures a change of colours fading, nothing else.
+//! `CAPTURE_ONLY=christmas` turns the Christmas look on by hand (the word typed on About) and captures it in light
+//! and dark: About, a busy conversation with the first flakes, a menu, a dialog and Settings → Appearance.
+//! On 25 December the look is already on and the word takes it off: run that scene on any other day.
 //! `CAPTURE_ONLY=e2ee` captures end-to-end encryption against a backend with
 //! it on (`capture-e2ee.sh`): set-up, starting a chat, the lock, the panel
 //! with the trust caveat and the security code, and approving a second device.
@@ -694,6 +697,133 @@ if [ "${CAPTURE_ONLY:-}" = ircoid ]; then
   sleep 1
   shot ircoid-7-about-again
   stop_app ircoid
+  exit 0
+fi
+# `CAPTURE_ONLY=christmas`: the look of the first day of Christmas, turned on
+# by hand. A friend on IRC and the account fill #capture with a busy
+# conversation (a mention, links, code); then Settings → About, the word
+# typed there, and stills of About while the colours fade and the first
+# flakes fall, the conversation with its member list, a dialog, Settings →
+# Appearance (the account's own scheme still chosen) and the member's menu.
+# All of it in light, then again in dark after the account's mode is
+# changed over HTTP as another device would (which is no pick: the look
+# stays). The word again takes it off: the last still is the account's own.
+# On 25 December the app starts with the look on, so the first word takes it
+# off and every still is the other way round: run this on any other day.
+if [ "${CAPTURE_ONLY:-}" = christmas ]; then
+  CONVERSATION=$(curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/bootstrap" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print([c for c in s["conversations"] if c["name"].lstrip("#").lower() == "capture"][0]["id"])')
+  mode() {
+    curl -fsS -o /dev/null -X PUT -H "Origin: $SERVER" -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+      -d "{\"settings\":{\"mode\":\"$1\"}}" "$SERVER/api/v1/app/appearance"
+  }
+  mode light
+  SERVER=$SERVER COOKIE=$COOKIE CONVERSATION=$CONVERSATION python3 - "$IRC_HOST" "$USER_NAME" <<'PY'
+import json, os, socket, sys, time, urllib.request
+host, me = sys.argv[1], sys.argv[2]
+def irc(nick):
+    s = socket.create_connection((host, 6667))
+    send = lambda line: s.sendall((line + "\r\n").encode())
+    send("NICK " + nick); send("USER %s 0 * :%s" % (nick, nick))
+    time.sleep(2); send("JOIN #capture"); time.sleep(1)
+    return lambda text: send("PRIVMSG #capture :" + text)
+holly, rudolph = irc("holly"), irc("rudolph")
+count = [0]
+def mine(text):
+    count[0] += 1
+    request = urllib.request.Request(
+        "%s/api/v1/conversations/%s/messages" % (os.environ["SERVER"], os.environ["CONVERSATION"]),
+        data=json.dumps({"clientId": "capture-christmas-%d" % count[0], "text": text}).encode(),
+        headers={"Origin": os.environ["SERVER"], "Cookie": os.environ["COOKIE"], "Content-Type": "application/json"})
+    urllib.request.urlopen(request).read()
+lines = [
+    (holly, "morning all, the release branch is cut"),
+    (holly, "changelog is here: https://ircord.com/changelog and the build went green on the second try"),
+    (rudolph, "nice. did the reconnect fix make it in?"),
+    (mine, "yes, it backs off now instead of hammering the server"),
+    (mine, "the gist of it is `delay = min(base * 2 ** attempt, cap)` with a little jitter on top"),
+    (mine, "```\nfn delay(attempt: u32) -> Duration {\n    let base = Duration::from_millis(500);\n    base.saturating_mul(1 << attempt.min(6))\n}\n```"),
+    (rudolph, "\x02lovely\x02, that reads much better than the old loop"),
+    (holly, "hey @%s, could you tag it before lunch?" % me),
+    (mine, "will do, right after the smoke test"),
+    (rudolph, "I'll watch the dashboards: https://status.ircord.com"),
+    (holly, "and then nobody touches anything until January :)"),
+    (mine, "deal"),
+]
+for say, text in lines:
+    say(text)
+    time.sleep(0.7)
+time.sleep(3)
+PY
+  sleep 3
+  xdotool windowfocus --sync "$WIN"
+  about() {
+    xdotool key ctrl+comma
+    sleep 1
+    # About, the last row of Settings' list.
+    xdotool mousemove --window "$WIN" 280 728 click 1
+    sleep 2
+  }
+  scenes() {
+    # scenes NAME: the stills of one mode, with the look on and About open.
+    xdotool key Escape
+    sleep 0.6
+    for n in 1 2 3; do shot "christmas-$1-conversation-snow-$n"; sleep 1.2; done
+    sleep 30
+    shot "christmas-$1-conversation"
+    # The member's menu, from the first name in the member list.
+    xdotool mousemove 1130 154 click 3
+    sleep 1
+    shot "christmas-$1-menu"
+    xdotool key Escape
+    sleep 0.5
+    # A dialog: the + beside Channels.
+    xdotool mousemove 219 342 click 1
+    sleep 1.5
+    shot "christmas-$1-dialog"
+    xdotool key Escape
+    sleep 0.5
+    # Settings → Appearance, through the settings search.
+    xdotool key ctrl+comma
+    sleep 1
+    xdotool key Tab
+    xdotool type --delay 30 "scheme"
+    xdotool key Return
+    sleep 2
+    shot "christmas-$1-settings"
+    xdotool key Escape
+    sleep 0.5
+  }
+  about
+  shot christmas-0-about-before
+  xdotool type --delay 60 hohoho
+  for n in 1 2 3 4; do shot "christmas-light-about-$n"; done
+  sleep 2
+  shot christmas-light-about
+  scenes light
+  # Dark arrives from the account; the look stays on and turns to its night.
+  mode dark
+  sleep 3
+  about
+  shot christmas-dark-about
+  # Off and on again, for the first flakes over the dark conversation.
+  xdotool type --delay 60 hohoho
+  sleep 1
+  xdotool type --delay 60 hohoho
+  sleep 0.5
+  scenes dark
+  about
+  xdotool type --delay 60 hohoho
+  sleep 2
+  xdotool key Escape
+  sleep 1
+  shot christmas-9-off-again
+  # Nothing typed on About reached the message box or the account.
+  curl -fsS -H "Origin: $SERVER" -H "Cookie: $COOKIE" "$SERVER/api/v1/app/appearance" >"$OUT/christmas-appearance.json"
+  ! grep -qi christmas "$OUT/christmas-appearance.json" || { echo "the look was written to the account"; exit 1; }
+  stop_app christmas
   exit 0
 fi
 if [ "${CAPTURE_ONLY:-}" = news ]; then

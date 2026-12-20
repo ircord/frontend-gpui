@@ -738,11 +738,13 @@ impl Render for WorkspaceView {
                         d.child(theme::backdrop::layer(b, theme.main, b.spec.dim, corners))
                     }),
             })
+            .children(theme::christmas::snow::layer(cx))
             .when(theme.hibiki && header.is_some(), |d| {
                 d.child(ambient_light(window, cx))
             })
             .children(header)
-            .child(div().flex_1().min_h_0().flex().child(main).children(panel));
+            .child(div().flex_1().min_h_0().flex().child(main).children(panel))
+            .children(theme::christmas::lights::string(&theme));
         div()
             .id("workspace")
             .size_full()
